@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Git } from './git.mjs';
+import { policyFingerprint } from './config.mjs';
 
 export const CAPABILITY_DIR = '.devpilot/capabilities';
 const IDENTITY = { name: 'DevPilot Flow', email: 'capabilities@devpilot.invalid' };
@@ -32,7 +33,7 @@ export function scoped(ctx, item) {
   // Copy getters as getters, so that "state" stays current.
   const out = Object.defineProperties({}, Object.getOwnPropertyDescriptors(ctx));
   const put = (k, value) => Object.defineProperty(out, k, { value, enumerable: true, configurable: true, writable: true });
-  put('space', 'capabilities'); put('git', capabilityGit(ctx));
+  put('space', 'capabilities'); put('policy', policyFingerprint(config)); put('git', capabilityGit(ctx));
   put('config', { ...config, workspace: { ...config.workspace, strategy: 'worktree', link: [] }, tests: { ...config.tests, ...TESTS } });
   return out;
 }

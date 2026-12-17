@@ -142,9 +142,24 @@ export async function advance(ctx, { takeover = false } = {}) {
     const again = Object.values(ctx.state.workers).filter((w) => w.status === 'reserved' && !w.toolUseId && !started.some((s) => s.id === w.id));
     started = [...again, ...started];
   }
-  if (started.length) noteIdle(ctx, false);
+  if (started.length) noteIdle(ctx, false); else reportStalled(ctx);
   const d = ctx.state; writeDocuments(ctx);
   return { started, skipped, capacity: capacity(ctx, d), runner: runnerNeeded(ctx, d), ...waiting(ctx, d) };
+}
+
+/**
+ * Work that should move but does not, with nothing running, nothing to start and nothing asked. That is always a mistake
+ * somewhere, so it is reported instead of looking like the end of the work.
+ */
+export function reportStalled(ctx) {
+  const d0 = ctx.state;
+  if (!running(d0) || ctx.config.mode === 'advisory' || restricted(d0, 'agents') || restricted(d0, 'commits') || activeWorkers(d0).length || pendingTests(d0).length || startable(ctx, d0).length || Object.values(d0.approvals).some((a) => a.status === 'pending')) return [];
+  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !i.hold && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
+  if (!stuck.length) return [];
+  return ctx.store.transact((d, emit) => stuck.map((i) => {
+    const why = isVerified(i) ? ['it is verified but was not committed'] : verificationProblems(scoped(ctx, i), d, i).map((p) => p.text);
+    return addBlocker(ctx, d, emit, { item: i.id, kind: 'technical', title: `${i.id} stopped moving without a known reason`, evidence: `State: ${i.impl}, ${i.verification}, ${i.delivery}, review ${i.cycle}\n${why.join('\n')}`, source: 'stalled' });
+  }));
 }
 
 /** Is there slow work for the background process, and is nobody doing it? */
@@ -212,7 +227,7 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
       if (startable(ctx).length) return 'work is ready';
       const due = deliveryDue(ctx, ctx.state);
       if (due) { const r = await deliverOnce(ctx, { provider, log }); if (r.changed) continue; }
-      const d = ctx.state;
+      reportStalled(ctx); const d = ctx.state;
       const news = [...Object.values(d.approvals).filter((a) => a.status === 'pending' && !before.has(a.id)).map((a) => a.id), ...openBlockers(d).filter((b) => !blocked.has(b.id)).map((b) => b.id)];
       if (news.length) return `needs attention: ${news.join(', ')}`;
       const agents = Object.values(d.workers).some((w) => ACTIVE.has(w.status)); const prs = !!deliveryDue(ctx, d, { ignoreTime: true });

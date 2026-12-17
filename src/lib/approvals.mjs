@@ -67,7 +67,7 @@ export function parseAnswer(prompt) {
 }
 
 export function scopeApproval(ctx, d = ctx.state) {
-  const policy = policyFingerprint(ctx.config);
+  const policy = ctx.policy ?? policyFingerprint(ctx.config); // a capability task has other test settings, not other policies
   const list = Object.values(d.approvals).filter((a) => a.kind === 'scope' && a.status === 'approved');
   return { current: list.filter((a) => a.items.policy === policy), outdated: list.filter((a) => a.items.policy !== policy) };
 }
