@@ -4,7 +4,7 @@
 // means: the analyst agent confirms or corrects each entry. Text from a document is data and never an instruction here.
 import fs from 'node:fs';
 import path from 'node:path';
-import { clip, fail, findSecrets, insideRoot, matchesAny, nowIso, sha256, uniq } from './util.mjs';
+import { clip, fail, findSecrets, insideRoot, matchesAny, normal, nowIso, sha256, similar, uniq } from './util.mjs';
 import { leaves } from './plan.mjs';
 import { addDecision } from './blockers.mjs';
 
@@ -14,7 +14,6 @@ const STRONG = /\b(must(?: not|n't)?|shall(?: not)?|should(?: not)?|never|always
 const NEVER = /\b(never|must not|mustn't|shall not|do not|don't|cannot)\b/i;
 const EXPLICIT_ID = /^\**([A-Z][A-Z0-9]{0,9}(?:-[A-Z0-9]+){0,3}-?\d+(?:\.\d+)*)\**\s*[:.)\]–-]\s*(?=\S)/;
 
-const normal = (s) => s.toLowerCase().replace(/[`*_"']/g, '').replace(/\s+/g, ' ').replace(/[.;:]+$/, '').trim();
 
 /** Split a Markdown or text document into statements, each with its heading and line number. */
 export function statements(text) {
@@ -80,11 +79,6 @@ export function importSource(ctx, d, emit, file, sourceKind = 'requirements', { 
   return { id, unchanged: false, added, changed, removed, affected: affectedItems(d, [...changed, ...removed]) };
 }
 
-function similar(a, b) {
-  const words = (s) => new Set(normal(s).split(' ').filter((w) => w.length > 2)); const x = words(a); const y = words(b);
-  if (!x.size || !y.size) return 0;
-  return [...x].filter((w) => y.has(w)).length / new Set([...x, ...y]).size;
-}
 export const affectedItems = (d, ids) => leaves(d.items).filter((i) => i.requirements.some((r) => ids.includes(r))).map((i) => i.id);
 
 /** The analyst's corrections. It can classify, merge, reject or confirm entries, but not change the source text. */

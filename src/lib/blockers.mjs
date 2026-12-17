@@ -1,5 +1,5 @@
 // Blockers and decisions. A blocker stops one task (and whatever depends on it), never the rest of the project.
-import { clip, fail, hashOf, nowIso } from './util.mjs';
+import { clip, fail, hashOf, nowIso, similar } from './util.mjs';
 import { dependencyMap, leaves } from './plan.mjs';
 import { move, isVerified } from './lifecycle.mjs';
 import { requestApproval } from './approvals.mjs';
@@ -49,7 +49,7 @@ export function resolveBlocker(ctx, d, emit, id, { resolution, evidence = '', by
 }
 
 export function addDecision(ctx, d, emit, { id = null, question, context = '', options = [], recommended = '', reason = '', items = [], sensitive = false, source = 'coordinator' }) {
-  const same = Object.values(d.decisions).find((q) => q.question === question && q.status === 'pending');
+  const same = Object.values(d.decisions).find((q) => q.question === question && q.status === 'pending') ?? Object.values(d.decisions).find((q) => ['pending', 'approved'].includes(q.status) && q.source !== 'registry' && source !== 'registry' && similar(q.question, question) > 0.6); // asked already in other words
   if (same) return same;
   const n = (d.meta.decisionSeq ?? 0) + 1; d.meta.decisionSeq = n;
   const q = { id: id ?? `D-${n}`, question, context, options, recommended, reason, items, sensitive, source, status: 'pending', answer: null, at: nowIso(ctx.now()) };

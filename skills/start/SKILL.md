@@ -10,9 +10,10 @@ The user's goal: $ARGUMENTS
 
 1. If the project is not set up (`devpilot status` says so), set it up:
    - Write the goal in the user's own words to a temporary file outside the project and run `devpilot init --idea-file <file> --name "<short name>"`. If the goal names requirement documents, add `--requirements <file>` for each.
+   - If the project has code and the goal is small (about three tasks or fewer), add `--compact`. One agent then plans, instead of five.
    - For an existing project, look at what `init` found. If it lists requirement documents that clearly belong to the goal, import them with `devpilot import <file>`.
    - If there is no goal and nothing to import, ask the user once what they want to build.
-2. If the project is already set up and the user gives a new goal, run `devpilot plan again --idea "<goal>"`.
+2. If the project is already set up and the user gives a new goal, run `devpilot plan again --idea "<goal>"`, with `--compact` when it is small.
 3. Tell the user in two or three sentences what happens now: requirements, design and plan are prepared, then one approval is needed.
 
 ## Keep the work going

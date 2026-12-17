@@ -1,0 +1,62 @@
+# Settings
+
+Settings are in `.devpilot/config.json`. Change them with `/devpilot:configure`, or with `devpilot config set <key> <value>`. Only differences from the defaults are stored. `devpilot config --effective` shows all values.
+
+Settings marked * are part of what you approve. Changing one asks for a new approval.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `mode` * | `autonomous` | `advisory` plans only. `autonomous` carries out the approved scope. `strict` asks before each task |
+| `concurrency.maxWorkers` * | 4 | Agents at the same time, all kinds together (1 to 100) |
+| `concurrency.reviewers` | 2 | Reviewers at the same time |
+| `concurrency.testRunners` | 1 | Tasks tested at the same time |
+| `concurrency.externalWorkers` | 0 | Agents you run elsewhere. They reduce the number here |
+| `concurrency.resources` | | How many tasks may use a shared resource, for example `{"database": 1}` |
+| `workspace.strategy` * | `worktree` | `shared` uses the project folder instead of separate working copies |
+| `workspace.link` | `node_modules` | Ignored folders that working copies share |
+| `review.cycles` * | 5 | Review cycles for each task |
+| `review.earlyExit` * | off | Stop after the first clean review |
+| `review.blocking` * | critical, high, medium | Findings that must be fixed |
+| `review.attemptsPerFinding` * | 3 | After that you are asked |
+| `review.expandOn` * | auth, security, schema and similar | A fix in these files widens the next review |
+| `tests.discover` * | found in the project | File-based tests: a pattern and a command with `{file}` |
+| `tests.units` * | found in the project | Other checks, such as lint and build |
+| `tests.mappings` * | | Extra knowledge: these paths affect these checks |
+| `tests.deliveryScope` * | `all` | Checks before a pull request: `all` or `affected` |
+| `commits.auto` * | on | Commit verified tasks |
+| `commits.trailer` * | | A line to add to every commit message |
+| `delivery.*` * | off | See below |
+| `models` | | Model by agent, for example `{"code-reviewer": "opus"}` |
+| `capabilities.enabled` * | on | Make skills, agents and scripts for repeated work |
+| `capabilities.threshold` * | 2 | Repetitions before that happens |
+| `team.*` | off | See below |
+| `dashboard.port` | 4680 | Another free port is used when it is taken |
+| `identity.termsFile` | | A file outside the repository with names that must never be committed |
+
+## Pull requests
+
+```json
+{
+  "delivery": {
+    "provider": "github",
+    "authorized": true,
+    "github": { "repository": "owner/name" },
+    "routes": [{ "id": "main", "target": "main" }],
+    "maxCommitsPerPr": 10
+  }
+}
+```
+
+For Azure DevOps use `"provider": "azure-devops"` and `"azure": { "organization": "...", "project": "...", "repository": "..." }`.
+
+Credentials are never stored. GitHub uses `GITHUB_TOKEN`, `GH_TOKEN` or the `gh` program. Azure DevOps uses `AZURE_DEVOPS_EXT_PAT`, `SYSTEM_ACCESSTOKEN` or the `az` program. Test the access with `/devpilot:delivery check`.
+
+There is at most one open pull request for each route, and it does not change while people review it. Later commits wait for the next one, which is created when the first is merged. With several routes, `"waitsFor": ["dev"]` makes one wait for another, for example development before test.
+
+## Several developers
+
+```json
+{ "team": { "enabled": true, "developer": "ann", "sharedLimit": 12 } }
+```
+
+Each developer needs the same plan and a different name. Task claims and worker counts are shared through the branch `devpilot/coordination`. It contains task IDs, the chosen names, counts and times, nothing else.

@@ -98,3 +98,14 @@ test('a scope change during the work takes the assignment back and keeps the fil
 });
 
 test('contradictions become one question for the user', (t) => { const { ctx } = fresh(t, { idea: 'x' }); const q = ctx.store.transact((d, emit) => { for (const [id, text] of [['A-1', 'Keep logs for a year'], ['A-2', 'Never keep logs']]) d.instructions[id] = { id, text, type: 'rule', status: 'active', applies: [], prohibits: id === 'A-2' }; classify(ctx, d, emit, [{ id: 'A-1', conflictsWith: 'A-2' }, { id: 'A-2', conflictsWith: 'A-1' }]); return Object.values(d.decisions); }); assert.equal(q.length, 1); assert.equal(q[0].recommended, 'A-2'); assert.equal(Object.values(ctx.state.approvals)[0].kind, 'decision'); });
+
+test('a small goal in an existing project is planned by one agent and checked by another', async (t) => {
+  const { root, ctx } = fresh(t, { idea: 'Add leave requests', compact: true }, { 'package.json': '{"type":"module"}', 'src/a.mjs': 'export const a = 1;\n' }); const seen = []; let first = '';
+  await drive(ctx, planner(root, { plan: ({ packet }) => { first = packet; doc(root, 'PRD.md', PRD); } }, seen)); assert.deepEqual(seen, ['plan', 'plan-review']); assert.match(first, /Add leave requests/); assert.match(first, /Add nothing the user did not ask for/); assert.ok(ctx.state.instructions['FR-1']); assert.equal(Object.values(ctx.state.approvals).filter((a) => a.status === 'pending').length, 1);
+  ctx.store.transact((d, emit) => replan(d, emit, ctx.config, { idea: 'A whole new area' })); assert.ok(ctx.state.stages.discovery, 'a larger goal gets the full preparation');
+});
+
+test('small remarks after the first check go along instead of restarting the document', async (t) => {
+  const { root, ctx } = fresh(t, { idea: 'Leave requests' }); const seen = []; let plan = ''; const f = (severity, title) => ({ status: 'completed', summary: 'x', verdict: 'changes_requested', findings: [{ severity, title, expected: 'e', actual: 'a' }] });
+  await drive(ctx, planner(root, { 'requirements-review': ({ n }) => (n === 1 ? f('medium', 'First gap') : f('medium', 'Say which time zone')), plan: ({ packet }) => { plan = packet; } }, seen)); assert.equal(seen.filter((s) => s === 'requirements').length, 2); assert.match(plan, /Say which time zone/);
+});

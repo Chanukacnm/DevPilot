@@ -137,3 +137,12 @@ export function redact(text) {
   return out.replace(/\b(authorization\s*:\s*(?:bearer|basic)\s+)\S+/gi, '$1[redacted]');
 }
 export const clip = (text, max = 400) => { const s = String(text ?? ''); return s.length > max ? `${s.slice(0, max - 1)}…` : s; };
+
+/** Text without formatting, for comparing statements. */
+export const normal = (s) => s.toLowerCase().replace(/[`*_"']/g, '').replace(/\s+/g, ' ').replace(/[.;:]+$/, '').trim();
+/** How much two statements share, from 0 to 1. */
+export function similar(a, b) {
+  const words = (s) => new Set(normal(s).replace(/[^\p{L}\p{N}\s/.-]/gu, ' ').split(' ').filter((w) => w.length > 2)); const x = words(a); const y = words(b);
+  if (!x.size || !y.size) return 0;
+  return [...x].filter((w) => y.has(w)).length / new Set([...x, ...y]).size;
+}
