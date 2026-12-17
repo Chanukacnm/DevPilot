@@ -6,12 +6,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { clip, fail, findSecrets, insideRoot, matchesAny, nowIso, sha256, uniq } from './util.mjs';
 import { leaves } from './plan.mjs';
+import { addDecision } from './blockers.mjs';
 
 const MAX_BYTES = 4 * 1024 * 1024;
 export const TYPES = ['requirement', 'rule', 'constraint', 'acceptance', 'preference', 'context'];
 const STRONG = /\b(must(?: not|n't)?|shall(?: not)?|should(?: not)?|never|always|required?|do not|don't|only|at least|at most|cannot)\b/i;
 const NEVER = /\b(never|must not|mustn't|shall not|do not|don't|cannot)\b/i;
-const EXPLICIT_ID = /^\**([A-Z][A-Z0-9]{1,9}(?:-[A-Z0-9]+){0,3}-?\d+(?:\.\d+)*)\**\s*[:.)\]–-]\s*(?=\S)/;
+const EXPLICIT_ID = /^\**([A-Z][A-Z0-9]{0,9}(?:-[A-Z0-9]+){0,3}-?\d+(?:\.\d+)*)\**\s*[:.)\]–-]\s*(?=\S)/;
 
 const normal = (s) => s.toLowerCase().replace(/[`*_"']/g, '').replace(/\s+/g, ' ').replace(/[.;:]+$/, '').trim();
 
@@ -96,7 +97,11 @@ export function classify(ctx, d, emit, entries) {
     if (e.type) r.type = e.type;
     if (e.applies) r.applies = uniq(e.applies);
     if (e.duplicateOf) { if (!d.instructions[e.duplicateOf] || e.duplicateOf === r.id) fail('UNKNOWN_ENTRY', `${e.id}: ${e.duplicateOf} is not another entry.`); r.status = 'duplicate'; r.duplicateOf = e.duplicateOf; }
-    if (e.conflictsWith) r.conflictsWith = uniq([...(r.conflictsWith ?? []), e.conflictsWith]);
+    if (e.conflictsWith) {
+      const o = d.instructions[e.conflictsWith]; if (!o || o === r) fail('UNKNOWN_ENTRY', `${e.id}: ${e.conflictsWith} is not another entry.`);
+      const asked = r.conflictsWith?.includes(o.id) || o.conflictsWith?.includes(r.id); r.conflictsWith = uniq([...(r.conflictsWith ?? []), o.id]);
+      if (!asked) addDecision(ctx, d, emit, { question: `${r.id} and ${o.id} contradict each other. Which one applies?`, context: `${r.id}: ${clip(r.text, 400)}\n${o.id}: ${clip(o.text, 400)}`, options: [r.id, o.id], recommended: o.prohibits && !r.prohibits ? o.id : r.id, reason: clip(e.note ?? 'The stricter or more specific statement is the safer choice', 300), items: affectedItems(d, [r.id, o.id]), source: 'registry' });
+    }
     if (e.note) r.note = clip(e.note, 500);
     r.confirmed = true; n++;
   }

@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DevPilotError, clip, fail, hashOf, insideRoot, nowIso, readJson, redact, writeJson } from '../src/lib/util.mjs';
 import { claimCoordinator, createContext, findRoot, releaseCoordinator } from '../src/lib/context.mjs';
-import { acceptPlan, afterPlanning, initProject, replan, skipStages } from '../src/lib/bootstrap.mjs';
+import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, skipStages } from '../src/lib/bootstrap.mjs';
 import { activate, deactivate, inspectPlugins, restrict, unrestrict } from '../src/lib/activation.mjs';
 import { advance, run, setRun } from '../src/lib/engine.mjs';
 import { addBlocker, addDecision, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
@@ -78,7 +78,7 @@ const commands = {
   },
   tasks() { const ctx = project(); const o = overview(ctx); const list = o.tasks.filter((t) => !words[0] || t.group === words[0] || t.workstream === words[0]); show(list, list.map((t) => `${t.id.padEnd(10)} ${t.status.padEnd(26)} ${t.title}${t.cycle ? `  [${t.cycle}/${t.cycles} reviews${t.findings.open ? `, ${t.findings.open} open` : ''}]` : ''}${t.detail ? `\n           ${t.detail}` : ''}`).join('\n') || 'No tasks'); },
   import() { const ctx = project(); const kind = flags.instructions ? 'instructions' : 'requirements'; const raw = readJson(configFile(ctx.root)); const files = [...words, ...many(flags.instructions), ...many(flags.requirements)]; need(files.length, 'A file');
-    raw.sources ??= {}; const out = []; ctx.store.transact((d, emit) => { for (const f of files) { let external = false; try { insideRoot(ctx.root, f); } catch { external = true; } const name = external ? path.resolve(f) : insideRoot(ctx.root, f).rel; out.push({ file: name, ...importSource(ctx, d, emit, f, kind, { external }) }); raw.sources[kind] = [...new Set([...(raw.sources[kind] ?? []), name])]; } if (Object.values(d.stages).length && Object.keys(d.items).length && !flags['no-replan']) replan(d, emit, ctx.config, { from: 'requirements' }); });
+    raw.sources ??= {}; const out = []; ctx.store.transact((d, emit) => { for (const f of files) { let external = false; try { insideRoot(ctx.root, f); } catch { external = true; } const name = external ? path.resolve(f) : insideRoot(ctx.root, f).rel; out.push({ file: name, ...importSource(ctx, d, emit, f, kind, { external }) }); raw.sources[kind] = [...new Set([...(raw.sources[kind] ?? []), name])]; } if (kind === 'requirements' && Object.values(d.stages).length && Object.keys(d.items).length && !flags['no-replan'] && out.some((r) => !r.unchanged)) noteChangedRequirements(ctx, d, emit, out); });
     normaliseConfig(raw); writeJson(configFile(ctx.root), raw); show(out, out.map((r) => `${r.file}: ${r.unchanged ? 'unchanged' : `${r.added.length} new, ${r.changed.length} changed, ${r.removed.length} removed${r.affected.length ? `. Affects ${r.affected.join(', ')}` : ''}`}`).join('\n')); },
   registry() { const ctx = project(); const d = ctx.state; const c = coverage(d); show({ entries: Object.values(d.instructions), coverage: c }, `${Object.values(d.instructions).filter((r) => r.status === 'active' && (!words[0] || r.type === words[0])).map((r) => `${r.id} [${r.type}] ${clip(r.text, 160)}`).join('\n')}\n\nWithout a task: ${c.uncovered.join(', ') || 'none'}`); },
   plan() {

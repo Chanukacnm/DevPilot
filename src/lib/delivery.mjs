@@ -108,7 +108,7 @@ function describe(ctx, d, commits, checks) {
 
 function setItems(d, shas, to, note, now) {
   for (const s of shas) {
-    const it = d.items[d.commits[s]?.item]; if (!it || it.delivery === to) continue;
+    const it = d.items[d.commits[s]?.item]; if (!it || it.delivery === to || it.commit !== s) continue; // an older commit of a reopened task does not decide its state
     const path_ = { committed: ['queued', 'pr_open', 'merged'], queued: ['pr_open', 'merged'], held: ['queued', 'pr_open', 'merged'], pr_open: ['merged'], none: [] }[it.delivery] ?? [];
     if (to === 'queued' && ['pr_open', 'committed', 'held'].includes(it.delivery)) { move(it, 'delivery', 'queued', note, now); continue; }
     for (const step of path_) { move(it, 'delivery', step, note, now); if (step === to) break; }

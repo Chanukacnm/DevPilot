@@ -29,7 +29,7 @@ export function detectProject(root, git = null) {
       const pattern = JS_TESTS;
       if (deps.vitest) tests.discover.push({ pattern, command: ['npx', '--no-install', 'vitest', 'run', '{file}'] });
       else if (deps.jest) tests.discover.push({ pattern, command: ['npx', '--no-install', 'jest', '--runTestsByPath', '{file}'] });
-      else if (/node (?:.* )?--test/.test(scripts.test ?? '') || has(/(^|\/)[^/]+\.(test|spec)\.(mjs|js|cjs)$/).length) tests.discover.push({ pattern: '**/*.{test,spec}.{js,mjs,cjs}', command: ['node', '--test', '{file}'] });
+      else if (/node (?:.* )?--test/.test(scripts.test ?? '') || has(/(^|\/)[^/]+\.(test|spec)\.(mjs|js|cjs)$/).length || !scripts.test || /no test specified/.test(scripts.test)) tests.discover.push({ pattern: '**/*.{test,spec}.{js,mjs,cjs}', command: ['node', '--test', '{file}'] });
     } else if (scripts.test && !/no test specified/.test(scripts.test)) tests.units.push({ id: `${at}test`, command: ['npm', 'test', '--silent'], cwd, inputs: [`${at}**`] });
     for (const [name, kind] of [['lint', 'lint'], ['typecheck', 'types'], ['type-check', 'types'], ['build', 'build']]) {
       if (scripts[name]) tests.units.push({ id: `${at}${name}`, command: ['npm', 'run', '--silent', name], kind, ...(cwd === '.' ? {} : { cwd, inputs: [`${at}**`] }), ...(kind === 'build' ? { scope: 'delivery' } : {}) });

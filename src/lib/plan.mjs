@@ -140,9 +140,13 @@ export function applyPlan(state, plan, { now = Date.now(), source = 'plan' } = {
     else if (old.scope !== next.scope) {
       changed.push(raw.id);
       next.history = [...old.history, { at: nowIso(now), event: 'scope changed', note: clip(source, 120) }];
-      if (old.verification === 'verified') {
-        Object.assign(next, { verification: 'none', impl: 'proposed', delivery: 'none', cycle: 0, round: (old.round ?? 0) + 1 });
+      // Work that has begun gets a new round of reviews for the new scope. Committed work starts from the newest commit,
+      // and unfinished work keeps its working copy. A running agent still has the old assignment, so its result no longer counts.
+      if (old.verification === 'verified' && old.delivery !== 'none') Object.assign(next, { impl: 'proposed', verification: 'none', delivery: 'none', cycle: 0, round: (old.round ?? 0) + 1, snapshot: null, base: null, workspace: '', commit: null, retests: 0, earlierCommits: [...(old.earlierCommits ?? []), ...(old.commit ? [old.commit] : [])] });
+      else if (!['proposed', 'ready'].includes(old.impl)) Object.assign(next, { impl: 'interrupted', verification: 'none', cycle: 0, round: (old.round ?? 0) + 1, retests: 0 });
+      if (!['proposed', 'ready'].includes(old.impl)) {
         reopened.push(raw.id);
+        for (const w of Object.values(state.workers)) if (w.item === raw.id && ['reserved', 'running'].includes(w.status)) Object.assign(w, { status: 'discarded', endedAt: nowIso(now), note: 'The scope of the task changed' });
       }
     }
     state.items[raw.id] = next;
