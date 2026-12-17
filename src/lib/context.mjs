@@ -4,8 +4,9 @@
 // gets a higher fencing number, and work started under an older number is refused, so a session that wakes up late
 // cannot overwrite what its successor did.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fail, nowIso, readJson } from './util.mjs';
+import { fail, nowIso, readJson, sha256 } from './util.mjs';
 import { configFile, normaliseConfig } from './config.mjs';
 import { Git } from './git.mjs';
 import { Store } from './store.mjs';
@@ -33,13 +34,20 @@ export function createContext(root, { session = process.env.CLAUDE_CODE_SESSION_
       const c = d.meta.coordinator;
       if (!c || c.session !== session) fail('NOT_COORDINATOR', c ? `Another session coordinates this project (last active ${c.renewedAt}).` : 'No session coordinates this project yet. Run "devpilot next".');
       if (ctx.fence !== null && c.fence !== ctx.fence) fail('FENCED', 'This process belongs to an earlier coordinator, so its changes are not accepted.');
-      c.renewedAt = nowIso(now()); c.expires = nowIso(now() + ctx.config.continuation.leaseMinutes * 60_000);
+      Object.assign(c, claudeProcess()); c.renewedAt = nowIso(now()); c.expires = nowIso(now() + ctx.config.continuation.leaseMinutes * 60_000);
     },
   };
   return ctx;
 }
 
-export const leaseHeld = (ctx, d) => !!d.meta.coordinator && !d.meta.coordinator.released && Date.parse(d.meta.coordinator.expires) > ctx.now();
+/** The Claude Code process this command belongs to, when it says so. The computer is stored as a hash, not by name. */
+function claudeProcess() { const pid = Number(process.env.CLAUDE_PID); return Number.isInteger(pid) && pid > 0 ? { pid, host: sha256(os.hostname()).slice(0, 12) } : {}; }
+/** True only when the coordinator ran on this computer and its process no longer exists, for example after a crash. */
+function processGone(c) {
+  if (!c.pid || c.host !== sha256(os.hostname()).slice(0, 12)) return false;
+  try { process.kill(c.pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
+}
+export const leaseHeld = (ctx, d) => { const c = d.meta.coordinator; return !!c && !c.released && Date.parse(c.expires) > ctx.now() && !processGone(c); };
 
 /** Become the coordinator, or renew. Taking over a live lease needs the user's explicit choice. */
 export function claimCoordinator(ctx, { takeover = false } = {}) {
@@ -47,7 +55,7 @@ export function claimCoordinator(ctx, { takeover = false } = {}) {
     const c = d.meta.coordinator;
     if (c && c.session === ctx.session && !c.released) { ctx.fence ??= c.fence; ctx.assertCoordinator(d); return c; }
     if (leaseHeld(ctx, d) && !takeover) fail('COORDINATED_ELSEWHERE', `Another Claude Code session is coordinating this project (active until ${c.expires}). Use that session, or take over with /devpilot:resume takeover.`);
-    const next = { session: ctx.session, fence: (c?.fence ?? 0) + 1, since: nowIso(ctx.now()), renewedAt: nowIso(ctx.now()), expires: nowIso(ctx.now() + ctx.config.continuation.leaseMinutes * 60_000), previous: c?.session ?? null };
+    const next = { ...claudeProcess(), session: ctx.session, fence: (c?.fence ?? 0) + 1, since: nowIso(ctx.now()), renewedAt: nowIso(ctx.now()), expires: nowIso(ctx.now() + ctx.config.continuation.leaseMinutes * 60_000), previous: c?.session ?? null };
     d.meta.coordinator = next; ctx.fence = next.fence;
     interruptSession(ctx, d, emit, { keep: ctx.session });
     // Tickets of this session that were not started yet carry the old number, so they are handed out again.

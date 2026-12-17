@@ -46,8 +46,8 @@ function nextText(ctx, r) {
   const out = [];
   if (r.run.state !== 'running') out.push(`Work is ${r.run.state}. Nothing new is started until the user resumes it.`);
   if (r.started.length) {
-    out.push(`START THESE ${r.started.length} AGENT(S) NOW, all in one message, in the background. Use exactly this type and prompt for each.`);
-    for (const w of r.started) out.push(`--- ${w.id}: ${w.item ?? w.stage}${w.cycle ? `, review ${w.cycle} (${w.mode})` : ''}\nsubagent_type: devpilot:${w.agent}${w.model ? `\nmodel: ${w.model}` : ''}\nprompt:\n${w.prompt}`);
+    out.push(`START THESE ${r.started.length} AGENT(S) NOW, all in one message, in the background. Use exactly this type for each, and as the prompt exactly the text between <prompt> and </prompt>.`);
+    for (const w of r.started) out.push(`--- ${w.id}: ${w.item ?? w.stage}${w.cycle ? `, review ${w.cycle} (${w.mode})` : ''}\nsubagent_type: devpilot:${w.agent}${w.model ? `\nmodel: ${w.model}` : ''}\n<prompt>\n${w.prompt}\n</prompt>`);
   }
   if (r.runner) out.push('START THE RUNNER: run "devpilot run" with Bash in the background (run_in_background). It tests, verifies, commits and delivers, and ends when you are needed.');
   if (r.approvals.length) out.push(`THE USER HAS TO ANSWER. Show this and how to answer, then do not ask again:\n${r.approvals.map((a) => `${a.id}: ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}\n  Answer: approve ${a.id}   or: reject ${a.id}`).join('\n')}`);

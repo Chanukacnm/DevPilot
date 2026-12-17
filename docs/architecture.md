@@ -58,7 +58,7 @@ For each check the engine follows imports, named files and your mappings to find
 
 ## More than one session
 
-One session coordinates. It holds a lease with a number that grows with each change of coordinator. Work from an earlier coordinator is refused, so two sessions cannot both change the state. A session that ends without warning loses its lease after 20 minutes, or at once with `/devpilot:resume takeover`.
+One session coordinates. It holds a lease with a number that grows with each change of coordinator. Work from an earlier coordinator is refused, so two sessions cannot both change the state. A session that crashes loses its lease as soon as its process is gone. If that cannot be seen, for example on another computer, it ends after 20 minutes, or at once with `/devpilot:resume takeover`.
 
 ## Beside other plugins
 
