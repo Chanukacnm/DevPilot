@@ -45,7 +45,7 @@ export async function syncTeam(ctx, { release = false } = {}) {
     for (const p of others) for (const id of p.items) claims[id] ??= { developer: p.developer, expires: p.expires };
     const used = others.reduce((s, p) => s + p.workers, 0); const shared = ctx.config.team.sharedLimit;
     const busy = projectWork(leaves(d.items)).filter((x) => !isVerified(x) && ['assigned', 'in_progress', 'implemented', 'interrupted'].includes(x.impl)).map((x) => x.id);
-    const room = Math.max(0, Math.min(ctx.config.concurrency.maxWorkers, shared ? shared - used : Infinity));
+    const room = Math.max(0, Math.min(ctx.config.concurrency.maxWorkers, shared ? shared - used : Infinity) - activeWorkers(d).length); // never hold more than can start
     const want = release ? [] : candidates(ctx, d).filter((c) => c.role === 'builder' && !isCapability(c.item) && !claims[c.item.id]).map((c) => c.item.id).slice(0, room);
     const lost = busy.filter((id) => claims[id]);
     const expires = nowIso(release ? now : now + lease); const items = Object.fromEntries((release ? [] : [...busy.filter((id) => !claims[id]), ...want]).map((id) => [id, nowIso(now)]));

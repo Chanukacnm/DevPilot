@@ -34,3 +34,7 @@ test('paths, patterns and secrets', (t) => {
   assert.ok(matchesAny('src/a/b.ts', 'src/**')); assert.ok(matchesAny('x.test.js', '**/*.{test,spec}.js')); assert.equal(matchesAny('src/ab.ts', 'src/a?/x'), false); assert.ok(globsOverlap('src/**', 'src/a.js')); assert.equal(globsOverlap('src/**', 'tests/a.js'), false); assert.ok(globsOverlap('src/a*', 'src/ab/**'));
   const tok = `gh${'p_'}${'a1B2'.repeat(9)}`; assert.equal(findSecrets(`x = "${tok}"`)[0].kind, 'source-host token'); assert.equal(redact(`token ${tok} end`), 'token [redacted source-host token] end'); assert.equal(findSecrets('password: "change-me-please"').length, 0); assert.equal(canonical({ b: 1, a: [2, { d: 1, c: null }] }), canonical({ a: [2, { c: null, d: 1 }], b: 1 }));
 });
+
+test('an entry set to null is gone in the snapshot and in the journal', (t) => {
+  const s = new Store(tempDir(t)); s.transact((d) => { d.meta.a = { x: 1 }; d.meta.b = 1; }); s.transact((d) => { d.meta.a = null; d.meta.c = null; }); assert.equal('a' in s.read().meta, false); assert.deepEqual(s.verify(), { ok: true, entries: 2, problems: [] });
+});

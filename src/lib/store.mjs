@@ -139,6 +139,8 @@ export class Store {
       };
       const result = fn(draft, emit);
       if (result && typeof result.then === 'function') fail('ASYNC_TRANSACTION', 'A state transaction must be synchronous.');
+      // An entry set to null is an entry that is gone, in the snapshot as much as in the journal.
+      for (const c of Object.values(draft)) for (const k of Object.keys(c)) if (c[k] === null || c[k] === undefined) delete c[k];
       const patch = diffState(cur.state, draft);
       if (!events.length && !Object.keys(patch).length) return result;
       if (!events.length) events.push({ type: 'state.updated' });

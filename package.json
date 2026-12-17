@@ -7,7 +7,7 @@
   "engines": { "node": ">=20.11" },
   "bin": { "devpilot": "bin/devpilot.mjs" },
   "scripts": {
-    "test": "node --test tests/",
+    "test": "node --test --test-concurrency=3",
     "check": "node scripts/check.mjs",
     "demo": "node examples/demo/run-demo.mjs"
   }

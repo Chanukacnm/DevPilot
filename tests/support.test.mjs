@@ -1,0 +1,67 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { approveAll, drive, git, makeProject, start, task, tempDir, write } from './helpers.mjs';
+import { claimCoordinator, createContext } from '../src/lib/context.mjs';
+import { activate } from '../src/lib/activation.mjs';
+import { acceptPlan, afterPlanning, initProject, skipStages } from '../src/lib/bootstrap.mjs';
+import { advance } from '../src/lib/engine.mjs';
+import { adoptFinished, syncTeam } from '../src/lib/team.mjs';
+import { dashboardInfo, startDashboard, stopDashboard } from '../src/dashboard/server.mjs';
+import { doctor } from '../src/lib/doctor.mjs';
+import { ImpactGraph } from '../src/lib/impact.mjs';
+import { closeWorkspace, openWorkspace, takeSnapshot } from '../src/lib/workspace.mjs';
+
+// ---- team -----------------------------------------------------------------------------------------------------------------
+function teammates(t, { sharedLimit = 0 } = {}) {
+  const origin = tempDir(t); git(origin, 'init', '-q', '--bare', '-b', 'main'); const seed = tempDir(t); git(seed, 'clone', '-q', origin, '.'); git(seed, 'config', 'user.name', 'S'); git(seed, 'config', 'user.email', 's@example.invalid'); write(seed, 'package.json', '{"type":"module"}\n'); git(seed, 'add', '.'); git(seed, 'commit', '-qm', 'x'); git(seed, 'push', '-q', 'origin', 'HEAD:main'); const clock = { now: Date.now() };
+  return { origin, clock, people: ['ann', 'ben'].map((name) => {
+    const root = tempDir(t); git(root, 'clone', '-q', origin, '.'); git(root, 'config', 'user.name', name); git(root, 'config', 'user.email', `${name}@example.invalid`); git(root, 'config', 'core.autocrlf', 'false'); initProject(root, { name: 'Team', settings: { capabilities: { enabled: false }, concurrency: { maxWorkers: 2, reviewers: 2 }, team: { enabled: true, developer: name, sharedLimit } } }); const ctx = createContext(root, { session: name, now: () => clock.now }); activate(ctx, { env: { CLAUDE_CONFIG_DIR: path.join(root, 'n'), DEVPILOT_MANAGED_DIR: path.join(root, 'm') } }); claimCoordinator(ctx); ctx.store.transact((d, emit) => { acceptPlan(ctx, d, emit, { items: ['T1', 'T2', 'T3', 'T4'].map((x) => task(x)) }, [], { strict: false }); skipStages(d, emit, 'x'); afterPlanning(ctx, d, emit); }); approveAll(ctx); return { root, ctx };
+  }) };
+}
+
+test('two developers never get the same task, even when both ask at once', async (t) => {
+  const { people: [a, b] } = teammates(t); const [x, y] = await Promise.all([advance(a.ctx), advance(b.ctx)]); const mine = x.started.map((w) => w.item); const theirs = y.started.map((w) => w.item); assert.ok(mine.length && theirs.length, JSON.stringify([mine, theirs])); assert.equal(mine.filter((i) => theirs.includes(i)).length, 0, `${mine} ${theirs}`); assert.equal(a.ctx.state.meta.team.claims[mine[0]].developer, 'ann');
+});
+test('a shared limit counts the workers of everybody', async (t) => { const { people: [a, b] } = teammates(t, { sharedLimit: 3 }); assert.equal((await advance(a.ctx)).started.length, 2); await syncTeam(a.ctx); assert.equal((await advance(b.ctx)).started.length, 1); });
+test('claims of a developer who disappeared expire, and finished work is taken over with its commit', async (t) => {
+  const { people: [a, b], clock } = teammates(t); await advance(a.ctx); const held = Object.keys(a.ctx.state.meta.team.claims); clock.now += 3 * 3600_000; await syncTeam(b.ctx); assert.equal(b.ctx.state.meta.team.claims[held[0]]?.developer === 'ann', false);
+  const { people: [c, e] } = teammates(t); await drive(c.ctx, {}, { until: () => c.ctx.state.items.T1.commit }); await syncTeam(c.ctx); await syncTeam(e.ctx); assert.deepEqual(adoptFinished(e.ctx), [], 'the commit is not in this branch yet'); git(c.root, 'push', '-q', 'origin', 'HEAD:main'); git(e.root, 'pull', '-q', '--ff-only', 'origin', 'main'); assert.ok(adoptFinished(e.ctx).includes('T1')); assert.equal(e.ctx.state.items.T1.delivery, 'committed'); assert.equal(e.ctx.state.items.T1.elsewhere, 'ann');
+});
+test('the team branch holds no private data, and broken or false entries are ignored', async (t) => {
+  const { origin, people: [a, b] } = teammates(t); await advance(a.ctx); const branch = a.ctx.config.team.branch; const text = git(origin, 'show', `${branch}:members/ann.json`); assert.doesNotMatch(text, /@|[A-Z]:\\|returns its name/); assert.doesNotMatch(git(origin, 'log', '-1', '--format=%an %ae', branch), /ann|example/);
+  const w = tempDir(t); git(w, 'clone', '-q', '-b', branch, origin, '.'); git(w, 'config', 'user.name', 'S'); git(w, 'config', 'user.email', 's@example.invalid'); write(w, 'members/bad.json', '{'); write(w, 'members/fake.json', JSON.stringify({ developer: 'ann', expires: '2999-01-01T00:00:00Z', items: { T4: 1 }, workers: 9999 })); git(w, 'add', '.'); git(w, 'commit', '-qm', 'x'); git(w, 'push', '-q'); await syncTeam(b.ctx); assert.deepEqual(b.ctx.state.meta.team.members.map((m) => m.developer), ['ann']);
+});
+test('without the team server nothing new is claimed, and running work is kept', async (t) => { const { origin, people: [a] } = teammates(t); await advance(a.ctx); fs.renameSync(path.join(origin, 'HEAD'), path.join(origin, 'HEAD.off')); const r = await advance(a.ctx); assert.equal(r.started.filter((w) => w.role === 'builder' && !a.ctx.state.workers[w.id].createdAt).length, 0); assert.match(a.ctx.state.meta.team.error, /could not be read/); assert.equal(r.workers.length, 2); });
+
+// ---- dashboard --------------------------------------------------------------------------------------------------------------
+const get = (port, p, { headers = {}, method = 'GET' } = {}) => new Promise((ok, no) => { const r = http.request({ host: '127.0.0.1', port, path: p, method, headers }, (res) => { let s = ''; res.on('data', (c) => { s += c; if (p === '/events') { r.destroy(); ok({ code: res.statusCode, body: s, headers: res.headers }); } }); res.on('end', () => ok({ code: res.statusCode, body: s, headers: res.headers })); }); r.on('error', no); r.end(); });
+test('the dashboard is local, read-only, and closed to other websites', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1', { title: '<img src=x onerror=alert(1)>' }), task('T2', { title: `uses ghp_${'a1B2'.repeat(9)}` })]); const s = await startDashboard(ctx, { port: 0 }); t.after(() => s.close()); const host = { host: `127.0.0.1:${s.port}` };
+  const page = await get(s.port, '/', { headers: host }); assert.equal(page.code, 200); assert.match(page.headers['content-security-policy'], /default-src 'none'/); assert.doesNotMatch(page.body, /https?:\/\/(?!127|localhost|www\.w3\.org)/); assert.doesNotMatch(page.body, /innerHTML|insertAdjacentHTML|document\.write/);
+  const api = await get(s.port, '/api/overview', { headers: host }); const o = JSON.parse(api.body); assert.equal(o.tasks.length, 2); assert.doesNotMatch(api.body, /ghp_a1B2/); assert.match((await get(s.port, '/events', { headers: host })).body, /^data: \{/);
+  for (const [p, opt] of [['/', { headers: { host: 'evil.example' } }], ['/api/overview', { headers: { ...host, origin: 'http://evil.example' } }], ['/api/overview', { headers: { ...host, 'sec-fetch-site': 'cross-site' } }]]) assert.equal((await get(s.port, p, opt)).code, 403); for (const m of ['POST', 'PUT', 'DELETE']) assert.equal((await get(s.port, '/api/overview', { method: m, headers: host })).code, 405); assert.equal((await get(s.port, '/stop', { method: 'POST', headers: host })).code, 405); assert.equal((await get(s.port, '/../package.json', { headers: host })).code, 404);
+  const second = await startDashboard(ctx, { port: s.port }); assert.notEqual(second.port, s.port, 'a used port is left alone'); assert.ok(await dashboardInfo(ctx)); assert.equal(await stopDashboard(ctx), true); await new Promise((r) => setTimeout(r, 150)); assert.equal(await dashboardInfo(ctx), null);
+});
+
+// ---- doctor -----------------------------------------------------------------------------------------------------------------
+test('doctor reports what it saw, and repairs only a derived snapshot', async (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const of = (l, n) => l.find((x) => x.name === n); let l = await doctor(ctx); assert.equal(of(l, 'Saved state').ok, true, of(l, 'Saved state').text); assert.equal(of(l, 'Hooks').ok, null, 'nothing is claimed that was not observed'); assert.equal(of(await doctor(null), 'Project').ok, null);
+  const snap = path.join(ctx.store.stateDir, 'snapshot.json'); const file = fs.existsSync(snap) ? snap : path.join(ctx.store.stateDir, fs.readdirSync(ctx.store.stateDir).find((f) => /snap|state.*\.json$/.test(f))); fs.writeFileSync(file, '{"broken":'); const again = createContext(root, { session: 'session-1' }); l = await doctor(again, { repair: true }); assert.equal(of(l, 'Saved state').ok, true, JSON.stringify(of(l, 'Saved state'))); assert.ok(again.state.items.T1);
+  const j = fs.readFileSync(ctx.store.journalFile, 'utf8').split('\n'); j[1] = j[1].replace(/"ts":"2/, '"ts":"1'); fs.writeFileSync(ctx.store.journalFile, j.join('\n')); let bad; try { bad = of(await doctor(createContext(root, { session: 'session-1' }), { repair: true }), 'Saved state'); } catch (e) { bad = { ok: false, text: e.message }; } assert.equal(bad.ok, false, 'a changed journal is never repaired silently');
+});
+
+// ---- impact ------------------------------------------------------------------------------------------------------------------
+test('a check depends on what it really uses, and doubt means more', (t) => {
+  const dir = tempDir(t); const files = { 'package.json': '{"name":"app","imports":{"#lib/*":"./lib/*.mjs"},"dependencies":{"left":"1"}}', 'lib/a.mjs': "import { b } from './b.mjs';\n// import './unused.mjs'\nexport const a = b;", 'lib/b.mjs': 'export const b = 1;', 'lib/unused.mjs': '', 'lib/c.ts': 'export const c = 1;', 'data/x.json': '{}', 'README.md': '', 'lock.json': '', 't/a.test.mjs': "import { a } from '#lib/a';\nimport left from 'left';\nimport fs from 'node:fs';\nfs.readFileSync('data/x.json');", 't/c.test.mjs': "import { c } from '../lib/c.js';", 't/dyn.test.mjs': 'const n = process.argv[2]; await import(n);', 't/lost.test.mjs': "import '../lib/gone.mjs';", 'p/m.py': 'X = 1', 'p/test_m.py': 'from p.m import X', 'p/conftest.py': '' }; for (const [f, s] of Object.entries(files)) write(dir, f, s);
+  const g = new ImpactGraph(dir, Object.keys(files), { broadTriggers: ['lock.json'], mappings: [{ paths: ['data/**'], units: ['t/c.test.mjs'] }] }); const of = (f) => { const c = g.closure({ id: f, file: f }); return [[...c.files].sort(), !!c.uncertain]; }; assert.deepEqual(of('t/a.test.mjs'), [['data/x.json', 'lib/a.mjs', 'lib/b.mjs', 'lib/unused.mjs', 'lock.json', 't/a.test.mjs'], false]); assert.deepEqual(of('t/c.test.mjs'), [['data/x.json', 'lib/c.ts', 'lock.json', 't/c.test.mjs'], false]); for (const f of ['t/dyn.test.mjs', 't/lost.test.mjs']) { const [l, u] = of(f); assert.equal(u, true); assert.ok(l.includes('lib/c.ts') && !l.includes('README.md')); } assert.deepEqual(of('p/test_m.py'), [['lock.json', 'p/conftest.py', 'p/m.py', 'p/test_m.py'], false]);
+  const u = { id: 'x', file: 't/a.test.mjs' }; const before = g.contentHash(u); write(dir, 'lib/c.ts', 'changed'); const same = new ImpactGraph(dir, Object.keys(files), { broadTriggers: ['lock.json'] }).contentHash(u); write(dir, 'lib/b.mjs', 'export const b = 2;'); assert.equal(before, same); assert.notEqual(before, new ImpactGraph(dir, Object.keys(files), { broadTriggers: ['lock.json'] }).contentHash(u));
+});
+
+// ---- working copies ------------------------------------------------------------------------------------------------------------
+test('removing a working copy never reaches linked folders or unrecorded work', (t) => {
+  const { root, ctx } = makeProject(t, { files: { '.gitignore': 'node_modules\nlocal.txt\n' } }); start(ctx, [task('T1')]); write(root, 'node_modules/dep/index.js', 'kept'); const item = { ...ctx.state.items.T1 }; Object.assign(item, openWorkspace(ctx, item)); const dir = path.join(root, item.workspace); assert.ok(fs.existsSync(path.join(dir, 'node_modules/dep/index.js'))); write(dir, 'src/t1.mjs', 'x'); ctx.store.transact((d) => { takeSnapshot({ ...ctx, state: d }, d, item, 'x'); }); write(dir, 'src/t1.mjs', 'newer'); assert.match(closeWorkspace(ctx, item).reason, /not reviewed/); write(dir, 'src/t1.mjs', 'x'); write(dir, 'local.txt', 'mine'); assert.match(closeWorkspace(ctx, item).reason, /local\.txt/); fs.rmSync(path.join(dir, 'local.txt')); assert.equal(closeWorkspace(ctx, item).removed, true); assert.equal(fs.existsSync(dir), false); assert.equal(fs.readFileSync(path.join(root, 'node_modules/dep/index.js'), 'utf8'), 'kept');
+  write(root, '.devpilot/worktrees/T1/notes.txt', 'mine'); assert.throws(() => openWorkspace(ctx, { ...ctx.state.items.T1 }), /already exists/);
+});

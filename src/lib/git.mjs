@@ -11,6 +11,8 @@ const FORBIDDEN = [/^--force(=|$)/, /^--force-with-lease/, /^-f$/, /^\+/, /^--no
 
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
+const SHA = /^[0-9a-f]{40}$/; const TREES = new Map();
+
 export class Git {
   constructor(cwd, { identity = null } = {}) { this.cwd = cwd; this.identity = identity; }
   at(cwd) { return new Git(cwd, { identity: this.identity }); }
@@ -32,10 +34,22 @@ export class Git {
 
   isRepo() { try { return this.try(['rev-parse', '--is-inside-work-tree']) === 'true'; } catch { return false; } }
   top() { return this.text(['rev-parse', '--show-toplevel']); }
-  head() { return this.try(['rev-parse', '--verify', '-q', 'HEAD^{commit}']); }
-  branch() { return this.try(['symbolic-ref', '--short', '-q', 'HEAD']); }
+  /** The checked-out commit and branch are asked for constantly. The common case is read from the files, the rest by Git. */
+  headFile() {
+    try { const dir = path.join(this.cwd, '.git'); const m = /^(?:ref: (refs\/heads\/[^\s]+)|([0-9a-f]{40}))\s*$/.exec(fs.readFileSync(path.join(dir, 'HEAD'), 'utf8')); return m ? { dir, ref: m[1] ?? null, sha: m[2] ?? null } : null; } catch { return null; } // linked working copies have a file here
+  }
+  head() {
+    const h = this.headFile(); if (h?.sha) return h.sha;
+    if (h?.ref) { try { const v = fs.readFileSync(path.join(h.dir, h.ref), 'utf8').trim(); if (SHA.test(v)) return v; } catch { /* packed or not born yet */ } }
+    return this.try(['rev-parse', '--verify', '-q', 'HEAD^{commit}']);
+  }
+  branch() { const h = this.headFile(); return h ? h.ref?.slice('refs/heads/'.length) ?? null : this.try(['symbolic-ref', '--short', '-q', 'HEAD']); }
   resolve(ref) { return this.try(['rev-parse', '--verify', '-q', `${ref}^{commit}`]); }
-  tree(ref) { return this.text(['rev-parse', '--verify', `${ref}^{tree}`]); }
+  tree(ref) {
+    if (!SHA.test(ref)) return this.text(['rev-parse', '--verify', `${ref}^{tree}`]);
+    if (!TREES.has(ref)) TREES.set(ref, this.text(['rev-parse', '--verify', `${ref}^{tree}`])); // the tree of a commit never changes
+    return TREES.get(ref);
+  }
   hasRemote(name) { return (this.try(['remote']) ?? '').split('\n').includes(name); }
   isAncestor(a, b) { return this.run(['merge-base', '--is-ancestor', a, b], { ok: true }).code === 0; }
   mergeBase(a, b) { return this.try(['merge-base', a, b]); }
