@@ -1,0 +1,172 @@
+// The implementation plan: epic > story > task > micro-task. This module checks structure and dependencies, and merges
+// changes into existing state without losing stable IDs or history.
+import { asArray, clip, fail, globsOverlap, hashOf, nowIso, uniq } from './util.mjs';
+import { loadSchema, validate } from './schema.mjs';
+
+const PARENT_KIND = { epic: [], story: ['epic'], task: ['story', 'epic'], micro: ['task'] };
+export const PRIORITY = { urgent: 0, high: 1, normal: 2, low: 3 };
+
+/** Work happens on micro-tasks, and on tasks that have none. A parent is never counted as well as its children. */
+export function leaves(items) {
+  const withChildren = new Set(Object.values(items).filter((x) => x.kind === 'micro').map((x) => x.parent));
+  return Object.values(items).filter((x) => x.kind === 'micro' || (x.kind === 'task' && !withChildren.has(x.id)));
+}
+export const isLeaf = (items, item) => leaves(items).some((l) => l.id === item.id);
+
+export function ancestors(items, item) {
+  const out = [];
+  const seen = new Set();
+  let node = item;
+  while (node && !seen.has(node.id)) { seen.add(node.id); out.push(node); node = items[node.parent]; }
+  return out;
+}
+
+/** Dependencies that apply to a leaf: its own plus those of every parent. Depending on a parent means all its leaves. */
+export function effectiveDeps(items, leaf, allLeaves = leaves(items)) {
+  const own = uniq(ancestors(items, leaf).flatMap((n) => asArray(n.dependsOn)));
+  if (!own.length) return [];
+  const out = new Set();
+  for (const d of own) {
+    if (!items[d]) { out.add(d); continue; } // a missing dependency stays visible and keeps the task waiting
+    for (const l of allLeaves) if (l.id !== leaf.id && ancestors(items, l).some((n) => n.id === d)) out.add(l.id);
+  }
+  return [...out];
+}
+
+export function dependencyMap(items) {
+  const all = leaves(items);
+  return new Map(all.map((l) => [l.id, effectiveDeps(items, l, all)]));
+}
+
+export function findCycle(items) {
+  const deps = dependencyMap(items);
+  const mark = new Map();
+  const trail = [];
+  const visit = (id) => {
+    if (mark.get(id) === 'done') return null;
+    if (mark.get(id) === 'open') return [...trail.slice(trail.indexOf(id)), id];
+    mark.set(id, 'open');
+    trail.push(id);
+    for (const d of deps.get(id) ?? []) { const c = visit(d); if (c) return c; }
+    trail.pop();
+    mark.set(id, 'done');
+    return null;
+  };
+  for (const id of deps.keys()) { const c = visit(id); if (c) return c; }
+  return null;
+}
+
+const BAD_PATH = /^([\\/]|[A-Za-z]:)|(^|[\\/])\.\.([\\/]|$)|^\.(git|devpilot)([\\/]|$)/i;
+
+// Task IDs become folder and Git reference names, and Windows reserves some of them.
+const UNSAFE_ID = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)|\.\.|\.$|\.lock$/i;
+
+export function checkPlan(plan, existing = {}) {
+  const errors = validate(loadSchema('plan'), plan);
+  const warnings = [];
+  if (errors.length) return { errors, warnings };
+  const items = { ...existing };
+  const seen = new Set();
+  const byLower = new Map(Object.keys(existing).map((k) => [k.toLowerCase(), k]));
+  for (const it of plan.items) {
+    if (seen.has(it.id)) errors.push(`${it.id}: this ID is used twice`);
+    seen.add(it.id);
+    if (UNSAFE_ID.test(it.id)) errors.push(`${it.id}: this ID cannot be used as a folder or reference name`);
+    const lower = it.id.toLowerCase();
+    if (byLower.has(lower) && byLower.get(lower) !== it.id) errors.push(`${it.id}: differs from ${byLower.get(lower)} only by letter case`);
+    byLower.set(lower, it.id);
+    if (existing[it.id] && existing[it.id].kind !== it.kind) errors.push(`${it.id}: was a ${existing[it.id].kind} and cannot become a ${it.kind}`);
+    items[it.id] = { ...existing[it.id], ...it };
+  }
+  const leafIds = new Set(leaves(items).map((l) => l.id));
+  for (const it of plan.items) {
+    const merged = items[it.id];
+    if (it.parent && !items[it.parent]) errors.push(`${it.id}: parent ${it.parent} does not exist`);
+    else if (it.parent && !PARENT_KIND[it.kind].includes(items[it.parent].kind)) errors.push(`${it.id}: a ${it.kind} cannot belong to a ${items[it.parent].kind}`);
+    if (it.kind === 'micro' && !merged.parent) errors.push(`${it.id}: a micro-task needs a parent task`);
+    for (const d of asArray(it.dependsOn)) {
+      if (d === it.id) errors.push(`${it.id}: depends on itself`);
+      else if (!items[d]) errors.push(`${it.id}: depends on ${d}, which does not exist`);
+      else if (ancestors(items, merged).some((n) => n.id === d)) errors.push(`${it.id}: depends on its own parent ${d}`);
+    }
+    if (!leafIds.has(it.id)) continue;
+    if (!asArray(merged.acceptance).length) errors.push(`${it.id}: needs at least one acceptance criterion`);
+    if (!asArray(merged.files).length) errors.push(`${it.id}: needs the files it expects to change`);
+    for (const f of asArray(merged.files)) if (BAD_PATH.test(f)) errors.push(`${it.id}: "${f}" is not an allowed project path`);
+    if (!asArray(merged.tests).length && merged.role !== 'documentation') warnings.push(`${it.id}: names no tests`);
+    if ((merged.estimateMinutes ?? 0) > 60) warnings.push(`${it.id}: estimated at ${merged.estimateMinutes} minutes. Consider splitting it`);
+  }
+  if (!errors.length) {
+    const cycle = findCycle(items);
+    if (cycle) errors.push(`Dependencies form a loop: ${cycle.join(' → ')}`);
+    const titles = new Map();
+    for (const l of leaves(items)) {
+      const key = `${l.parent ?? ''}|${l.title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()}`;
+      if (titles.has(key)) errors.push(`${l.id}: duplicates ${titles.get(key)} ("${l.title}")`);
+      else titles.set(key, l.id);
+    }
+  }
+  return { errors, warnings, items };
+}
+
+/** What was agreed for an item. A change here after approval needs a new approval. */
+export const scopeHash = (it) => hashOf({
+  kind: it.kind, title: it.title, objective: it.objective ?? '', requirements: asArray(it.requirements), acceptance: asArray(it.acceptance).map((a) => a.text ?? a),
+  gates: asArray(it.gates).map((g) => [g.kind, g.title, g.decision ?? '']), deferred: !!it.deferred, risk: it.risk ?? 'normal',
+});
+export const planHash = (items) => hashOf(Object.values(items).map((i) => [i.id, scopeHash(i)]).sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+
+export function applyPlan(state, plan, { now = Date.now(), source = 'plan' } = {}) {
+  const { errors, warnings } = checkPlan(plan, state.items);
+  if (errors.length) fail('BAD_PLAN', `The plan has ${errors.length} problem(s):\n- ${errors.slice(0, 40).join('\n- ')}`, errors);
+  const added = []; const changed = []; const reopened = [];
+  for (const raw of plan.items) {
+    const old = state.items[raw.id];
+    const acceptance = raw.acceptance ? raw.acceptance.map((t, i) => ({ id: `AC-${i + 1}`, text: t })) : old?.acceptance ?? [];
+    const next = {
+      parent: null, dependsOn: [], requirements: [], files: [], resources: [], tests: [], gates: [], priority: 'normal', risk: 'normal', workstream: 'default', role: 'builder', objective: '', description: '',
+      impl: 'proposed', verification: 'none', delivery: 'none', activation: 'not_applicable', hold: null, cycle: 0, history: [], createdAt: nowIso(now), source,
+      ...old, ...raw, acceptance,
+    };
+    next.gates = asArray(next.gates).map((g, i) => {
+      const before = old?.gates?.find((x) => x.title === g.title && x.kind === g.kind);
+      return { status: 'open', ...before, ...g, id: `${raw.id}-G${i + 1}` };
+    });
+    if (next.gates.some((g) => g.kind === 'production') && next.activation === 'not_applicable') next.activation = 'gated';
+    if (next.deferred) next.hold = { kind: 'deferred', reason: next.hold?.reason ?? 'Deferred in the plan', at: nowIso(now) };
+    else if (next.hold?.kind === 'deferred') next.hold = null;
+    next.scope = scopeHash(next);
+    if (!old) added.push(raw.id);
+    else if (old.scope !== next.scope) {
+      changed.push(raw.id);
+      next.history = [...old.history, { at: nowIso(now), event: 'scope changed', note: clip(source, 120) }];
+      if (old.verification === 'verified') {
+        Object.assign(next, { verification: 'none', impl: 'proposed', delivery: 'none', cycle: 0, round: (old.round ?? 0) + 1 });
+        reopened.push(raw.id);
+      }
+    }
+    state.items[raw.id] = next;
+  }
+  if (plan.objective) state.meta.objective = plan.objective;
+  return { added, changed, reopened, warnings };
+}
+
+export const filesConflict = (a, b) => asArray(a).some((x) => asArray(b).some((y) => globsOverlap(x, y)));
+
+/** Remaining minutes on the longest chain that starts at each leaf. Longest first shortens the whole plan. */
+export function criticalPath(items, isDone) {
+  const deps = dependencyMap(items);
+  const dependants = new Map([...deps.keys()].map((id) => [id, []]));
+  for (const [id, ds] of deps) for (const d of ds) dependants.get(d)?.push(id);
+  const memo = new Map();
+  const depth = (id) => {
+    if (memo.has(id)) return memo.get(id);
+    memo.set(id, 0); // guards against loops, which checkPlan already rejects
+    const own = isDone(items[id]) ? 0 : items[id].estimateMinutes ?? 15;
+    const v = own + Math.max(0, ...dependants.get(id).map(depth));
+    memo.set(id, v);
+    return v;
+  };
+  for (const id of deps.keys()) depth(id);
+  return { minutes: memo, dependants };
+}

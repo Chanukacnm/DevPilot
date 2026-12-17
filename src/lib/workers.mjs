@@ -1,0 +1,372 @@
+// Workers: tickets, capacity, file and resource ownership, and what happens when a worker finishes or disappears.
+//
+// A ticket is reserved before an agent starts and is the only thing that lets it start. Claude Code's own events then
+// tell the engine that the agent started and finished. Nothing is assumed from an agent's silence.
+import path from 'node:path';
+import { clip, fail, nowIso } from './util.mjs';
+import { loadSchema, validate } from './schema.mjs';
+import { PRIORITY, criticalPath, effectiveDeps, filesConflict, leaves } from './plan.mjs';
+import { isVerified, move, readiness, satisfiesDependents } from './lifecycle.mjs';
+import { approvalCheck } from './approvals.mjs';
+import { addFinding, findingsOf, isBlocking, readyToVerify, recordReview, reviewScope, setFinding } from './review.mjs';
+import { openWorkspace, takeSnapshot } from './workspace.mjs';
+import { writePacket } from './packets.mjs';
+import { addBlocker } from './blockers.mjs';
+import { modelFor } from './config.mjs';
+import { isCapability, scoped } from './spaces.mjs';
+import { restricted } from './activation.mjs';
+import { inspectCapability, matchCapabilities, recordProcedures, recordUse, requestCapability } from './capabilities.mjs';
+
+const RESERVED_MINUTES = 10;
+export const ACTIVE = new Set(['reserved', 'running']);
+export const activeWorkers = (d) => Object.values(d.workers).filter((w) => ACTIVE.has(w.status));
+const workerFor = (d, item) => activeWorkers(d).find((w) => w.item === item.id);
+const BUILDER_AGENT = { capability: 'capability-builder', builder: 'builder', backend: 'backend-builder', frontend: 'frontend-builder', database: 'database-builder', integration: 'integration-builder', documentation: 'documentation-writer' };
+
+export function capacity(ctx, d) {
+  const c = ctx.config.concurrency;
+  const active = activeWorkers(d);
+  const shared = d.meta.team?.sharedRemaining;
+  const limit = Math.max(0, c.maxWorkers - c.externalWorkers);
+  const free = Math.max(0, Math.min(limit - active.length, shared ?? Infinity));
+  return {
+    limit, configured: c.maxWorkers, external: c.externalWorkers, active: active.length, free,
+    reviewers: active.filter((w) => w.role === 'reviewer').length,
+    // Other sessions and machines cannot be counted without team coordination, so this says so instead of showing zero.
+    elsewhere: ctx.config.team.enabled && d.meta.team?.at ? d.meta.team.others ?? 0 : 'unknown',
+  };
+}
+
+/** Tasks that hold files: from assignment until their commit exists. */
+const owners = (d) => leaves(d.items).filter((i) => i.delivery === 'none' && (isVerified(i) || ['assigned', 'in_progress', 'implemented'].includes(i.impl) || (i.impl === 'interrupted' && i.workspace) || i.verification !== 'none'));
+export function ownershipConflict(d, item) {
+  return owners(d).find((o) => o.id !== item.id && isCapability(o) === isCapability(item) && filesConflict(o.files, item.files)) ?? null;
+}
+function resourceConflict(ctx, d, item) {
+  const holders = owners(d);
+  return (item.resources ?? []).find((r) => holders.filter((o) => o.id !== item.id && o.resources?.includes(r)).length >= (ctx.config.concurrency.resources[r] ?? 1)) ?? null;
+}
+
+/** Everything that could start now, best first: finish open work, then review, then build along the longest chain. */
+export function candidates(ctx, d) {
+  const out = []; const all = leaves(d.items); const approved = approvalCheck(ctx, d);
+  const held = (i) => { const r = readiness(d, i, { approved }); return ['deferred', 'on_hold', 'blocked', 'approval', 'gate'].includes(r.why) ? r : null; };
+  const path_ = criticalPath(d.items, satisfiesDependents);
+  const rank = (i) => [PRIORITY[i.priority] ?? 2, -(path_.minutes.get(i.id) ?? 0), i.id];
+  const sort = (list) => list.sort((a, b) => { const x = rank(a); const y = rank(b); for (let k = 0; k < 3; k++) if (x[k] !== y[k]) return x[k] < y[k] ? -1 : 1; return 0; });
+  const open = all.filter((i) => !workerFor(d, i));
+  for (const i of sort(open.filter((x) => x.verification === 'fixing'))) if (!held(i)) out.push({ role: 'fixer', item: i });
+  for (const i of sort(open.filter((x) => x.verification === 'review' && !readyToVerify(ctx, d, x)))) if (!held(i)) out.push({ role: 'reviewer', item: i });
+  const build = sort(open.filter((x) => readiness(d, x, { approved, deps: effectiveDeps(d.items, x, all) }).ready)); const own = build.filter((x) => !isCapability(x)); const tools = build.filter(isCapability);
+  // New tools are only worth making while project work is left, and they never push project work aside: second place at most.
+  if (all.some((x) => !isCapability(x) && !isVerified(x) && x.hold?.kind !== 'deferred')) own.splice(1, 0, ...tools);
+  for (const i of own) out.push({ role: 'builder', item: i });
+  return out;
+}
+
+function agentFor(item, role, scope) {
+  if (role === 'builder') return BUILDER_AGENT[item.role] ?? 'builder';
+  if (role === 'fixer') return 'fixer';
+  if (scope.mode === 'full') return 'code-reviewer';
+  return item.risk === 'high' && /security/.test(scope.focus ?? '') ? 'security-reviewer' : 'focused-reviewer';
+}
+
+export function reserve(ctx, d, emit, { role, item = null, stage = null, agent, cycle = null, scope = null }) {
+  const n = (d.meta.workerSeq ?? 0) + 1;
+  d.meta.workerSeq = n;
+  const w = {
+    id: `W-${n}`, role, agent, item: item?.id ?? null, stage, cycle, mode: scope?.mode ?? null, snapshot: role === 'reviewer' ? item.snapshot : null, workstream: item?.workstream ?? null, model: modelFor(ctx.config, agent) ?? modelFor(ctx.config, role),
+    status: 'reserved', session: ctx.session, agentId: null, fence: d.meta.coordinator?.fence ?? 0, createdAt: nowIso(ctx.now()), lastSeen: nowIso(ctx.now()),
+  };
+  d.workers[w.id] = w;
+  const fit = matchCapabilities(ctx, d, emit, item, role); w.capabilities = fit.skills.map((s) => s.id);
+  if (fit.agent) Object.assign(w, { profile: fit.agent.id, agent: 'specialist', capabilities: [...w.capabilities, fit.agent.id] });
+  Object.assign(w, writePacket(scoped({ ...ctx, state: d }, item), d, w, { item, scope, fit }));
+  emit('worker.reserved', { item: item?.id, summary: `${w.id}: ${agent} for ${item?.id ?? stage}${cycle ? `, review ${cycle}` : ''}` });
+  return w;
+}
+
+/** Why a builder may not start on a ready task right now, or null. Shared by dispatch, the stop hook and the runner. */
+export function builderObstacle(ctx, d, item) {
+  if (ctx.config.team.enabled && !isCapability(item)) {
+    const claim = d.meta.team?.claims?.[item.id]; const live = claim && Date.parse(claim.expires) > ctx.now();
+    if (live && claim.developer !== ctx.config.team.developer) return `${claim.developer} is working on it`;
+    if (!live) return 'not claimed yet';
+  }
+  if (restricted(d, 'edits')) return 'editing is not possible at the moment';
+  const limit = ctx.config.concurrency.workstreams[item.workstream];
+  if (limit !== undefined && activeWorkers(d).filter((w) => w.role === 'builder' && w.workstream === item.workstream).length >= limit) return `workstream ${item.workstream} is at its limit`;
+  if (isCapability(item) && activeWorkers(d).filter((w) => isCapability(d.items[w.item])).length >= ctx.config.capabilities.maxInProgress) return 'enough capability work is running';
+  const other = ownershipConflict(d, item);
+  if (other) return `${other.id} is working on the same files`;
+  const res = resourceConflict(ctx, d, item);
+  return res ? `${res} is in use` : null;
+}
+
+/** Fill the free capacity. Returns the agents to start. */
+export function dispatch(ctx) {
+  return ctx.store.transact((d, emit) => {
+    ctx.assertCoordinator(d);
+    const started = []; const skipped = []; const cap = capacity(ctx, d); let { free, reviewers } = cap;
+    if (restricted(d, 'agents')) return { started, skipped, capacity: cap };
+    for (const { item, role } of candidates(ctx, d)) {
+      if (free <= 0) { skipped.push({ item: item.id, why: 'all workers are busy' }); continue; }
+      if (role === 'reviewer' && reviewers >= ctx.config.concurrency.reviewers) { skipped.push({ item: item.id, why: 'all reviewers are busy' }); continue; }
+      let scope = null;
+      if (role === 'builder') {
+        const why = builderObstacle(ctx, d, item);
+        if (why) { skipped.push({ item: item.id, why }); continue; }
+        try { Object.assign(item, openWorkspace(scoped({ ...ctx, state: d }, item), item)); } catch (e) { if (e.name !== 'DevPilotError') throw e; addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', title: e.message, source: 'workspace' }); continue; }
+        move(item, 'impl', 'assigned', '', ctx.now());
+      }
+      if (role === 'reviewer') { scope = reviewScope(scoped({ ...ctx, state: d }, item), d, item); reviewers++; }
+      started.push(reserve(ctx, d, emit, { role, item, agent: agentFor(item, role, scope ?? {}), cycle: scope?.cycle ?? null, scope })); free--;
+    }
+    return { started, skipped, capacity: capacity(ctx, d) };
+  });
+}
+
+// ---- what Claude Code reports ------------------------------------------------------------------------------------------
+
+export const ticketIn = (text) => /DEVPILOT-TICKET:\s*(W-\d{1,7})\b/.exec(String(text ?? ''))?.[1] ?? null;
+
+/** May this agent start? Called before every agent launch while orchestration is active. */
+export function launchDecision(ctx, { prompt, agentType, toolUseId, parentAgentId = null }) {
+  return ctx.store.transact((d, emit) => {
+    const id = ticketIn(prompt);
+    if (d.meta.run?.state && d.meta.run.state !== 'running') return { allow: false, reason: `DevPilot Flow is ${d.meta.run.state}. Resume it with /devpilot:resume before starting agents.` };
+    if (!id) {
+      const cap = capacity(ctx, d);
+      if (cap.free <= 0) return { allow: false, reason: `All ${cap.limit} workers are in use. Wait for one to finish.` };
+      return { allow: true, untracked: true, parentAgentId };
+    }
+    const w = d.workers[id];
+    if (!w) return { allow: false, reason: `${id} is not a DevPilot Flow ticket. Run "devpilot next" to get current work.` };
+    if (w.status !== 'reserved' || w.toolUseId) return { allow: false, reason: `${id} has already been used. Each ticket starts one agent.` };
+    const bare = String(agentType ?? '').replace(/^devpilot:/, '');
+    if (bare !== w.agent) return { allow: false, reason: `${id} is for the agent devpilot:${w.agent}, not ${agentType || 'the default agent'}.` };
+    if (w.fence !== (d.meta.coordinator?.fence ?? 0)) return { allow: false, reason: `${id} was issued by an earlier coordinator. Run "devpilot next".` };
+    w.toolUseId = toolUseId ?? 'unknown'; w.lastSeen = nowIso(ctx.now());
+    return { allow: true, ticket: id };
+  });
+}
+
+/** An agent started. The event has no prompt, so it is matched to the oldest launched ticket of that type. */
+export function agentStarted(ctx, { agentId, agentType }) {
+  return ctx.store.transact((d, emit) => {
+    if (Object.values(d.workers).some((w) => w.agentId === agentId && ACTIVE.has(w.status))) return null;
+    const bare = String(agentType ?? '').replace(/^devpilot:/, '');
+    const w = Object.values(d.workers).filter((x) => x.status === 'reserved' && x.toolUseId && !x.agentId && x.agent === bare).sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))[0];
+    const at = nowIso(ctx.now());
+    if (w) {
+      Object.assign(w, { status: 'running', agentId, startedAt: at, lastSeen: at });
+      const item = d.items[w.item];
+      if (item && w.role === 'builder' && item.impl === 'assigned') move(item, 'impl', 'in_progress', '', ctx.now());
+      emit('worker.started', { item: w.item, summary: `${w.id}: ${w.agent} started` });
+      return w.id;
+    }
+    const n = (d.meta.workerSeq ?? 0) + 1; d.meta.workerSeq = n;
+    d.workers[`W-${n}`] = { id: `W-${n}`, role: 'other', agent: agentType || 'agent', item: null, status: 'running', session: ctx.session, agentId, createdAt: at, startedAt: at, lastSeen: at, untracked: true };
+    emit('worker.started', { summary: `W-${n}: ${agentType || 'agent'} started outside the plan. It counts towards the worker limit` });
+    return `W-${n}`;
+  });
+}
+
+export function touchWorker(ctx, agentId) {
+  const w = Object.values(ctx.state.workers).find((x) => x.agentId === agentId && x.status === 'running');
+  if (!w || ctx.now() - Date.parse(w.lastSeen) < 60_000) return; // at most one write a minute for each worker
+  ctx.store.transact((d) => { if (d.workers[w.id]) d.workers[w.id].lastSeen = nowIso(ctx.now()); });
+}
+
+/** Find the result in an agent's last message: a JSON block that names its ticket. */
+export function parseResult(text) {
+  const s = String(text ?? ''); const blocks = [...s.matchAll(/```(?:json)?\s*\n([\s\S]*?)\n\s*```/g)].map((m) => m[1]);
+  const open = s.indexOf('{'); if (open >= 0) blocks.push(s.slice(open, s.lastIndexOf('}') + 1));
+  for (const b of blocks.reverse()) { try { const v = JSON.parse(b); if (v && typeof v === 'object' && /^W-\d+$/.test(v.ticket ?? '')) return v; } catch { /* not the result block */ } }
+  return null;
+}
+
+function finish(ctx, w, status, note) { w.status = status; w.endedAt = nowIso(ctx.now()); w.lastSeen = w.endedAt; if (note) w.note = clip(note, 600); }
+
+/** Put a task back where it can be picked up again after its worker was lost. Work already written is kept. */
+function release(ctx, d, emit, w, why) {
+  const item = d.items[w.item];
+  if (item && w.role === 'builder' && ['assigned', 'in_progress'].includes(item.impl)) {
+    item.lost = (item.lost ?? 0) + 1;
+    move(item, 'impl', 'interrupted', why, ctx.now());
+    if (item.lost >= 3) addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', title: `${item.lost} workers stopped before finishing ${item.id}`, source: 'worker' });
+  }
+  if (item && w.role !== 'builder') {
+    item.lostChecks = (item.lostChecks ?? 0) + 1;
+    if (item.lostChecks >= 5) addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', title: `${item.lostChecks} ${w.role}s in a row returned no usable result for ${item.id}`, source: 'worker' });
+  }
+  if (w.stage && d.stages[w.stage]?.status === 'running') { d.stages[w.stage].status = 'pending'; d.stages[w.stage].attempts = (d.stages[w.stage].attempts ?? 0) + 1; }
+  emit('worker.interrupted', { item: w.item, summary: `${w.id}: ${why}` });
+}
+
+export function reapWorkers(ctx, d, emit) {
+  const now = ctx.now(); let n = 0;
+  for (const w of activeWorkers(d)) {
+    const quiet = (now - Date.parse(w.lastSeen)) / 60_000;
+    if (w.status === 'reserved' && quiet > RESERVED_MINUTES) { finish(ctx, w, 'expired'); release(ctx, d, emit, w, 'the agent was never started'); n++; }
+    else if (w.status === 'running' && quiet > ctx.config.concurrency.timeoutMinutes) { finish(ctx, w, 'interrupted'); release(ctx, d, emit, w, `no sign of life for ${Math.round(quiet)} minutes`); n++; }
+  }
+  return n;
+}
+
+/** After a restart, agents of the earlier session no longer exist. */
+export function interruptSession(ctx, d, emit, { why = 'the session that started it has ended', keep = null } = {}) {
+  for (const w of activeWorkers(d)) {
+    if (keep && w.session === keep) continue;
+    finish(ctx, w, 'interrupted'); release(ctx, d, emit, w, why); }
+}
+
+/**
+ * Accept a result. `runtime` is true only when it came from Claude Code's own "agent finished" event.
+ * A refused result is returned as { accepted: false, reason }, so the agent can be asked to correct it.
+ */
+export function completeWorker(ctx, ticket, result, { runtime = false, agentId = null, applyStage = null } = {}) {
+  return ctx.store.transact((d, emit) => {
+    const w = d.workers[ticket];
+    if (!w) return { accepted: false, reason: `There is no ticket ${ticket}.` };
+    if (w.status === 'finished') return { accepted: true, repeated: true, next: w.next };
+    if (!ACTIVE.has(w.status)) return { accepted: false, final: true, reason: `${ticket} is ${w.status}. Its work has been handed on.` };
+    if (runtime && w.agentId && agentId && w.agentId !== agentId) {
+      // Agents of the same type can start in a different order than their tickets. The ticket in the result is what counts.
+      const other = Object.values(d.workers).find((x) => x.agentId === agentId && ACTIVE.has(x.status));
+      if (other && other.agent === w.agent) { other.agentId = w.agentId; w.agentId = agentId; } else return { accepted: false, reason: `${ticket} belongs to a different agent.` };
+    }
+    if (agentId) w.agentId = agentId;
+    const c = scoped({ ...ctx, state: d }, d.items[w.item]);
+    let next;
+    try {
+      if (w.stage) next = applyStage(c, d, emit, w, result);
+      else if (w.role === 'reviewer') next = recordReview(c, d, emit, d.items[w.item], w, result, { runtime, agentId: w.agentId });
+      else next = recordWork(c, d, emit, d.items[w.item], w, result);
+    } catch (e) {
+      if (e.name !== 'DevPilotError') throw e;
+      if (e.code === 'STALE_REVIEW') { finish(ctx, w, 'discarded', e.message); emit('worker.discarded', { item: w.item, summary: `${w.id}: ${e.message}` }); return { accepted: false, final: true, reason: e.message }; }
+      return { accepted: false, reason: e.message };
+    }
+    const item = d.items[w.item];
+    if (item && w.role !== 'reviewer' && !w.stage) {
+      recordUse(ctx, d, emit, w, result, result.status === 'completed');
+      if (result.status === 'completed') recordProcedures(ctx, d, emit, item, w, result);
+      for (const r of (result.capabilities ?? []).slice(0, 5)) requestCapability(ctx, d, emit, r, { item, worker: w });
+    }
+    if (item && w.role !== 'builder') item.lostChecks = 0;
+    w.next = next?.next ?? null; w.summary = clip(result.summary, 600); w.runtime = runtime;
+    finish(ctx, w, 'finished');
+    emit('worker.finished', { item: w.item, summary: `${w.id}: ${w.agent} finished` });
+    if (next?.next === 'escalate') escalate(ctx, d, emit, item, next);
+    return { accepted: true, next: next?.next ?? null };
+  });
+}
+
+/** An agent ended without a usable result. */
+export function workerLost(ctx, agentId, why) {
+  return ctx.store.transact((d, emit) => {
+    const w = Object.values(d.workers).find((x) => x.agentId === agentId && ACTIVE.has(x.status));
+    if (!w) return null;
+    if (w.untracked) { finish(ctx, w, 'finished'); return w.id; }
+    finish(ctx, w, 'interrupted', why); release(ctx, d, emit, w, why);
+    return w.id;
+  });
+}
+
+function recordWork(ctx, d, emit, item, w, result) {
+  const errors = validate(loadSchema('work-result'), result);
+  if (errors.length) fail('BAD_RESULT', `The result is not valid:\n- ${errors.join('\n- ')}`);
+  const at = ctx.now();
+  for (const t of result.discovered ?? []) d.meta.discovered = [...(d.meta.discovered ?? []), { item: item.id, text: clip(t, 500), at: nowIso(at) }].slice(-100);
+  if (w.role === 'builder') {
+    if (['blocked', 'failed'].includes(result.status)) {
+      item.failures = (item.failures ?? 0) + 1;
+      if (item.impl === 'assigned') move(item, 'impl', 'in_progress', '', at);
+      move(item, 'impl', result.status === 'failed' ? 'failed' : 'interrupted', clip(result.summary, 200), at);
+      if (result.status === 'blocked' || item.failures >= 3) addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', title: clip((result.blockers ?? [])[0] ?? result.summary, 400), evidence: result.summary, source: w.id });
+      return { next: 'blocked' };
+    }
+    if (isCapability(item)) {
+      const cap = d.capabilities[item.capability]; const bad = inspectCapability(ctx, path.join(ctx.root, item.workspace, cap.slug), cap);
+      if (bad.length) fail('UNSAFE_CAPABILITY', `This cannot be accepted yet:\n- ${bad.join('\n- ')}`);
+    }
+    if (result.status === 'partial') fail('PARTIAL', 'The work is only partly done. Finish it, or report it as blocked with the reason.');
+    const snap = takeSnapshot(ctx, d, item, `built by ${w.id}`);
+    acceptOutside(ctx, d, emit, item, snap);
+    if (item.impl === 'assigned') move(item, 'impl', 'in_progress', '', at);
+    move(item, 'impl', 'implemented', `${snap.files.length} file(s)`, at);
+    move(item, 'verification', 'testing', '', at);
+    return { next: 'test' };
+  }
+  // Fixer. What changed is measured from snapshots; the report only explains it.
+  const open = findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED'].includes(f.status) && isBlocking(ctx, f));
+  const reported = new Map((result.fixes ?? []).map((f) => [f.finding, f]));
+  const unknown = open.filter((f) => !reported.has(f.id));
+  if (unknown.length) fail('INCOMPLETE_FIX', `Report on every open finding. Missing: ${unknown.map((f) => f.id).join(', ')}.`);
+  const before = d.snapshots[item.snapshot];
+  const snap = takeSnapshot(ctx, d, item, `fixed by ${w.id}`);
+  const changed = snap.tree !== before.tree;
+  acceptOutside(ctx, d, emit, item, snap);
+  const delta = changed ? ctx.git.changedBetween(before.commit, snap.commit) : [];
+  for (const f of open) {
+    const r = reported.get(f.id); f.attempts += 1;
+    f.fixes = [...(f.fixes ?? []), { worker: w.id, from: before.id, to: snap.id, files: delta, result: r.result, explanation: r.explanation }];
+    if (r.result === 'fixed' && changed) setFinding(ctx, f, 'FIXED', r.explanation);
+  }
+  const stuck = open.filter((f) => f.status !== 'FIXED' && f.attempts >= ctx.config.review.attemptsPerFinding);
+  if (stuck.length) return { next: 'escalate', reason: `${stuck.map((f) => f.id).join(', ')} could not be fixed in ${ctx.config.review.attemptsPerFinding} attempts`, findings: stuck.map((f) => f.id) };
+  if (!changed) return { next: 'fix' };
+  move(item, 'verification', 'testing', '', at);
+  return { next: 'test' };
+}
+
+/**
+ * Files changed outside the task's own list join it, and the reviewer checks why. In the shared folder that is not safe when
+ * another task holds them, because both changes would mix. Separate working copies are merged later, with conflicts shown.
+ */
+function acceptOutside(ctx, d, emit, item, snap) {
+  if (!snap.outside.length) return;
+  const clash = snap.outside.filter((f) => owners(d).some((o) => o.id !== item.id && isCapability(o) === isCapability(item) && filesConflict(o.files, [f])));
+  if (clash.length && !item.workspace) {
+    addFinding(ctx, d, emit, item, { severity: 'high', source: 'engine', category: 'scope', title: `Changed files that belong to another task: ${clash.slice(0, 5).join(', ')}`, expected: 'Only files owned by this task change', actual: clash.join(', '), evidence: `Snapshot ${snap.id}` });
+    return;
+  }
+  snap.outsideAccepted = true;
+  item.files = [...item.files, ...snap.outside];
+  emit('task.files-added', { item: item.id, summary: `${item.id} also changed ${snap.outside.slice(0, 5).join(', ')}. The reviewer will check why` });
+}
+
+export function escalate(ctx, d, emit, item, { reason, findings = [] }) {
+  addBlocker(ctx, d, emit, {
+    item: item.id, kind: 'technical', title: `${item.id}: ${reason}`, source: 'review', findings,
+    options: ['Give guidance and continue fixing', 'Change the approach or split the task', 'Put the task on hold'], recommended: 'Give guidance and continue fixing',
+  });
+}
+
+/** Turn test results into the next step. Failures become findings with stable IDs, and passing runs close them. */
+export function recordTests(ctx, itemId, selection, results) {
+  return ctx.store.transact((d, emit) => {
+    const item = d.items[itemId]; const at = nowIso(ctx.now());
+    if (item.verification !== 'testing') return { next: null };
+    const bad = results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status));
+    const problems = [
+      ...bad.map((r) => ({ key: `test:${r.unit}`, severity: 'high', title: `${r.unit}: ${r.note ?? 'the check fails'}`, expected: 'The check passes', actual: r.note ?? `The check ended with status ${r.status}`, evidence: `${r.evidence}: .devpilot/evidence/${r.evidence}.log`, tests: [r.unit] })),
+      ...selection.missing.map((m) => ({ key: `missing:${m}`, severity: 'high', title: `Required test ${m} does not exist`, expected: `${m} exists and passes`, actual: 'No such test was found', evidence: 'Test discovery' })),
+      ...(!selection.selected.length && item.role !== 'documentation' && d.snapshots[item.snapshot].files.length ? [{ key: 'uncovered', severity: 'high', title: 'No test or check covers this change', expected: 'At least one automated check exercises the change', actual: 'Impact analysis found none', evidence: 'Test selection' }] : []),
+    ];
+    const mine = findingsOf(d, item).filter((f) => f.source === 'test');
+    for (const f of mine) if (!problems.some((p) => p.key === f.key) && f.status !== 'VERIFIED') setFinding(ctx, f, 'VERIFIED', 'The check passes now');
+    for (const p of problems) { const f = mine.find((x) => x.key === p.key); if (f) { setFinding(ctx, f, f.status === 'OPEN' ? 'OPEN' : 'REOPENED', p.actual); f.evidence = p.evidence; f.title = p.title; } else addFinding(ctx, d, emit, item, { ...p, source: 'test', category: 'tests' }); }
+    item.testing = { at, selected: selection.selected.length, total: selection.total, executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length, avoided: selection.total - selection.selected.length, selectionMs: selection.selectionMs, results: results.map((r) => ({ unit: r.unit, status: r.status, evidence: r.evidence, why: r.why ?? r.reason })) };
+    const t = d.meta.testTotals ?? { executed: 0, reused: 0, avoided: 0, ms: 0 };
+    d.meta.testTotals = { executed: t.executed + item.testing.executed, reused: t.reused + item.testing.reused, avoided: t.avoided + item.testing.avoided, ms: t.ms + results.reduce((s, r) => s + (r.durationMs ?? 0), 0) };
+    emit('task.tested', { item: item.id, summary: `${item.id}: ${item.testing.executed} check(s) run, ${item.testing.reused} reused, ${problems.length} problem(s)` });
+    // Before the first review, failures go to the reviewer too, so one fix round can cover everything.
+    if (!problems.length || item.cycle === 0) { move(item, 'verification', 'review', '', ctx.now()); return { next: 'review' }; }
+    const stuck = findingsOf(d, item).filter((f) => f.source === 'test' && ['OPEN', 'REOPENED'].includes(f.status) && f.attempts >= ctx.config.review.attemptsPerFinding);
+    move(item, 'verification', 'fixing', `${problems.length} failing check(s)`, ctx.now());
+    if (stuck.length) { escalate(ctx, d, emit, item, { reason: `${stuck.map((f) => f.id).join(', ')} still fail after ${ctx.config.review.attemptsPerFinding} attempts`, findings: stuck.map((f) => f.id) }); return { next: 'escalate' }; }
+    return { next: 'fix' };
+  });
+}

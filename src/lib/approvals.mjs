@@ -1,0 +1,92 @@
+// Approvals. The engine writes requests; only input typed or chosen by the user can answer them (see hooks/hook.mjs).
+// An approval is bound to exactly what was shown: if the scope or the policies change afterwards, it no longer counts.
+import { clip, fail, hashOf, nowIso, sha256 } from './util.mjs';
+import { policyFingerprint } from './config.mjs';
+import { ancestors, leaves } from './plan.mjs';
+import { isCapability, projectWork } from './spaces.mjs';
+
+const ID = 'A-\\d{1,6}';
+
+export function requestApproval(ctx, d, emit, { kind, title, details = [], binding, items = null, decision = null, item = null }) {
+  const same = Object.values(d.approvals).find((a) => a.status === 'pending' && a.kind === kind && a.item === item && a.decision === decision && (kind !== 'gate' || a.title === title));
+  if (same && same.binding === binding) return same;
+  if (same) { same.status = 'superseded'; same.closedAt = nowIso(ctx.now()); }
+  const n = (d.meta.approvalSeq ?? 0) + 1;
+  d.meta.approvalSeq = n;
+  const a = { id: `A-${n}`, kind, title, details, binding, items, decision, item, status: 'pending', requestedAt: nowIso(ctx.now()) };
+  d.approvals[a.id] = a;
+  emit('approval.requested', { summary: `${a.id}: ${title}` });
+  return a;
+}
+
+/** One request that covers the scope and the policies, so ordinary tasks need no further approval. */
+export function requestScopeApproval(ctx, d, emit) {
+  const all = projectWork(Object.values(d.items));
+  if (!all.length) fail('NO_PLAN', 'There is no plan to approve yet.');
+  const c = ctx.config; const work = projectWork(leaves(d.items));
+  const items = Object.fromEntries(all.map((i) => [i.id, i.scope]));
+  const documents = Object.fromEntries(Object.values(d.stages).filter((s) => s.document && s.hash).map((s) => [s.document, s.hash]));
+  const policy = policyFingerprint(c);
+  const details = [
+    `Scope: ${work.length} task(s) in ${all.filter((i) => i.kind === 'epic').length} epic(s)${work.some((w) => w.deferred) ? `, ${work.filter((w) => w.deferred).length} deferred` : ''}`,
+    ...(Object.keys(documents).length ? [`Documents: ${Object.keys(documents).join(', ')}`] : []),
+    `Mode: ${c.mode}${c.mode === 'strict' ? ' (each task also needs its own approval)' : ''}`,
+    `Workers: at most ${c.concurrency.maxWorkers} at once, in ${c.workspace.strategy === 'worktree' ? 'separate working copies' : 'the project folder'}`,
+    `Reviews: ${c.review.cycles} independent cycles${c.review.earlyExit ? '. Asks to stop after the first clean review' : ''}`,
+    `Testing: affected checks for each task, ${c.tests.deliveryScope === 'all' ? 'every check' : 'affected checks'} before delivery`,
+    `Commits: ${c.commits.auto ? 'created automatically after verification' : 'not created automatically'}`,
+    `Own skills and agents: ${c.capabilities.enabled ? `created, reviewed and tested automatically for repeated work, at most ${c.capabilities.maxActive}. They stay in this project` : 'off'}`,
+    `Pull requests: ${c.delivery.authorized && c.delivery.provider !== 'none' ? `created automatically (${c.delivery.provider}) for ${c.delivery.routes.map((r) => `${r.source || 'the working branch'} → ${r.target}`).join(', ')}. People approve and merge them` : 'off. Verified commits stay local'}`,
+  ];
+  return requestApproval(ctx, d, emit, { kind: 'scope', title: 'Approve the project scope and execution policies', details, binding: hashOf({ items, policy, documents }), items: { scope: items, policy, documents } });
+}
+
+export function resolveApproval(ctx, d, emit, id, answer, { source, session = null, text = '', note = '' }) {
+  const a = d.approvals[id];
+  if (!a) fail('UNKNOWN_APPROVAL', `There is no approval request ${id}.`);
+  if (a.status !== 'pending') return { changed: false, approval: a };
+  if (!['user-prompt', 'user-question'].includes(source)) fail('NOT_USER_INPUT', 'Only the user can answer an approval request. Type "approve <id>" in the chat.');
+  a.status = answer;
+  a.closedAt = nowIso(ctx.now());
+  a.evidence = { source, session, text: clip(text, 300), hash: sha256(text) };
+  emit(`approval.${answer}`, { summary: `${a.id} ${answer}: ${a.title}` });
+  if (a.kind === 'decision' && a.decision && d.decisions[a.decision]) {
+    const q = d.decisions[a.decision];
+    q.status = answer === 'approved' ? 'approved' : 'rejected';
+    q.answer = answer === 'approved' ? note || q.recommended || 'approved' : note || null;
+    q.approval = a.id; q.answeredAt = a.closedAt;
+  }
+  return { changed: true, approval: a };
+}
+
+/** Read an answer out of something the user typed. Only a message that starts with the answer counts. */
+export function parseAnswer(prompt) {
+  const text = String(prompt ?? '').trim();
+  const m = new RegExp(`^(?:/devpilot:)?(approve|reject)\\s+(${ID}(?:(?:\\s*,\\s*|\\s+and\\s+|\\s+)${ID})*)\\b[\\s:,.-]*([\\s\\S]{0,1000})$`, 'i').exec(text);
+  return m ? { answer: m[1].toLowerCase() === 'approve' ? 'approved' : 'rejected', ids: m[2].toUpperCase().match(/A-\d+/g), note: m[3].trim() } : null;
+}
+
+export function scopeApproval(ctx, d = ctx.state) {
+  const policy = policyFingerprint(ctx.config);
+  const list = Object.values(d.approvals).filter((a) => a.kind === 'scope' && a.status === 'approved');
+  return { current: list.filter((a) => a.items.policy === policy), outdated: list.filter((a) => a.items.policy !== policy) };
+}
+
+/** Is this task inside what the user approved? */
+export function approvalCheck(ctx, d = ctx.state) {
+  if (ctx.config.mode === 'advisory') return () => false;
+  const { current } = scopeApproval(ctx, d);
+  const covered = (it) => current.some((a) => a.items.scope[it.id] === it.scope);
+  const single = new Set(Object.values(d.approvals).filter((a) => a.kind === 'task' && a.status === 'approved').map((a) => `${a.item}:${a.binding}`));
+  return (item) => {
+    // Improving its own tools is part of the approved policies. It never needs a separate approval and never adds scope.
+    if (isCapability(item)) return ctx.config.capabilities.enabled && current.length > 0;
+    if (ctx.config.mode === 'strict' && !single.has(`${item.id}:${item.scope}`)) return false;
+    if (covered(item)) return true;
+    // A micro-task added later is a breakdown of an approved task, as long as it claims no new requirement or higher risk.
+    const parent = item.kind === 'micro' ? ancestors(d.items, item)[1] : null;
+    return !!parent && covered(parent) && !(item.risk === 'high' && parent.risk !== 'high') && (item.requirements ?? []).every((r) => (parent.requirements ?? []).includes(r));
+  };
+}
+
+export const earlyExitApproved = (ctx, d = ctx.state) => ctx.config.review.earlyExit && scopeApproval(ctx, d).current.length > 0;

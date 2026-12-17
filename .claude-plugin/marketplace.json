@@ -1,0 +1,16 @@
+{
+  "name": "devpilot-local",
+  "owner": {
+    "name": "DevPilot Flow"
+  },
+  "metadata": {
+    "description": "Local source for the DevPilot Flow plugin"
+  },
+  "plugins": [
+    {
+      "name": "devpilot",
+      "source": "./",
+      "description": "Plan, build, review, test and deliver software with parallel agents"
+    }
+  ]
+}

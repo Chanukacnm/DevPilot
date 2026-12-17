@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Result of one review cycle",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "ticket": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 60
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "changes_requested"
+      ]
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000
+    },
+    "acceptance": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "result": {
+            "type": "string",
+            "enum": [
+              "MET",
+              "PARTIAL",
+              "MISSED",
+              "NOT_VERIFIED",
+              "BLOCKED"
+            ]
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1500
+          }
+        },
+        "required": [
+          "id",
+          "result",
+          "evidence"
+        ]
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "severity": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "file": {
+            "type": "string",
+            "maxLength": 400
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 60
+          },
+          "requirement": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "expected": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "actual": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 3000
+          },
+          "correction": {
+            "type": "string",
+            "maxLength": 3000
+          },
+          "tests": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 300
+            }
+          }
+        },
+        "required": [
+          "severity",
+          "title",
+          "expected",
+          "actual",
+          "evidence"
+        ]
+      }
+    },
+    "verified": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "finding": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60
+          },
+          "result": {
+            "type": "string",
+            "enum": [
+              "verified",
+              "reopened"
+            ]
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
+        },
+        "required": [
+          "finding",
+          "result",
+          "evidence"
+        ]
+      }
+    }
+  },
+  "required": [
+    "ticket",
+    "verdict",
+    "summary",
+    "acceptance",
+    "findings"
+  ]
+}

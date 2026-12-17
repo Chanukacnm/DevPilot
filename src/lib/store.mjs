@@ -1,0 +1,188 @@
+// Project state: an append-only journal plus an atomic snapshot.
+//
+// Every change goes through transact(). It takes a lock, loads the latest state, lets the caller change a draft, and
+// records what changed as one journal entry per event. The journal is the source of truth: the snapshot is only a
+// faster way to load it and can always be rebuilt. Entries are hash-chained, so edits and gaps are detectable.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { clone, fail, nowIso, readJson, sha256, shortId, sleepSync, writeFileAtomic } from './util.mjs';
+
+export const SCHEMA_VERSION = 1;
+const COLLECTIONS = ['items', 'findings', 'reviews', 'snapshots', 'workers', 'evidence', 'runs', 'decisions', 'blockers', 'approvals', 'commits', 'prs', 'routes', 'sources', 'instructions', 'notifications', 'stages', 'sessions', 'capabilities', 'patterns'];
+const LOCK_STALE_MS = 30_000;
+
+export const emptyState = () => ({ schema: SCHEMA_VERSION, meta: {}, ...Object.fromEntries(COLLECTIONS.map((c) => [c, {}])) });
+
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+/** Cross-process lock. A lock is taken over only when its owner is gone, or it is too old to belong to live work. */
+export function withLock(file, fn, { timeoutMs = 15_000, staleMs = LOCK_STALE_MS } = {}) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const token = `${process.pid}-${shortId(6)}`;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const fd = fs.openSync(file, 'wx');
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, host: os.hostname(), token, at: Date.now() }));
+      fs.closeSync(fd);
+      break;
+    } catch (e) {
+      if (!['EEXIST', 'EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+      let owner = null; let age = 0;
+      try { age = Date.now() - fs.statSync(file).mtimeMs; owner = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* being created or removed */ }
+      const dead = owner ? owner.host === os.hostname() && !alive(owner.pid) : age > 2_000;
+      if (dead || age > staleMs) {
+        // Rename first: only one waiter can win the rename, so two waiters never both remove a lock.
+        const grave = `${file}.${token}.stale`;
+        try {
+          fs.renameSync(file, grave);
+          const moved = readJson(grave, null);
+          if (owner && moved && moved.token !== owner.token) { try { fs.linkSync(grave, file); } catch { /* a newer owner exists */ } }
+          fs.rmSync(grave, { force: true });
+        } catch { /* another waiter took it */ }
+        continue;
+      }
+      if (Date.now() > deadline) fail('LOCKED', `State is locked by process ${owner?.pid ?? 'unknown'}. Try again shortly.`);
+      sleepSync(8 + Math.floor(Math.random() * 20));
+    }
+  }
+  try { return fn(); } finally {
+    try { if (JSON.parse(fs.readFileSync(file, 'utf8')).token === token) fs.rmSync(file, { force: true }); } catch { /* already released */ }
+  }
+}
+
+function diffState(before, after) {
+  const patch = {};
+  for (const c of ['meta', ...COLLECTIONS]) {
+    const a = before[c] ?? {}; const b = after[c] ?? {};
+    for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+      if (!(k in b)) patch[`${c}/${k}`] = null;
+      else if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) patch[`${c}/${k}`] = b[k];
+    }
+  }
+  return patch;
+}
+export function applyPatch(state, patch) {
+  for (const [key, value] of Object.entries(patch)) {
+    const cut = key.indexOf('/'); const c = key.slice(0, cut); const k = key.slice(cut + 1);
+    if (['__proto__', 'constructor', 'prototype'].includes(k) || (c !== 'meta' && !COLLECTIONS.includes(c))) continue;
+    state[c] ??= {};
+    if (value === null) delete state[c][k]; else state[c][k] = value;
+  }
+  return state;
+}
+const chain = (prev, body) => sha256(`${prev}\n${JSON.stringify(body)}`);
+
+export class Store {
+  constructor(root, { dir = '.devpilot', clock = () => Date.now() } = {}) {
+    this.root = path.resolve(root);
+    this.dir = path.join(this.root, dir);
+    this.stateDir = path.join(this.dir, 'state');
+    this.journalFile = path.join(this.stateDir, 'journal.jsonl');
+    this.snapshotFile = path.join(this.stateDir, 'snapshot.json');
+    this.lockFile = path.join(this.stateDir, 'state.lock');
+    this.clock = clock;
+  }
+
+  get exists() { return fs.existsSync(this.journalFile) || fs.existsSync(this.snapshotFile); }
+
+  /** Journal entries. A torn final line is what a crash during an append leaves behind, so it is dropped and reported. */
+  readJournal(fromOffset = 0) {
+    let buf;
+    try {
+      const fd = fs.openSync(this.journalFile, 'r');
+      try { const size = fs.fstatSync(fd).size; buf = Buffer.alloc(Math.max(0, size - fromOffset)); fs.readSync(fd, buf, 0, buf.length, fromOffset); } finally { fs.closeSync(fd); }
+    } catch (e) { if (e.code === 'ENOENT') return { entries: [], end: 0, torn: false }; throw e; }
+    const lastBreak = buf.lastIndexOf(10);
+    const torn = lastBreak !== buf.length - 1 && buf.length > 0;
+    const entries = [];
+    const text = buf.subarray(0, lastBreak + 1).toString('utf8');
+    for (const line of text.split('\n')) {
+      if (!line) continue;
+      try { entries.push(JSON.parse(line)); } catch { fail('JOURNAL_CORRUPT', `The state journal has an unreadable entry after sequence ${entries.at(-1)?.seq ?? '(start)'}. Run "devpilot doctor".`); }
+    }
+    return { entries, end: fromOffset + lastBreak + 1, torn };
+  }
+
+  load() {
+    let snap = null;
+    try { snap = readJson(this.snapshotFile, null); } catch { snap = null; } // rebuilt from the journal below
+    if (snap && snap.schema > SCHEMA_VERSION) fail('SCHEMA_NEWER', `This project was written by a newer version of DevPilot Flow (schema ${snap.schema}). Update the plugin.`);
+    const size = fs.existsSync(this.journalFile) ? fs.statSync(this.journalFile).size : 0;
+    if (snap && snap.offset > size) snap = null;
+    const base = snap ?? { seq: 0, hash: '', offset: 0, state: emptyState() };
+    const { entries, end, torn } = this.readJournal(base.offset);
+    const state = { ...emptyState(), ...base.state };
+    let { seq, hash } = base;
+    for (const e of entries) { applyPatch(state, e.patch ?? {}); seq = e.seq; hash = e.hash; }
+    return { state, seq, hash, offset: end || base.offset, torn };
+  }
+
+  read() { return this.load().state; }
+
+  /**
+   * Change state. fn receives a draft and an emit(type, info) function. Each event may carry a `key`: an event whose key
+   * was already recorded is refused by emit (returns false), which makes retried operations harmless.
+   */
+  transact(fn, { actor = 'engine' } = {}) {
+    return withLock(this.lockFile, () => {
+      const cur = this.load();
+      if (cur.torn) fs.truncateSync(this.journalFile, cur.offset);
+      const draft = clone(cur.state);
+      draft.meta.keys ??= {};
+      const events = [];
+      const emit = (type, info = {}) => {
+        if (info.key) { if (draft.meta.keys[info.key]) return false; draft.meta.keys[info.key] = 1; }
+        events.push({ type, ...info });
+        return true;
+      };
+      const result = fn(draft, emit);
+      if (result && typeof result.then === 'function') fail('ASYNC_TRANSACTION', 'A state transaction must be synchronous.');
+      const patch = diffState(cur.state, draft);
+      if (!events.length && !Object.keys(patch).length) return result;
+      if (!events.length) events.push({ type: 'state.updated' });
+      let { seq, hash } = cur; let out = '';
+      events.forEach((ev, i) => {
+        const body = { seq: ++seq, ts: nowIso(this.clock()), actor, ...ev, patch: i === events.length - 1 ? patch : {} };
+        hash = chain(hash, body);
+        out += `${JSON.stringify({ ...body, hash })}\n`;
+      });
+      fs.mkdirSync(this.stateDir, { recursive: true });
+      const fd = fs.openSync(this.journalFile, 'a');
+      try { fs.writeFileSync(fd, out); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      const offset = fs.statSync(this.journalFile).size;
+      writeFileAtomic(this.snapshotFile, JSON.stringify({ schema: SCHEMA_VERSION, seq, hash, offset, state: draft }));
+      return result;
+    });
+  }
+
+  /** Recompute the hash chain from the start. */
+  verify() {
+    const { entries, torn } = this.readJournal(0);
+    let hash = ''; let expected = 1; const problems = [];
+    const state = emptyState();
+    for (const e of entries) {
+      const { hash: recorded, ...body } = e;
+      if (e.seq !== expected) problems.push(`Sequence jumps from ${expected - 1} to ${e.seq}`);
+      if (chain(hash, body) !== recorded) { problems.push(`Entry ${e.seq} does not match its hash`); break; }
+      hash = recorded; expected = e.seq + 1; applyPatch(state, e.patch ?? {});
+    }
+    if (torn) problems.push('The last entry was cut off by an interruption (recovered automatically on the next change)');
+    const live = this.load();
+    if (!problems.length && JSON.stringify(sortTop(live.state)) !== JSON.stringify(sortTop({ ...emptyState(), ...state }))) problems.push('The snapshot does not match the journal');
+    return { ok: problems.length === 0, entries: entries.length, problems };
+  }
+
+  rebuildSnapshot() {
+    return withLock(this.lockFile, () => { fs.rmSync(this.snapshotFile, { force: true }); const l = this.load(); writeFileAtomic(this.snapshotFile, JSON.stringify({ schema: SCHEMA_VERSION, seq: l.seq, hash: l.hash, offset: l.offset, state: l.state })); return l.seq; });
+  }
+
+  recent(limit = 30) {
+    let size; try { size = fs.statSync(this.journalFile).size; } catch { return []; }
+    let from = Math.max(0, size - 512 * 1024);
+    if (from > 0) { const fd = fs.openSync(this.journalFile, 'r'); try { const b = Buffer.alloc(size - from); fs.readSync(fd, b, 0, b.length, from); const nl = b.indexOf(10); if (nl < 0) return []; from += nl + 1; } finally { fs.closeSync(fd); } }
+    return this.readJournal(from).entries.filter((e) => e.type !== 'state.updated').slice(-limit).map(({ patch, hash, ...e }) => e);
+  }
+}
+const sortTop = (s) => Object.fromEntries(Object.keys(s).sort().map((k) => [k, s[k] && typeof s[k] === 'object' ? Object.fromEntries(Object.entries(s[k]).sort(([a], [b]) => (a < b ? -1 : 1))) : s[k]]));

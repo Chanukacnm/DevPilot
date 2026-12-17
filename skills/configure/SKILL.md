@@ -1,0 +1,15 @@
+---
+name: configure
+description: "Change DevPilot Flow settings: workers, reviews, tests, pull requests, team. Use for /devpilot:configure."
+argument-hint: "[setting] [value]"
+---
+
+# Configure
+
+Request: $ARGUMENTS
+
+`devpilot config` shows the project's own settings, `devpilot config --effective` all of them, `devpilot config set <name> <value>` changes one. Values can be JSON.
+
+Common ones: `concurrency.maxWorkers`, `concurrency.reviewers`, `review.cycles`, `tests.units`, `tests.discover`, `delivery.provider` (github, azure-devops, simulated, none), `delivery.routes`, `delivery.authorized`, `workspace.strategy` (worktree, shared), `team.enabled`, `capabilities.enabled`.
+
+Changing a policy the user approved makes a new approval necessary. Turn on delivery or team coordination only when the user asked for it.

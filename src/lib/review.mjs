@@ -1,0 +1,158 @@
+// The five-cycle review engine and the verification gate.
+//
+// Cycle 1 covers the whole task. Every later cycle covers only what changed since the snapshot that was reviewed last:
+//   delta:    something changed. The reviewer sees that change, the findings it addresses and what it affects.
+//   expanded: the change touches a sensitive area, so the files that depend on it are included.
+//   confirm:  nothing changed. A short independent check with one focus, reusing valid evidence.
+import { clip, fail, findSecrets, matchesAny, nowIso } from './util.mjs';
+import { loadSchema, validate } from './schema.mjs';
+import { move } from './lifecycle.mjs';
+import { approvalCheck, earlyExitApproved } from './approvals.mjs';
+import { currentTree } from './workspace.mjs';
+import { latestResult, taskSelection } from './testing.mjs';
+
+export const FOCUS = ['requirements coverage and correct behaviour', 'security, privacy and permissions', 'error handling, concurrency and regression risk', 'final acceptance of every criterion'];
+const OPEN = new Set(['OPEN', 'REOPENED']);
+
+export const findingsOf = (d, item) => Object.values(d.findings).filter((f) => f.item === item.id);
+export const isBlocking = (ctx, f) => ctx.config.review.blocking.includes(f.severity);
+export const openBlocking = (ctx, d, item) => findingsOf(d, item).filter((f) => OPEN.has(f.status) && isBlocking(ctx, f));
+export const reviewsOf = (d, item) => Object.values(d.reviews).filter((r) => r.item === item.id && r.round === (item.round ?? 0)).sort((a, b) => a.cycle - b.cycle);
+
+export function addFinding(ctx, d, emit, item, f) {
+  const n = (d.meta.findingSeq ?? 0) + 1;
+  d.meta.findingSeq = n;
+  const rec = { id: `F-${n}`, item: item.id, cycle: item.cycle, source: 'review', file: '', line: 0, category: '', requirement: '', correction: '', tests: [], ...f, status: 'OPEN', attempts: 0, openedIn: item.snapshot, openedAt: nowIso(ctx.now()), history: [{ at: nowIso(ctx.now()), status: 'OPEN' }] };
+  d.findings[rec.id] = rec;
+  emit('finding.opened', { item: item.id, summary: `${rec.id} (${rec.severity}): ${clip(rec.title, 140)}` });
+  return rec;
+}
+export function setFinding(ctx, f, status, note = '') {
+  if (f.status === status) return;
+  f.status = status;
+  f.history.push({ at: nowIso(ctx.now()), status, ...(note ? { note: clip(note, 500) } : {}) });
+}
+
+/** What the next review has to look at. Calculated from snapshots, never from what an agent says it changed. */
+export function reviewScope(ctx, d, item) {
+  const snap = d.snapshots[item.snapshot];
+  const cycle = item.cycle + 1;
+  const done = reviewsOf(d, item); const last = done.at(-1);
+  const pending = findingsOf(d, item).filter((f) => f.status === 'FIXED');
+  if (!last) return { cycle, mode: 'full', from: item.base, to: snap.commit, files: snap.files, pending, focus: null };
+  const prev = d.snapshots[last.snapshot];
+  if (prev.tree === snap.tree) return { cycle, mode: 'confirm', from: prev.commit, to: snap.commit, files: [], pending, focus: FOCUS[Math.max(0, cycle - 2) % FOCUS.length] };
+  if (prev.base !== snap.base) return { cycle, mode: 'expanded', from: snap.base, to: snap.commit, files: snap.files, pending, sensitive: [], moved: true, focus: cycle >= ctx.config.review.cycles ? FOCUS.at(-1) : null };
+  const files = ctx.git.changedBetween(prev.commit, snap.commit);
+  const sensitive = files.filter((f) => matchesAny(f, ctx.config.review.expandOn));
+  return { cycle, mode: sensitive.length || item.risk === 'high' ? 'expanded' : 'delta', from: prev.commit, to: snap.commit, files, pending, sensitive, focus: cycle >= ctx.config.review.cycles ? FOCUS.at(-1) : null };
+}
+
+/** Record a finished review. Incomplete or inconsistent results are refused, so the cycle has to be done properly. */
+export function recordReview(ctx, d, emit, item, worker, result, { runtime, agentId }) {
+  const errors = validate(loadSchema('review-result'), result);
+  if (errors.length) fail('BAD_RESULT', `The review result is not valid:\n- ${errors.join('\n- ')}`);
+  if (item.verification !== 'review') fail('NOT_IN_REVIEW', `${item.id} is not waiting for a review.`);
+  if (worker.cycle !== item.cycle + 1) fail('STALE_REVIEW', `${worker.id} belongs to cycle ${worker.cycle}, but ${item.id} is on cycle ${item.cycle + 1}.`);
+  if (worker.snapshot !== item.snapshot) fail('STALE_REVIEW', `${item.id} changed while ${worker.id} was reviewing it.`);
+  if (ctx.config.review.requireRuntimeEvidence && !runtime) fail('NO_RUNTIME_EVIDENCE', 'A review counts only when Claude Code reports that the reviewer finished. It cannot be entered by hand.');
+  const authors = Object.values(d.workers).filter((w) => w.item === item.id && ['builder', 'fixer'].includes(w.role) && w.agentId).map((w) => w.agentId);
+  if (agentId && authors.includes(agentId)) fail('NOT_INDEPENDENT', 'The agent that wrote this code cannot review it.');
+
+  const scope = reviewScope(ctx, d, item);
+  const known = new Set(item.acceptance.map((a) => a.id));
+  const answered = new Map(result.acceptance.filter((a) => known.has(a.id)).map((a) => [a.id, a]));
+  const final = scope.cycle >= ctx.config.review.cycles || earlyExitApproved(ctx, d);
+  if (scope.mode === 'full' || final) {
+    const missing = [...known].filter((k) => !answered.has(k));
+    if (missing.length) fail('INCOMPLETE_REVIEW', `This cycle must report on every acceptance criterion. Missing: ${missing.join(', ')}.`);
+  }
+  const checked = new Map((result.verified ?? []).map((v) => [v.finding, v]));
+  const unanswered = scope.pending.filter((f) => !checked.has(f.id));
+  if (unanswered.length) fail('INCOMPLETE_REVIEW', `Every fixed finding must be checked individually. Missing: ${unanswered.map((f) => f.id).join(', ')}.`);
+  const blockingNew = result.findings.filter((f) => isBlocking(ctx, f));
+  const notMet = [...answered.values()].filter((a) => a.result !== 'MET');
+  const reopened = scope.pending.filter((f) => checked.get(f.id).result === 'reopened');
+  if (result.verdict === 'changes_requested' && !result.findings.length && !reopened.length && !notMet.length) fail('INCOMPLETE_REVIEW', 'Changes were requested without a finding that says what is wrong.');
+
+  item.cycle = scope.cycle;
+  const at = nowIso(ctx.now());
+  for (const f of scope.pending) {
+    const v = checked.get(f.id);
+    setFinding(ctx, f, v.result === 'verified' ? 'VERIFIED' : 'REOPENED', v.evidence);
+    f.verification = { cycle: scope.cycle, result: v.result, evidence: v.evidence, worker: worker.id };
+  }
+  const created = result.findings.map((f) => addFinding(ctx, d, emit, item, { ...f, cycle: scope.cycle, worker: worker.id }));
+  for (const a of item.acceptance) {
+    const r = answered.get(a.id);
+    if (!r) continue;
+    Object.assign(a, { result: r.result, evidence: r.evidence, cycle: scope.cycle });
+    const open = findingsOf(d, item).some((f) => OPEN.has(f.status) && f.requirement === a.id);
+    if (r.result !== 'MET' && !open && !blockingNew.some((f) => f.requirement === a.id)) {
+      created.push(addFinding(ctx, d, emit, item, { severity: 'high', title: `${a.id} is ${r.result.toLowerCase().replace('_', ' ')}`, category: 'requirements', requirement: a.id, expected: a.text, actual: r.evidence, evidence: r.evidence, cycle: scope.cycle, worker: worker.id }));
+    }
+  }
+  const id = `${item.id}-R${item.round ? `${item.round}.` : ''}${scope.cycle}`;
+  const open = openBlocking(ctx, d, item);
+  d.reviews[id] = {
+    id, item: item.id, round: item.round ?? 0, cycle: scope.cycle, mode: scope.mode, focus: scope.focus, snapshot: item.snapshot, from: scope.from, to: scope.to, files: scope.files, worker: worker.id, agentId: agentId ?? null, runtime: !!runtime,
+    verdict: open.length ? 'changes_requested' : 'pass', stated: result.verdict, summary: result.summary, findings: created.map((f) => f.id), verified: scope.pending.filter((f) => f.status === 'VERIFIED').map((f) => f.id), reopened: reopened.map((f) => f.id),
+    packetBytes: worker.packetBytes ?? null, startedAt: worker.startedAt ?? worker.createdAt, at,
+  };
+  emit('review.finished', { item: item.id, summary: `Review ${scope.cycle}/${ctx.config.review.cycles} (${scope.mode}): ${open.length ? `${open.length} finding(s) to fix` : 'clean'}` });
+
+  if (open.length) {
+    const limit = ctx.config.review.cycles + ctx.config.review.extraCycles;
+    if (scope.cycle >= limit) return { next: 'escalate', reason: `${open.length} finding(s) are still open after ${scope.cycle} review cycles`, findings: open.map((f) => f.id) };
+    const stuck = open.filter((f) => f.attempts >= ctx.config.review.attemptsPerFinding);
+    if (stuck.length) return { next: 'escalate', reason: `${stuck.map((f) => f.id).join(', ')} could not be fixed in ${ctx.config.review.attemptsPerFinding} attempts`, findings: stuck.map((f) => f.id) };
+    move(item, 'verification', 'fixing', `review ${scope.cycle}`, ctx.now());
+    return { next: 'fix', findings: open.map((f) => f.id) };
+  }
+  return { next: final ? 'verify' : 'review' };
+}
+
+/** The last review was the final one, it was clean and it covered exactly the current content. */
+export function readyToVerify(ctx, d, item) {
+  if (item.verification !== 'review') return false;
+  const last = reviewsOf(d, item).at(-1);
+  return !!last && last.snapshot === item.snapshot && last.verdict === 'pass' && (item.cycle >= ctx.config.review.cycles || earlyExitApproved(ctx, d)) && !findingsOf(d, item).some((f) => f.status === 'FIXED' || (OPEN.has(f.status) && isBlocking(ctx, f)));
+}
+
+/** Everything that must be true before a task counts as verified. Returns the reasons it is not, as { code, text }. */
+export function verificationProblems(ctx, d, item) {
+  const out = []; const add = (code, text) => out.push({ code, text }); const snap = d.snapshots[item.snapshot];
+  if (!snap) return [{ code: 'NO_SNAPSHOT', text: 'There is no snapshot of the work' }];
+  const done = reviewsOf(d, item);
+  if (item.cycle < ctx.config.review.cycles && !earlyExitApproved(ctx, d)) add('CYCLES', `Only ${item.cycle} of ${ctx.config.review.cycles} review cycles are complete`);
+  if (done.at(-1)?.snapshot !== item.snapshot) add('UNREVIEWED', 'The latest content has not been reviewed');
+  if (ctx.config.review.requireRuntimeEvidence && done.some((r) => !r.runtime)) add('NO_RUNTIME_EVIDENCE', 'A review has no runtime evidence');
+  const open = openBlocking(ctx, d, item);
+  if (open.length) add('OPEN_FINDINGS', `Findings are still open: ${open.map((f) => f.id).join(', ')}`);
+  const waiting = findingsOf(d, item).filter((f) => f.status === 'FIXED');
+  if (waiting.length) add('UNCHECKED_FIXES', `Fixes have not been checked: ${waiting.map((f) => f.id).join(', ')}`);
+  const unmet = item.acceptance.filter((a) => a.result !== 'MET');
+  if (unmet.length) add('ACCEPTANCE', `Acceptance criteria are not met: ${unmet.map((a) => a.id).join(', ')}`);
+  if (!approvalCheck(ctx, d)(item)) add('APPROVAL', 'The scope approval does not cover this task any more');
+  if (currentTree({ ...ctx, state: d }, item).tree !== snap.tree) add('CHANGED', 'The files changed after the last review');
+  if (snap.outside.length && !snap.outsideAccepted) add('OUTSIDE', `Files outside the task were changed: ${snap.outside.slice(0, 5).join(', ')}`);
+  const secrets = secretsIn(ctx, snap);
+  if (secrets.length) add('SECRETS', `Possible secrets were added: ${secrets.map((s) => `${s.kind} in ${s.file}`).join(', ')}`);
+  if (snap.files.length || item.tests.length) {
+    const sel = taskSelection({ ...ctx, state: d }, item);
+    const invalid = sel.selected.filter((s) => s.action !== 'reuse' && latestResult(d, s.unit, s.fingerprint)?.status !== 'PASSED');
+    if (invalid.length) add('TESTS', `Checks have no valid passing result: ${invalid.slice(0, 5).map((s) => s.unit.id).join(', ')}`);
+    if (sel.missing.length) add('MISSING_TESTS', `Required tests do not exist: ${sel.missing.join(', ')}`);
+    if (!sel.selected.length && item.role !== 'documentation') add('NO_CHECK', 'No check covers this change');
+  }
+  return out;
+}
+
+export function secretsIn(ctx, snap) {
+  const out = [];
+  for (const f of snap.files) {
+    const added = ctx.git.diff(snap.base, snap.commit, [f]).split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++')).map((l) => l.slice(1)).join('\n');
+    for (const s of findSecrets(added)) out.push({ file: f, kind: s.kind });
+  }
+  return out;
+}

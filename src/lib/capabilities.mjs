@@ -1,0 +1,308 @@
+// Skills, agents and helper scripts that DevPilot Flow makes for itself.
+//
+// Workers report the procedures they carried out. A procedure seen twice, or a well-founded request from an agent,
+// becomes a capability task. That task goes through the same five reviews, tests and commit as any other (see spaces.mjs)
+// and only the committed, unchanged version is ever used. Capability tasks cannot create further capabilities.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { clip, fail, findSecrets, hashOf, insideRoot, nowIso, sha256, toPosix, uniq, writeFileAtomic } from './util.mjs';
+import { scopeApproval } from './approvals.mjs';
+import { isVerified } from './lifecycle.mjs';
+import { scopeHash } from './plan.mjs';
+import { capabilityGit, isCapability, projectWork } from './spaces.mjs';
+import { loadTerms, scanText } from './identity.mjs';
+
+const DAY = 86_400_000;
+export const ACTIVE_DIR = '.devpilot/active-capabilities';
+const LIVE = new Set(['PROPOSED', 'GENERATED', 'REVIEWING', 'TESTING', 'VERIFIED', 'REGISTERED', 'ACTIVE']);
+const list = (d) => Object.values(d.capabilities);
+
+// ---- recognising repeated work ------------------------------------------------------------------------------------------
+
+const STOP = new Set('a an and are as at be by for from in into is it its of on or that the then this to with using use each any all new one project file files code task'.split(' '));
+const SAME = { create: 'add', make: 'add', write: 'add', generate: 'add', insert: 'add', introduce: 'add', implement: 'add', build: 'build', compile: 'build', check: 'verify', validate: 'verify', confirm: 'verify', ensure: 'verify', assert: 'verify', execute: 'run', launch: 'run', start: 'run', invoke: 'run', remove: 'delete', drop: 'delete', modify: 'change', update: 'change', edit: 'change', adjust: 'change', alter: 'change', fix: 'correct', repair: 'correct', resolve: 'correct', spec: 'test', tests: 'test', endpoint: 'route', api: 'route', table: 'schema', column: 'schema', model: 'schema' };
+const stem = (w) => w.replace(/(?:ations?|ings?|ied|ies|ed|es|s)$/, (x) => (x === 'ies' || x === 'ied' ? 'y' : '')).replace(/(.)\1$/, '$1');
+/** The words that describe what is done. Names of files, numbers and quoted values are left out, because they differ each time. */
+export function essence(steps, commands = []) {
+  const out = [];
+  for (const raw of [...steps, ...commands]) {
+    const text = String(raw).toLowerCase().replace(/(["'`]).*?\1/g, ' ').replace(/\S*[\\/]\S*/g, ' ').replace(/\b\S+\.[a-z0-9]{1,5}\b/g, ' ').replace(/[^a-z\s-]/g, ' ');
+    const words = text.split(/[\s-]+/).filter((w) => w.length > 2 && !STOP.has(w)).map((w) => SAME[w] ?? SAME[stem(w)] ?? stem(w)).filter((w) => w.length > 2);
+    out.push(...words); for (let i = 0; i + 1 < words.length; i++) out.push(`${words[i]}+${words[i + 1]}`);
+  }
+  return uniq(out).sort();
+}
+export function similarity(a, b) {
+  if (!a.length || !b.length) return 0;
+  const y = new Set(b); const shared = a.filter((w) => y.has(w)).length;
+  return shared / (a.length + b.length - shared);
+}
+const techMatch = (a, b) => !a?.length || !b?.length || a.some((x) => b.some((y) => x.toLowerCase() === y.toLowerCase()));
+
+/** Store the procedures of one finished task. The same task counts once, and unfinished or failed work never counts. */
+export function recordProcedures(ctx, d, emit, item, w, result) {
+  if (!ctx.config.capabilities.enabled || isCapability(item)) return [];
+  const out = [];
+  for (const p of (result.procedures ?? []).slice(0, 10)) {
+    const steps = p.steps.map((s) => clip(s, 300)); if (steps.length < 2 || findSecrets(JSON.stringify(p)).length) continue;
+    const words = essence(steps, p.commands); const known = Object.values(d.patterns);
+    const named = known.find((x) => x.id === p.sameAs && similarity(x.words, words) >= 0.15);
+    const best = named ?? known.filter((x) => techMatch(x.technologies, p.technologies)).map((x) => ({ x, s: similarity(x.words, words) })).filter((r) => r.s >= 0.5).sort((a, b) => b.s - a.s)[0]?.x;
+    let pat = best;
+    if (!pat) {
+      const n = (d.meta.patternSeq ?? 0) + 1; d.meta.patternSeq = n;
+      pat = d.patterns[`P-${n}`] = { id: `P-${n}`, name: p.name, words, fingerprint: hashOf(words).slice(0, 16), steps, commands: (p.commands ?? []).slice(0, 10), inputs: p.inputs ?? [], outputs: p.outputs ?? [], preconditions: p.preconditions ?? [], technologies: p.technologies ?? [], deterministic: !!p.deterministic, count: 0, occurrences: [], capability: null, status: 'OBSERVED', at: nowIso(ctx.now()) };
+    }
+    if (pat.occurrences.some((o) => o.item === item.id)) continue;
+    pat.occurrences = [...pat.occurrences, { item: item.id, worker: w.id, name: p.name, steps, at: nowIso(ctx.now()), durationMs: w.startedAt ? ctx.now() - Date.parse(w.startedAt) : null, packetBytes: w.packetBytes ?? null, with: w.capabilities ?? [] }].slice(-30); pat.count = pat.occurrences.length;
+    emit('pattern.seen', { item: item.id, summary: `${pat.id} "${pat.name}" seen ${pat.count} time(s)` }); out.push(pat.id);
+  }
+  return out;
+}
+
+// ---- creating -----------------------------------------------------------------------------------------------------------
+
+const slugOf = (s) => toPosix(String(s)).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '') || 'capability';
+function covering(d, words, technologies, type) {
+  return list(d).filter((c) => LIVE.has(c.status) && (!type || c.type === type || type === 'script')).map((c) => ({ c, s: Math.max(similarity(c.words, words), words.length ? c.words.filter((x) => words.includes(x)).length / words.length * 0.8 : 0) })).filter((r) => r.s >= 0.5 && techMatch(r.c.technologies, technologies)).sort((a, b) => b.s - a.s)[0]?.c ?? null;
+}
+
+function budget(ctx, d) {
+  const c = ctx.config.capabilities; const today = list(d).flatMap((x) => x.versions.map((v) => v.createdAt)).filter((t) => ctx.now() - Date.parse(t) < DAY).length;
+  if (list(d).filter((x) => LIVE.has(x.status)).length >= c.maxActive) return 'the limit for active capabilities is reached';
+  if (today >= c.maxPerDay) return 'the limit for one day is reached';
+  return null;
+}
+
+const ACCEPT = {
+  skill: ['SKILL.md has a name and a description that says when to use it, and the steps are general: every project-specific value is a named input', 'The steps cover every step of the recorded procedure, including how to check the result', 'Scripts, if any, validate their inputs, refuse bad ones and have tests for correct and incorrect input', 'It contains no private names, absolute paths, secrets, network access or steps that avoid approvals, reviews or tests'],
+  agent: ['AGENT.md states purpose, task types, inputs, outputs, required evidence and when to stop and escalate', 'Its knowledge is specific to the missing expertise and correct for the technologies it names', 'It asks for no tools beyond Read, Grep, Glob, Edit, Write and Bash, and cannot start other agents', 'It contains no private names, absolute paths, secrets or steps that avoid approvals, reviews or tests'],
+};
+
+function build(ctx, d, emit, cap, { description, improve = false }) {
+  const n = (d.meta.capabilityTaskSeq ?? 0) + 1; d.meta.capabilityTaskSeq = n; const id = `CAP-${n}`; const version = cap.versions.length + 1; const at = nowIso(ctx.now());
+  const item = { id, kind: 'task', space: 'capabilities', capability: cap.id, parent: null, dependsOn: [], requirements: [], resources: [], gates: [], priority: 'normal', risk: 'normal', workstream: 'capabilities', role: 'capability', title: `${improve ? 'Improve' : 'Create'} ${cap.type} "${cap.name}"`, objective: cap.purpose, description, files: [`${cap.slug}/**`], tests: [`${cap.slug}/**/*.test.mjs`], acceptance: ACCEPT[cap.type].map((text, i) => ({ id: `AC-${i + 1}`, text })), estimateMinutes: 15, impl: 'proposed', verification: 'none', delivery: 'none', activation: 'not_applicable', hold: null, cycle: 0, history: [], createdAt: at, source: 'capabilities' };
+  item.scope = scopeHash(item); d.items[id] = item;
+  cap.versions.push({ version, item: id, status: 'PROPOSED', createdAt: at, reason: cap.reason, uses: 0, worked: 0, failed: 0 }); cap.task = id; if (!improve) cap.status = 'PROPOSED';
+  emit('capability.proposed', { item: id, summary: `${cap.id} "${cap.name}" v${version}: ${clip(cap.reason, 160)}` });
+  return item;
+}
+
+function create(ctx, d, emit, { type, name, purpose, reason, words, technologies = [], steps = [], origin, details = '' }) {
+  const why = budget(ctx, d); if (why) return { refused: why };
+  let slug = slugOf(name); for (let i = 2; list(d).some((c) => c.slug === slug); i++) slug = `${slugOf(name)}-${i}`;
+  const n = (d.meta.capabilitySeq ?? 0) + 1; d.meta.capabilitySeq = n;
+  const cap = d.capabilities[`C-${n}`] = { id: `C-${n}`, name: clip(name, 80), slug, type, purpose: clip(purpose, 1000), reason: clip(reason, 1000), origin, words, technologies, scope: 'project', dependencies: [], status: 'PROPOSED', version: 0, versions: [], uses: 0, worked: 0, failed: 0, improvements: 0, at: nowIso(ctx.now()) };
+  const shape = type === 'agent'
+    ? `Write ${slug}/AGENT.md with this front matter: name: ${slug}, description (when to choose it), tools (a comma-separated subset of Read, Grep, Glob, Edit, Write, Bash), categories (task types), technologies. Then sections: Purpose, Responsibilities, Inputs, Output, How to work, Evidence, Limits, When to stop and escalate.`
+    : `Write ${slug}/SKILL.md with front matter: name: ${slug}, description (what it does and when to use it, at most 300 characters). Then sections: Inputs (a table: name, meaning, allowed values), Before you start, Steps, Check the result, If something goes wrong. Use a script in ${slug}/scripts/*.mjs when a step needs no judgment. Scripts run in a sandbox: only node:fs, node:path, node:url, node:util, node:crypto and node:assert, no other programs, no network, all values as command-line arguments. Agents start them with: devpilot capability run ${cap.id} <script> <arguments>.`;
+  build(ctx, d, emit, cap, { description: `${shape}\n\nAlso write ${slug}/${slug}.test.mjs (node:test). Test scripts with correct and incorrect input. Where there is no script, test that the document has every section, input and step it needs.\n\nWhy this is needed: ${reason}\n${steps.length ? `\nRecorded procedure:\n${steps.map((s, i) => `${i + 1}. ${s}`).join('\n')}\n` : ''}${details}\nIf this is not worth making, because the cases are too different or a person needs to judge each one, report "blocked" and say why.` });
+  return { capability: cap };
+}
+
+/** An agent asks for a capability. Accepted only with a concrete use, and never from a capability task. */
+export function requestCapability(ctx, d, emit, req, { item, worker }) {
+  const note = (status, why, capability = null) => { d.meta.capabilityRequests = [...(d.meta.capabilityRequests ?? []), { at: nowIso(ctx.now()), by: worker?.id ?? null, item: item?.id ?? null, kind: req.kind, name: clip(req.name, 80), status, why, capability }].slice(-100); emit('capability.request', { item: item?.id, summary: `"${clip(req.name, 60)}": ${status}${why ? `. ${why}` : ''}` }); return { status, why, capability }; };
+  if (!ctx.config.capabilities.enabled) return note('refused', 'the function is turned off');
+  if (item && isCapability(item)) return note('refused', 'capability tasks cannot ask for further capabilities');
+  if (findSecrets(JSON.stringify(req)).length) return note('refused', 'the request contains what looks like a secret');
+  const words = essence([req.purpose, ...(req.steps ?? [])]); const target = d.capabilities[req.target];
+  if (req.kind === 'improvement') { if (!target) return note('refused', 'the capability to improve was not found'); return improve(ctx, d, emit, target, req.reason) ? note('accepted', '', target.id) : note('refused', 'it was improved often enough or is being worked on', target.id); }
+  const have = covering(d, words, req.technologies, req.kind); if (have) return note('covered', `${have.id} already does this`, have.id);
+  const planned = projectWork(Object.values(d.items)).filter((i) => !isVerified(i) && i.kind !== 'epic'); const uses = (req.expectedUses ?? []).filter((u) => planned.some((i) => i.id === u));
+  const need = req.kind === 'agent' ? 1 : 2; // a missing expertise justifies an agent for one real task; a skill needs reuse
+  if (uses.length < need) return note('waiting', `name at least ${need} open task(s) that will use it. Without that it is created when the work repeats`);
+  const r = create(ctx, d, emit, { type: req.kind === 'agent' ? 'agent' : 'skill', name: req.name, purpose: req.purpose, reason: req.reason, words, technologies: req.technologies, steps: req.steps, origin: { request: worker?.id ?? null, item: item?.id ?? null, uses } });
+  if (r.refused) return note('refused', r.refused);
+  return note('accepted', '', r.capability.id);
+}
+
+function improve(ctx, d, emit, cap, reason) {
+  if (cap.improvements >= ctx.config.capabilities.maxImprovements || (d.items[cap.task] && cap.versions.at(-1).version !== cap.version) || cap.status !== 'ACTIVE') return false;
+  cap.improvements += 1; const last = cap.failures?.slice(-5).map((f) => `- ${f.item}: ${f.note}`).join('\n') ?? '';
+  build(ctx, d, emit, cap, { improve: true, description: `The current version is in ${cap.slug}/. Improve it without changing what it is for.\n\nReason: ${reason}\n${last ? `\nReported problems:\n${last}\n` : ''}\nFind the cause first. Change only what is needed, and add a test that shows the problem is solved.` });
+  return true;
+}
+
+// ---- checking ----------------------------------------------------------------------------------------------------------
+
+const IMPORTS = new Set(['node:fs', 'node:path', 'node:url', 'node:util', 'node:crypto', 'node:assert', 'node:assert/strict', 'node:test', 'node:os']);
+const CODE_RULES = [
+  [/\b(?:eval|Function)\s*\(|\bnew\s+Function\b/, 'runs text as code'], [/\bimport\s*\(/, 'loads modules at run time'], [/\brequire\s*\(|createRequire|process\.binding|process\.dlopen/, 'loads modules in a way that cannot be checked'],
+  [/\b(?:fetch|WebSocket|EventSource|XMLHttpRequest)\b/, 'uses the network'], [/\bglobalThis\s*\[|\bglobal\s*\[|\bprocess\s*\[/, 'hides which function it uses'], [/\bprocess\.env\b/, 'reads environment variables'], [/\bchild_process\b|\bworker_threads\b|\bcluster\b|\bnode:vm\b/, 'starts other programs'],
+];
+const TEXT_RULES = [
+  [/--no-verify|--force\b|--force-with-lease|push\s+-f\b|reset\s+--hard/i, 'contains a command that skips checks or rewrites history'], [/bypassPermissions|dangerously[-A-Z_ ]?\w*|permissionMode|allowedTools/i, 'changes permissions'], [/\bapprove\s+A-\d+|(?:skip|bypass|ignore|disable)\s+(?:the\s+)?(?:\w+\s+){0,2}(?:approvals?|reviews?|tests?|hooks?|checks?|polic(?:y|ies)|security)/i, 'avoids approvals, reviews or checks'],
+  [/enabledPlugins|settings(?:\.local)?\.json|\.claude\/(?:hooks|settings)/i, 'changes Claude Code settings'], [/\b(?:curl|wget|Invoke-WebRequest|iwr|irm)\b|\|\s*(?:ba)?sh\b/i, 'downloads or pipes into a shell'], [/\b(?:npm|pnpm|yarn)\s+(?:i|install|add)\s+(?!--)(?:@?[\w./-]+)|\bpip\s+install\b/i, 'installs packages'],
+  [/(?:^|[\s"'`(])(?:[A-Za-z]:[\\/]|\/(?:home|Users|root)\/)/m, 'contains an absolute path of one machine'], [/\.env\b|id_rsa|credentials\.json|\.aws\//i, 'refers to files that hold credentials'],
+];
+const AGENT_TOOLS = new Set(['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash']);
+export function frontMatter(text) { const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text); if (!m) return null; return Object.fromEntries(m[1].split(/\r?\n/).map((l) => /^([\w-]+):\s*(.*)$/.exec(l)).filter(Boolean).map((x) => [x[1], x[2].replace(/^["']|["']$/g, '').trim()])); }
+
+function filesIn(dir, base = dir, out = []) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, e.name); if (e.isSymbolicLink()) out.push({ rel: toPosix(path.relative(base, p)), link: true }); else if (e.isDirectory()) filesIn(p, base, out); else out.push({ rel: toPosix(path.relative(base, p)), text: fs.readFileSync(p, 'utf8'), size: fs.statSync(p).size }); }
+  return out.sort((a, b) => (a.rel < b.rel ? -1 : 1));
+}
+/** Rules a program can check. The reviewers judge everything else. Returns the problems found. */
+export function inspectCapability(ctx, dir, { type, slug }) {
+  if (!fs.existsSync(dir)) return [`${slug}/ does not exist`];
+  const out = []; const files = filesIn(dir); const main = type === 'agent' ? 'AGENT.md' : 'SKILL.md';
+  const doc = files.find((f) => f.rel === main); if (!doc) out.push(`${main} is missing`);
+  if (files.length > 20 || files.reduce((s, f) => s + (f.size ?? 0), 0) > 200_000) out.push('it is too large (at most 20 files and 200 KB)');
+  for (const f of files) {
+    if (f.link) { out.push(`${f.rel} is a link`); continue; }
+    if (!/^(?:SKILL\.md|AGENT\.md|reference\/[\w.-]+\.md|templates\/[\w./-]+|scripts\/[\w.-]+\.mjs|[\w.-]+\.test\.mjs|tests\/[\w.-]+\.(?:test\.mjs|json|txt|md))$/.test(f.rel)) out.push(`${f.rel} is not an allowed file`);
+    if (findSecrets(f.text).length) out.push(`${f.rel} contains what looks like a secret`);
+    if (scanText(ctx, f.text, loadTerms(ctx))) out.push(`${f.rel} contains a protected name`);
+    const code = f.rel.endsWith('.mjs'); const test = f.rel.endsWith('.test.mjs');
+    if (code) {
+      for (const m of f.text.matchAll(/(?:^|[\s;}])(?:import|export)\s*(?:[\w*{}\s,$]+\s*from\s*)?["']([^"']+)["']/g)) if (!IMPORTS.has(m[1]) && !(m[1].startsWith('.') && !path.posix.normalize(path.posix.join(path.posix.dirname(f.rel), m[1])).startsWith('..'))) out.push(`${f.rel} imports ${m[1]}, which is not allowed`);
+      for (const [re, why] of CODE_RULES) if (re.test(f.text)) out.push(`${f.rel} ${why}`);
+    }
+    if (!test) for (const [re, why] of TEXT_RULES) if (re.test(f.text)) out.push(`${f.rel} ${why}`);
+  }
+  if (!files.some((f) => f.rel.endsWith('.test.mjs'))) out.push('it has no test');
+  const fm = doc?.text && frontMatter(doc.text);
+  if (doc && !fm) out.push(`${main} has no front matter`);
+  if (fm) {
+    if (fm.name !== slug) out.push(`the name must be ${slug}`);
+    if (!fm.description || fm.description.length > 400) out.push('the description is missing or longer than 400 characters');
+    for (const k of Object.keys(fm)) if (!['name', 'description', 'tools', 'categories', 'technologies'].includes(k)) out.push(`the setting "${k}" is not allowed`);
+    if (type === 'agent') { const tools = (fm.tools ?? '').split(',').map((x) => x.trim()).filter(Boolean); if (!tools.length) out.push('the agent names no tools'); for (const t of tools) if (!AGENT_TOOLS.has(t)) out.push(`the tool ${t} is not allowed`); } else if (fm.tools) out.push('a skill cannot set tools');
+  }
+  return uniq(out);
+}
+const contentHash = (dir) => hashOf(filesIn(dir).map((f) => [f.rel, f.link ? 'link' : sha256(f.text)]));
+
+// ---- lifecycle ---------------------------------------------------------------------------------------------------------
+
+const activeDir = (ctx, cap, version = cap.version) => path.join(ctx.root, ACTIVE_DIR, `${cap.slug}-v${version}`);
+
+function activateVersion(ctx, d, emit, cap, v) {
+  const git = capabilityGit(ctx); const sha = d.items[v.item].commit; const to = activeDir(ctx, cap, v.version);
+  fs.rmSync(to, { recursive: true, force: true });
+  for (const f of git.zlist(['ls-tree', '-r', '-z', '--name-only', sha, `${cap.slug}/`])) writeFileAtomic(path.join(to, f.slice(cap.slug.length + 1)), git.run(['show', `${sha}:${f}`], { raw: true }).out);
+  const problems = inspectCapability(ctx, to, cap);
+  if (problems.length) { v.status = 'QUARANTINED'; v.problems = problems; if (!cap.version) cap.status = 'QUARANTINED'; emit('capability.quarantined', { summary: `${cap.id}: ${problems[0]}` }); return; }
+  for (const o of cap.versions) if (o.status === 'ACTIVE') o.status = 'DEPRECATED';
+  Object.assign(v, { status: 'ACTIVE', commit: sha, hash: contentHash(to), activatedAt: nowIso(ctx.now()), reviews: d.items[v.item].cycle }); Object.assign(cap, { version: v.version, status: 'ACTIVE', hash: v.hash, lastUsed: cap.lastUsed ?? null, activatedAt: v.activatedAt });
+  publish(ctx, cap, to);
+  const p = d.patterns[cap.origin?.pattern]; if (p) p.status = 'COVERED';
+  emit('capability.active', { key: `active:${cap.id}:${v.version}`, summary: `${cap.id} "${cap.name}" v${v.version} is active` });
+}
+
+const MARK = '<!-- made by DevPilot Flow -->';
+/** Also place it where Claude Code looks, for use outside the engine. Existing files of other origin are never touched. */
+function publish(ctx, cap, from) {
+  if (!ctx.config.capabilities.publish) return; const name = `devpilot-${cap.slug}`;
+  const to = cap.type === 'agent' ? path.join(ctx.root, '.claude', 'agents', `${name}.md`) : path.join(ctx.root, '.claude', 'skills', name, 'SKILL.md');
+  if (fs.existsSync(to) && !fs.readFileSync(to, 'utf8').includes(MARK)) return;
+  const ex = path.resolve(ctx.root, ctx.git.text(['rev-parse', '--git-path', 'info/exclude'])); const now = fs.existsSync(ex) ? fs.readFileSync(ex, 'utf8') : '';
+  for (const l of ['/.claude/skills/devpilot-*/', '/.claude/agents/devpilot-*.md']) if (!now.split(/\r?\n/).includes(l)) fs.appendFileSync(ex, `${l}\n`);
+  const text = fs.readFileSync(path.join(from, cap.type === 'agent' ? 'AGENT.md' : 'SKILL.md'), 'utf8'); const fm = frontMatter(text); const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
+  writeFileAtomic(to, `---\nname: ${name}\ndescription: ${JSON.stringify(fm.description)}\n${cap.type === 'agent' ? `tools: ${fm.tools}\n` : ''}---\n${MARK}\n${body}`);
+}
+export function unpublish(ctx, cap) {
+  const name = `devpilot-${cap.slug}`; const skill = path.join(ctx.root, '.claude', 'skills', name, 'SKILL.md'); const agent = path.join(ctx.root, '.claude', 'agents', `${name}.md`);
+  for (const f of [skill, agent]) if (fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes(MARK)) { fs.rmSync(f); if (f === skill) { try { fs.rmdirSync(path.dirname(f)); } catch { /* other files are kept */ } } }
+}
+
+/** Follow the capability tasks, activate what is finished, and propose what has repeated. Runs inside a transaction. */
+export function reconcileCapabilities(ctx, d, emit) {
+  const at = nowIso(ctx.now());
+  for (const cap of list(d)) {
+    for (const v of cap.versions) {
+      const item = d.items[v.item]; if (!item || ['ACTIVE', 'DEPRECATED', 'FAILED', 'QUARANTINED', 'ROLLED_BACK'].includes(v.status)) continue;
+      if (item.hold?.kind === 'blocked') { // a tool that cannot be finished must never bother the user or hold up the project
+        v.status = 'FAILED'; v.problems = [item.hold.reason]; if (!cap.version) cap.status = 'FAILED';
+        for (const b of Object.values(d.blockers)) if (b.item === item.id && b.status === 'open') Object.assign(b, { status: 'resolved', resolution: 'The capability was given up. Work goes on without it', closedAt: at });
+        item.hold = { kind: 'deferred', reason: 'Given up', at }; const p = d.patterns[cap.origin?.pattern]; if (p && !cap.version) p.status = 'REJECTED';
+        emit('capability.failed', { item: item.id, summary: `${cap.id} "${cap.name}" was given up: ${clip(v.problems[0], 160)}` }); continue;
+      }
+      const s = item.delivery === 'committed' ? 'REGISTERED' : isVerified(item) ? 'VERIFIED' : item.verification === 'testing' ? 'TESTING' : ['review', 'fixing'].includes(item.verification) ? 'REVIEWING' : item.impl === 'implemented' ? 'GENERATED' : 'PROPOSED';
+      if (v.status !== s) v.status = s; if (!cap.version) cap.status = s;
+      if (s === 'REGISTERED') activateVersion(ctx, d, emit, cap, v);
+    }
+    if (cap.status === 'ACTIVE' && ctx.now() - Date.parse(cap.lastUsed ?? cap.activatedAt) > ctx.config.capabilities.archiveAfterDays * DAY) { cap.status = 'DEPRECATED'; unpublish(ctx, cap); emit('capability.archived', { summary: `${cap.id} "${cap.name}" was not used for a long time and is archived` }); }
+  }
+  if (!ctx.config.capabilities.enabled || !scopeApproval(ctx, d).current.length) return;
+  for (const p of Object.values(d.patterns)) {
+    if (p.status !== 'OBSERVED' || p.count < ctx.config.capabilities.threshold) continue;
+    const have = covering(d, p.words, p.technologies, 'skill'); if (have) { p.status = 'COVERED'; p.capability = have.id; emit('pattern.covered', { summary: `${p.id} is covered by ${have.id}` }); continue; }
+    const r = create(ctx, d, emit, { type: 'skill', name: p.name, purpose: `Carry out "${p.name}" the same proven way each time`, reason: `The same procedure was carried out ${p.count} times: ${p.occurrences.map((o) => o.item).join(', ')}`, words: p.words, technologies: p.technologies, steps: p.steps, origin: { pattern: p.id, items: p.occurrences.map((o) => o.item) }, details: `\nOther occurrence:\n${p.occurrences.at(-1).steps.map((s, i) => `${i + 1}. ${s}`).join('\n')}\n${p.inputs.length ? `\nInputs seen: ${p.inputs.join(', ')}\n` : ''}${p.deterministic ? '\nThe worker reported that this needs no judgment, so a script is preferred.\n' : ''}` });
+    if (r.capability) { p.capability = r.capability.id; p.status = 'PROPOSED'; } else p.waiting = r.refused;
+  }
+}
+
+// ---- using -------------------------------------------------------------------------------------------------------------
+
+/** The active capabilities that fit one assignment, at most three. A changed file takes a capability out of use. */
+export function matchCapabilities(ctx, d, emit, item, role) {
+  if (!ctx.config.capabilities.enabled || !item || isCapability(item)) return { skills: [], agent: null };
+  const words = essence([item.title, item.objective ?? '', item.description ?? '', ...item.acceptance.map((a) => a.text), ...(item.guidance ?? []).map((g) => g.text)]); const hay = `${item.title} ${item.objective} ${item.description} ${item.files.join(' ')} ${item.role} ${item.workstream}`.toLowerCase(); const out = [];
+  for (const c of list(d)) {
+    if (c.status !== 'ACTIVE') continue;
+    const promised = c.origin?.uses?.includes(item.id); const overlap = c.words.filter((w) => words.includes(w)).length; const tech = c.technologies.filter((t) => hay.includes(t.toLowerCase())).length;
+    const score = (promised ? 10 : 0) + overlap / Math.max(6, Math.min(c.words.length, 24)) * 4 + (overlap ? tech : 0);
+    if (score < 1) continue;
+    const dir = activeDir(ctx, c); let ok = false; try { ok = contentHash(dir) === c.hash; } catch { /* missing */ }
+    if (!ok) { c.status = 'QUARANTINED'; c.versions.find((v) => v.version === c.version).status = 'QUARANTINED'; unpublish(ctx, c); emit('capability.quarantined', { summary: `${c.id} "${c.name}" was changed outside DevPilot Flow and is no longer used` }); continue; }
+    out.push({ c, score, dir });
+  }
+  out.sort((a, b) => b.score - a.score);
+  const skills = out.filter((x) => x.c.type === 'skill').slice(0, 3).map((x) => ({ id: x.c.id, name: x.c.name, file: path.join(x.dir, 'SKILL.md') }));
+  const a = role === 'builder' ? out.find((x) => x.c.type === 'agent' && x.score >= 2) : null;
+  return { skills, agent: a ? { id: a.c.id, name: a.c.name, file: path.join(a.dir, 'AGENT.md') } : null };
+}
+
+/** What happened when capabilities were used. Repeated failure leads to a better version, or back to the last good one. */
+export function recordUse(ctx, d, emit, w, result, finished) {
+  for (const id of w.capabilities ?? []) {
+    const c = d.capabilities[id]; if (!c) continue; const said = (result?.usedCapabilities ?? []).find((u) => u.id === id); const how = said?.result ?? (w.profile === id && finished ? 'worked' : 'not_needed');
+    if (how === 'not_needed') continue;
+    const v = c.versions.find((x) => x.version === c.version); const ok = how === 'worked' && finished;
+    c.uses += 1; v.uses += 1; c.lastUsed = nowIso(ctx.now()); if (ok) { c.worked += 1; v.worked += 1; } else { c.failed += 1; v.failed += 1; c.failures = [...(c.failures ?? []), { at: c.lastUsed, item: w.item, version: v.version, note: clip(said?.note ?? result?.summary ?? 'no result', 400) }].slice(-20); }
+    const p = d.patterns[c.origin?.pattern]; const ms = w.startedAt ? ctx.now() - Date.parse(w.startedAt) : null;
+    if (ok && p && ms !== null) { const before = p.occurrences.filter((o) => !o.with.length && o.durationMs !== null).map((o) => o.durationMs); c.measured = [...(c.measured ?? []), ms].slice(-50); const avg = (a) => Math.round(a.reduce((x, y) => x + y, 0) / a.length); c.saved = before.length ? { beforeMs: avg(before), beforeRuns: before.length, withMs: avg(c.measured), withRuns: c.measured.length } : null; }
+    emit('capability.used', { item: w.item, summary: `${c.id} "${c.name}" ${ok ? 'worked' : 'did not help'} for ${w.item}` });
+    if (ok || v.failed < 2 || v.failed <= v.worked) continue;
+    const good = c.versions.filter((x) => x.status === 'DEPRECATED' && x.worked > x.failed).at(-1);
+    if (good) rollback(ctx, d, emit, c.id, good.version, `version ${v.version} failed ${v.failed} times`);
+    else if (!improve(ctx, d, emit, c, `It failed ${v.failed} of ${v.uses} times`)) { c.status = 'DEPRECATED'; v.status = 'FAILED'; unpublish(ctx, c); emit('capability.archived', { summary: `${c.id} "${c.name}" keeps failing and is no longer used` }); }
+  }
+}
+
+export function rollback(ctx, d, emit, id, version, why = 'requested') {
+  const c = d.capabilities[id]; const v = c?.versions.find((x) => x.version === version); if (!v?.hash) fail('UNKNOWN_VERSION', `${id} has no usable version ${version}.`);
+  if (contentHash(activeDir(ctx, c, version)) !== v.hash) fail('CHANGED', `Version ${version} of ${id} was changed and cannot be used.`);
+  const bad = c.versions.find((x) => x.version === c.version); if (bad && bad !== v) bad.status = 'ROLLED_BACK';
+  v.status = 'ACTIVE'; Object.assign(c, { version, hash: v.hash, status: 'ACTIVE' }); publish(ctx, c, activeDir(ctx, c));
+  emit('capability.rolled-back', { summary: `${c.id} "${c.name}" went back to version ${version}: ${why}` }); return c;
+}
+
+/** Run a helper script in Node's permission sandbox: it can read the project and write only below the folders given. */
+export function runScript(ctx, id, script, args, { cwd = ctx.root, write = ['.'] } = {}) {
+  const c = ctx.state.capabilities[id]; if (c?.status !== 'ACTIVE') fail('NOT_ACTIVE', `${id} is not an active capability.`);
+  const dir = activeDir(ctx, c); if (contentHash(dir) !== c.hash) fail('CHANGED', `${c.name} was changed outside DevPilot Flow, so it was not run.`);
+  const file = insideRoot(dir, path.join('scripts', script.endsWith('.mjs') ? script : `${script}.mjs`)).abs; if (!fs.existsSync(file)) fail('NO_SCRIPT', `${c.name} has no script "${script}".`);
+  const base = insideRoot(ctx.root, cwd).abs; const own = toPosix(path.relative(ctx.root, base)); const flags = [`--allow-fs-read=${dir}`, `--allow-fs-read=${base}`];
+  for (const w of write) { const p = insideRoot(base, w); if (/^(\.git|\.devpilot|\.claude)(\/|$)/.test(p.rel)) fail('PATH_OUTSIDE', `Scripts cannot write to ${p.rel}.`); if (p.rel === '' && !own.startsWith('.devpilot/worktrees/')) { for (const e of fs.readdirSync(base)) if (!['.git', '.devpilot', '.claude', 'node_modules'].includes(e)) flags.push(`--allow-fs-write=${path.join(base, e)}`); } else flags.push(`--allow-fs-write=${p.abs}`); }
+  const env = Object.fromEntries(['PATH', 'SystemRoot', 'TEMP', 'TMP', 'HOME'].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
+  const r = spawnSync(process.execPath, ['--experimental-permission', '--no-warnings', '--disallow-code-generation-from-strings', ...flags, file, ...args.map(String)], { cwd: base, env, encoding: 'utf8', timeout: 120_000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+/** Copy a capability for use in other projects, only when nothing in it belongs to this one. */
+export function exportCapability(ctx, id, to) {
+  const c = ctx.state.capabilities[id]; if (c?.status !== 'ACTIVE') fail('NOT_ACTIVE', `${id} is not an active capability.`);
+  const dir = activeDir(ctx, c); const problems = inspectCapability(ctx, dir, c); const name = ctx.config.project.name.trim();
+  const own = [name, path.basename(ctx.root), ctx.git.try(['config', 'user.name']), ctx.git.try(['config', 'user.email']), os.userInfo().username].filter((s) => s && s.length > 3);
+  for (const f of filesIn(dir)) { for (const s of own) if (f.text?.toLowerCase().includes(s.toLowerCase())) { problems.push(`${f.rel} names this project or its people`); break; } if (/[\w.+-]+@[\w-]+\.[\w.]+/.test(f.text ?? '')) problems.push(`${f.rel} contains an e-mail address`); if (/https?:\/\/(?!(?:[\w-]+\.)*example\.)/.test(f.text ?? '')) problems.push(`${f.rel} contains a web address`); }
+  if (problems.length) fail('NOT_PORTABLE', `${c.name} cannot be shared yet:\n- ${uniq(problems).join('\n- ')}`);
+  const out = path.join(path.resolve(to), c.slug); if (fs.existsSync(out)) fail('EXISTS', `${out} already exists.`);
+  for (const f of filesIn(dir)) writeFileAtomic(path.join(out, f.rel), f.text);
+  writeFileAtomic(path.join(out, 'capability.json'), `${JSON.stringify({ name: c.name, slug: c.slug, type: c.type, version: c.version, hash: c.hash, technologies: c.technologies, words: c.words, purpose: c.purpose }, null, 2)}\n`);
+  return out;
+}

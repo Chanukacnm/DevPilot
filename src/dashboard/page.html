@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DevPilot Flow</title>
+<style>
+:root { color-scheme: light dark; --bg: #f7f7f5; --card: #fff; --line: #e2e1dc; --text: #1c1c1a; --soft: #66655f; --accent: #1f6f5c; --ok: #1f7a4d; --warn: #96590a; --bad: #b3372b; --track: #e8e7e2; }
+@media (prefers-color-scheme: dark) { :root { --bg: #161715; --card: #1f201e; --line: #343531; --text: #ecebe6; --soft: #a3a29a; --accent: #6cc3ab; --ok: #74c99a; --warn: #e0a954; --bad: #ee8b80; --track: #33342f; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 system-ui, "Segoe UI", sans-serif; }
+main { max-width: 1180px; margin: 0 auto; padding: 24px 16px 48px; }
+header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; justify-content: space-between; }
+h1 { font-size: 20px; margin: 0; } h2 { font-size: 14px; margin: 0 0 10px; }
+section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-top: 14px; overflow-x: auto; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 0 14px; align-items: start; }
+.soft { color: var(--soft); } .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+.bar { height: 10px; border-radius: 5px; background: var(--track); overflow: hidden; margin: 12px 0; } .bar i { display: block; height: 100%; background: var(--accent); }
+.facts { display: flex; flex-wrap: wrap; gap: 6px 22px; } .facts b { font-variant-numeric: tabular-nums; }
+table { width: 100%; border-collapse: collapse; } th { text-align: left; font-weight: 500; color: var(--soft); } th, td { padding: 5px 12px 5px 0; border-top: 1px solid var(--line); vertical-align: top; } tr:first-child th { border-top: 0; } td { overflow-wrap: anywhere; } td.id { white-space: nowrap; font-variant-numeric: tabular-nums; }
+ul { margin: 0; padding: 0; list-style: none; } li { padding: 6px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; } li:first-child { border-top: 0; padding-top: 0; }
+button { font: inherit; color: var(--accent); background: none; border: 0; padding: 6px 0 0; cursor: pointer; } button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+code { font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+<header><h1 id="name">DevPilot Flow</h1><span id="live" class="soft" role="status">Connecting…</span></header>
+<div id="body"></div>
+</main>
+<script>
+'use strict';
+const el = (t, p = {}, ...c) => { const e = document.createElement(t); for (const [k, v] of Object.entries(p)) if (k === 'class') e.className = v; else if (k.startsWith('on')) e[k] = v; else e.setAttribute(k, v); e.append(...c.flat().filter((x) => x !== null && x !== undefined && x !== '')); return e; };
+const card = (title, ...c) => el('section', {}, el('h2', {}, title), ...c);
+const table = (head, rows, empty) => rows.length ? el('table', {}, el('tr', {}, head.map((h) => el('th', { scope: 'col' }, h))), rows.map((r) => el('tr', {}, r.map((c, i) => el('td', i ? {} : { class: 'id' }, c))))) : el('span', { class: 'soft' }, empty);
+const tone = (g) => ({ completed: 'ok', verified: 'ok', blocked: 'bad', failed: 'bad', waiting: 'soft', deferred: 'soft' }[g] ?? '');
+const time = (t) => t ? new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+const words = (s) => String(s ?? '').toLowerCase().replaceAll('_', ' ');
+let all = false; let data = null;
+function link(url, text) { return /^https:\/\//.test(url) ? el('a', { href: url, rel: 'noreferrer noopener', target: '_blank' }, text) : text; }
+function draw() {
+  const o = data; if (!o) return; const b = document.getElementById('body');
+  if (o.error) { b.replaceChildren(card('The state cannot be read', el('p', { class: 'bad' }, o.error))); return; }
+  const p = o.progress; document.title = `${p.total ? `${p.percent} % · ` : ''}${o.project}`; document.getElementById('name').textContent = o.project;
+  const stage = o.stages.find((s) => !['done', 'skipped'].includes(s.status)); const open = o.tasks.filter((t) => t.group === 'active'); const others = o.tasks.filter((t) => t.group !== 'active'); const review = o.tasks.filter((t) => t.cycle && !['completed', 'verified'].includes(t.group));
+  const list = (x) => el('ul', {}, x); const c = o.capabilities; const m = o.metrics;
+  const fact = (n, v, k = '') => el('span', { class: k }, el('b', {}, String(v)), ` ${n}`);
+  b.replaceChildren(
+    card(`${o.run[0].toUpperCase()}${o.run.slice(1)}${o.reason ? `: ${o.reason}` : ''}`,
+      p.total ? [el('div', { class: 'bar', role: 'progressbar', 'aria-label': 'Verified tasks', 'aria-valuemin': '0', 'aria-valuemax': '100', 'aria-valuenow': String(p.percent) }, el('i', { style: `width:${p.percent}%` })), el('div', { class: 'facts' }, fact(`of ${p.total} tasks verified (${p.percent} %)`, p.verified), fact('active', p.active), fact('ready', p.ready), fact('waiting', p.waiting), fact('blocked', p.blocked + p.failed, p.blocked + p.failed ? 'bad' : ''), p.deferred ? fact('deferred', p.deferred, 'soft') : null, fact(`of ${o.capacity.limit} workers`, o.capacity.active), p.delivery ? fact('delivered', p.delivery.delivered) : null)] : el('p', {}, stage ? `Preparing: ${stage.title} (${stage.status})` : 'There is no plan yet'),
+      el('p', { class: 'soft' }, `Coordinator ${o.coordinator}${o.runner ? ', tests and delivery running in the background' : ''}. Last progress ${time(o.lastProgress) || 'none yet'}. ${words(o.activation.mode ?? o.activation.status)}.`)),
+    o.approvals.length ? card('Waiting for you', list(o.approvals.map((a) => el('li', {}, el('b', {}, a.title), el('div', { class: 'soft' }, a.details.join(' · ')), el('div', {}, 'Answer in Claude Code: ', el('code', {}, `approve ${a.id}`)))))) : '',
+    o.blockers.length ? card('Blockers', list(o.blockers.map((x) => el('li', {}, el('span', { class: 'bad' }, `${x.id}${x.item ? ` (${x.item})` : ''} `), x.title, x.recommended ? el('div', { class: 'soft' }, `Recommended: ${x.recommended}`) : '')))) : '',
+    el('div', { class: 'two' },
+      card('Working now', table(['Agent', 'Task', 'Status', 'Time'], o.workers.map((w) => [`${w.id} ${w.agent}`, `${w.item ?? 'Other work'} ${w.title}`, el('span', { class: w.status === 'running' ? 'ok' : 'warn' }, w.cycle ? `${w.status}, review ${w.cycle}` : w.status), w.elapsed]), 'No agents are running')),
+      card('Reviews and fixes', table(['Task', 'Review', 'Open', 'Fixed', 'Checked'], review.map((t) => [t.id, `${t.cycle}/${t.cycles} ${t.status}`, String(t.findings.open), String(t.findings.fixed), String(t.findings.verified)]), 'Nothing is in review'))),
+    card('Tasks', table(['Task', 'Title', 'Status', 'Tests', 'Commit'], [...open, ...(all ? others : others.slice(0, 12))].map((t) => [t.id, t.title, el('span', { class: tone(t.group) }, t.status, t.detail ? el('div', { class: 'soft' }, t.detail) : ''), t.testing ? `${t.testing.run} run, ${t.testing.reused} reused` : '', t.commit ?? '']), 'No tasks yet'), others.length > 12 ? el('button', { onclick: () => { all = !all; draw(); } }, all ? 'Show fewer' : `Show all ${o.tasks.length}`) : ''),
+    el('div', { class: 'two' },
+      card('Pull requests', o.delivery.enabled ? [table(['Request', 'To', 'State', 'Review', 'Checks'], o.delivery.prs.slice(-8).reverse().map((x) => [link(x.url ?? '', x.id ? `#${x.id}` : x.key), x.target, x.state, words(x.review), x.checks]), 'None yet'), el('p', { class: 'soft' }, `Queued: ${o.delivery.queued.join(', ') || 'nothing'}`), ...o.delivery.routes.filter((r) => r.hold || r.error).map((r) => el('p', { class: 'bad' }, `${r.id}: ${r.hold ?? r.error}`))] : el('span', { class: 'soft' }, 'Off. Verified commits stay in this repository')),
+      card('Own skills and agents', c.enabled ? [table(['Name', 'Type', 'Status', 'Used'], c.list.slice(-8).reverse().map((x) => [`${x.name} v${x.version}`, x.type, el('span', { class: x.status === 'ACTIVE' ? 'ok' : ['FAILED', 'QUARANTINED'].includes(x.status) ? 'bad' : '', title: x.versions.map((v) => `v${v.version} ${words(v.status)}`).join(', ') }, words(x.status)), `${x.uses} (${x.worked} worked)${x.saved ? `, ${Math.round(x.saved.beforeMs / 60000)} → ${Math.round(x.saved.withMs / 60000)} min` : ''}`]), 'None yet'), c.patterns.length ? el('p', { class: 'soft' }, `Repeated work seen: ${c.patterns.map((x) => `${x.name} (${x.count})`).join(', ')}`) : ''] : el('span', { class: 'soft' }, 'Off'))),
+    el('div', { class: 'two' },
+      card('Recent activity', list(o.recent.slice(0, 14).map((r) => el('li', {}, el('span', { class: 'soft' }, `${time(r.ts)} `), r.summary)))),
+      card('Effort', table(['Measure', 'Value'], [['Checks run / reused / not needed', `${m.tests.executed} / ${m.tests.reused} / ${m.tests.avoided}`], ['Reviews complete / changes only / confirmations', `${m.reviews.full} / ${m.reviews.changeOnly} / ${m.reviews.confirmations}`], ['Continued automatically', String(m.continuations)], ['Had to be asked to continue', String(m.manualContinues)], ['Time lost while work was ready', `${Math.round(m.idleSeconds / 60)} min`]], '')))
+  );
+}
+const live = document.getElementById('live'); const es = new EventSource('/events');
+es.onmessage = (e) => { data = JSON.parse(e.data); live.textContent = `Updated ${time(data.at ?? Date.now())}`; live.className = 'soft'; draw(); };
+es.onerror = () => { live.textContent = 'Connection lost. The figures may be out of date'; live.className = 'warn'; };
+</script>
+</body>
+</html>

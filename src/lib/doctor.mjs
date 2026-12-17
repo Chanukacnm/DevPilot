@@ -1,0 +1,31 @@
+// Checks the installation and the project. Reports what it saw and repairs only derived files.
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { loadTerms } from './identity.mjs';
+import { openBlockers } from './blockers.mjs';
+import { runnerAlive } from './report.mjs';
+
+export async function doctor(ctx, { repair = false } = {}) {
+  const out = []; const add = (name, ok, text) => out.push({ name, ok, text });
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  add('Node.js', major > 20 || (major === 20 && minor >= 11), `${process.version}${major < 20 ? '. Version 20.11 or later is needed' : ''}`);
+  const g = spawnSync('git', ['--version'], { encoding: 'utf8', windowsHide: true }); const v = /(\d+)\.(\d+)/.exec(g.stdout ?? ''); const okGit = v && (Number(v[1]) > 2 || (Number(v[1]) === 2 && Number(v[2]) >= 40));
+  add('Git', !!okGit, okGit ? v[0] : 'Git 2.40 or later is needed');
+  add('Claude Code session', process.env.CLAUDE_CODE_SESSION_ID ? true : null, process.env.CLAUDE_CODE_SESSION_ID ? 'Commands run inside a session' : 'This command runs outside a Claude Code session');
+  if (!ctx) { add('Project', null, 'This folder is not set up. Use /devpilot:start or /devpilot:init'); return out; }
+  try { void ctx.config; add('Configuration', true, 'valid'); } catch (e) { add('Configuration', false, e.message); return out; }
+  let s; try { s = ctx.store.verify(); } catch (e) { s = { ok: false, problems: [e.message], entries: 0 }; }
+  if (!s.ok && repair && s.problems.every((p) => /snapshot|cut off/.test(p))) { ctx.store.rebuildSnapshot(); ctx.store.transact((d, emit) => emit('state.repaired', { summary: 'The snapshot was rebuilt from the journal' })); s = ctx.store.verify(); }
+  add('Saved state', s.ok, s.ok ? `${s.entries} entries, all intact` : `${s.problems.join('; ')}${s.problems.every((p) => /snapshot|cut off/.test(p)) ? '. Repair with: devpilot doctor --repair' : ''}`);
+  const d = ctx.state; add('Repository', ctx.git.isRepo() && !!ctx.git.head(), ctx.git.branch() ? `branch ${ctx.git.branch()}` : 'not on a branch');
+  if (d.meta.branch && ctx.git.branch() !== d.meta.branch.name) add('Branch', false, `Work belongs to "${d.meta.branch.name}". Switch back, or commits wait`);
+  const seen = d.meta.activation?.checkedAt; add('Activation', d.meta.activation?.status === 'ACTIVE' ? true : null, d.meta.activation?.status === 'ACTIVE' ? `${d.meta.activation.mode.toLowerCase().replaceAll('_', ' ')}, checked ${seen}` : 'not active. Use /devpilot:activate');
+  const observed = Object.values(d.workers).some((w) => w.runtime); add('Hooks', observed ? true : null, observed ? 'Claude Code has reported finished agents' : 'No agent result has arrived through a hook yet. This is confirmed with the first agent');
+  const log = path.join(ctx.root, '.devpilot', 'logs', 'hooks.log'); if (fs.existsSync(log)) { const lines = fs.readFileSync(log, 'utf8').trim().split('\n'); const recent = lines.filter((l) => Date.now() - Date.parse(l.slice(0, 24)) < 86_400_000); add('Hook errors', recent.length ? false : null, recent.length ? `${recent.length} in the last day. Latest: ${recent.at(-1).slice(0, 300)}` : `${lines.length} older entries in .devpilot/logs/hooks.log`); }
+  const checks = ctx.config.tests.discover.length + ctx.config.tests.units.length; add('Checks', checks ? true : null, checks ? `${checks} configured` : 'No tests or checks are configured. A task can only be verified with at least one');
+  add('Background process', null, runnerAlive(ctx, d) ? 'running' : 'not running'); add('Blockers', null, `${openBlockers(d).length} open`);
+  if (ctx.config.identity.termsFile || process.env.DEVPILOT_IDENTITY_TERMS) { try { add('Protected names', true, `${loadTerms(ctx).length} terms are checked before each commit`); } catch (e) { add('Protected names', false, e.message); } }
+  if (ctx.config.delivery.authorized && ctx.config.delivery.provider !== 'none') { try { const { createProvider } = await import('../providers/index.mjs'); const p = await createProvider(ctx.config.delivery, { git: ctx.git, root: ctx.root }); const r = await p.check(); add('Pull requests', r.ok, r.ok ? `${p.name}${p.live ? '' : ' (simulated, nothing leaves this machine)'}: ${r.repository}` : `${p.name}: ${r.error.message}`); } catch (e) { add('Pull requests', false, e.message); } } else add('Pull requests', null, 'off');
+  return out;
+}

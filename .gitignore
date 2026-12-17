@@ -1,0 +1,20 @@
+# Private specifications, notes and profiles never belong in this repository
+PLUGIN_MASTER_PROMPT*.md
+/private/
+*.private.*
+
+# Local Claude Code settings and runtime state
+.claude/
+.devpilot/
+
+# Build and test output
+node_modules/
+coverage/
+dist/
+*.log
+*.tgz
+
+# Credentials
+.env
+.env.*
+!.env.example

@@ -1,0 +1,138 @@
+// Progress, status and reports. Every figure is counted from the project state. Nothing is estimated and nothing is
+// hidden: blocked tasks stay in the total, and deferred tasks are always listed separately.
+import { approvalCheck } from './approvals.mjs';
+import { leaves } from './plan.mjs';
+import { rows } from './lifecycle.mjs';
+import { findingsOf, isBlocking } from './review.mjs';
+import { ACTIVE, capacity } from './workers.mjs';
+import { openBlockers } from './blockers.mjs';
+import { coverage } from './registry.mjs';
+import { isCapability, projectWork } from './spaces.mjs';
+
+const pct = (a, b) => (b ? Math.floor((a / b) * 1000) / 10 : 0); // rounded down, so 100 % always means all of it
+const ago = (ctx, iso) => { const m = Math.max(0, Math.round((ctx.now() - Date.parse(iso)) / 60_000)); return m < 1 ? 'now' : m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`; };
+
+export function runnerAlive(ctx, d) {
+  const r = d.meta.runner; if (!r || ctx.now() - Date.parse(r.at) > 180_000) return false;
+  try { process.kill(r.pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+export function progress(ctx, d = ctx.state) {
+  const approved = approvalCheck(ctx, d); const all = rows(d, { approved }).filter((r) => !isCapability(r.item));
+  const scope = all.filter((r) => r.e.group !== 'deferred'); const in_ = (g) => scope.filter((r) => r.e.group === g);
+  const done = [...in_('completed'), ...in_('verified')];
+  const deliver = ctx.config.delivery.authorized && ctx.config.delivery.provider !== 'none';
+  const crit = scope.flatMap((r) => r.item.acceptance ?? []);
+  return {
+    total: scope.length, verified: done.length, completed: in_('completed').length, percent: pct(done.length, scope.length),
+    active: in_('active').length, ready: in_('ready').length, waiting: in_('waiting').length, blocked: in_('blocked').length, failed: in_('failed').length, deferred: all.length - scope.length,
+    committed: scope.filter((r) => r.item.delivery !== 'none').length,
+    delivery: deliver ? { delivered: in_('completed').length, queued: scope.filter((r) => ['committed', 'queued', 'held'].includes(r.item.delivery)).length, inReview: scope.filter((r) => r.item.delivery === 'pr_open').length, percent: pct(in_('completed').length, scope.length) } : null,
+    acceptance: { met: crit.filter((a) => a.result === 'MET').length, total: crit.length },
+    gatedForProduction: scope.filter((r) => ['gated'].includes(r.item.activation)).map((r) => r.item.id),
+    // All work verified and delivered as configured, nothing blocked, and no gate left for production.
+    finished: scope.length > 0 && done.length === scope.length && (!deliver || in_('completed').length === scope.length),
+    rows: all,
+  };
+}
+
+export function metrics(ctx, d = ctx.state) {
+  const t = d.meta.testTotals ?? { executed: 0, reused: 0, avoided: 0, ms: 0 }; const reviews = Object.values(d.reviews); const f = Object.values(d.findings); const m = d.meta.metrics ?? {};
+  const by = (k) => reviews.filter((r) => r.mode === k).length;
+  return {
+    reviews: { total: reviews.length, full: by('full'), changeOnly: by('delta') + by('expanded'), confirmations: by('confirm'), contextBytes: reviews.reduce((s, r) => s + (r.packetBytes ?? 0), 0) },
+    findings: { total: f.length, open: f.filter((x) => ['OPEN', 'REOPENED', 'FIXED'].includes(x.status)).length, verified: f.filter((x) => x.status === 'VERIFIED').length },
+    tests: t, continuations: m.continuations ?? 0, manualContinues: m.manualContinues ?? 0, idleSeconds: Math.round((m.idleMs ?? 0) / 1000), workers: Object.values(d.workers).filter((w) => w.status === 'finished').length, interrupted: Object.values(d.workers).filter((w) => w.status === 'interrupted').length,
+    tokens: 'not available: Claude Code does not report token use to plugins',
+  };
+}
+
+/** Everything a screen shows, from one read of the state. The terminal, the dashboard and the reports all use it. */
+export function overview(ctx, d = ctx.state) {
+  const p = progress(ctx, d); const cap = capacity(ctx, d); const now = ctx.now(); const c = d.meta.coordinator;
+  const workers = Object.values(d.workers).filter((w) => ACTIVE.has(w.status)).map((w) => {
+    const quiet = (now - Date.parse(w.lastSeen)) / 60_000;
+    return { id: w.id, agent: w.agent, role: w.role, item: w.item ?? w.stage, title: d.items[w.item]?.title ?? d.stages[w.stage]?.title ?? '', model: w.model, cycle: w.cycle, status: w.status === 'reserved' ? 'starting' : quiet > ctx.config.concurrency.staleMinutes ? 'no recent activity' : 'running', elapsed: ago(ctx, w.startedAt ?? w.createdAt), lastSeen: w.lastSeen };
+  });
+  const tasks = p.rows.map(({ item, e }) => {
+    const f = findingsOf(d, item);
+    return { id: item.id, title: item.title, status: e.label, key: e.key, group: e.group, detail: e.detail ?? '', workstream: item.workstream, cycle: item.cycle, cycles: ctx.config.review.cycles, worker: workers.find((w) => w.item === item.id)?.id ?? null, commit: item.commit?.slice(0, 10) ?? null, updated: item.history.at(-1)?.at ?? item.createdAt,
+      findings: { open: f.filter((x) => ['OPEN', 'REOPENED'].includes(x.status) && isBlocking(ctx, x)).length, fixed: f.filter((x) => x.status === 'FIXED').length, verified: f.filter((x) => x.status === 'VERIFIED').length }, testing: item.testing ? { run: item.testing.executed, reused: item.testing.reused, avoided: item.testing.avoided } : null };
+  });
+  const prs = Object.values(d.prs).map((x) => ({ key: x.key, route: x.route, id: x.id, url: x.url, title: x.title, source: x.branch, target: x.target, state: x.state, review: x.review, checks: x.checks, items: x.items, at: x.createdAt }));
+  const pending = Object.values(d.approvals).filter((a) => a.status === 'pending').map(({ id, title, details, kind }) => ({ id, title, details, kind }));
+  const caps = Object.values(d.capabilities ?? {});
+  return {
+    project: ctx.config.project.name, mode: ctx.config.mode, run: d.meta.run?.state ?? 'running', reason: d.meta.run?.reason ?? '', activation: d.meta.activation ? { status: d.meta.activation.status, mode: d.meta.activation.mode, notes: d.meta.activation.notes ?? [], restrictions: d.meta.activation.restrictions ?? [] } : { status: 'INACTIVE', mode: null, notes: [], restrictions: [] },
+    coordinator: !c ? 'none' : c.released ? 'ended' : Date.parse(c.expires) > now ? 'active' : 'expired', coordinatorSeen: c?.renewedAt ?? null, runner: runnerAlive(ctx, d),
+    progress: { ...p, rows: undefined }, capacity: cap, workers, tasks,
+    stages: Object.values(d.stages).sort((a, b) => a.order - b.order).map((s) => ({ id: s.id, title: s.title, status: s.status, attempts: s.attempts })),
+    blockers: openBlockers(d).map(({ id, item, title, kind, options, recommended, affects, at }) => ({ id, item, title, kind, options, recommended, affects, at })),
+    approvals: pending, decisions: Object.values(d.decisions).map(({ id, question, status, recommended, answer, approval }) => ({ id, question, status, recommended, answer, approval })),
+    delivery: { enabled: !!p.delivery, routes: ctx.config.delivery.routes.map((r) => ({ id: r.id, target: r.target, hold: d.routes[r.id]?.hold?.reason ?? null, error: d.routes[r.id]?.error ?? null, active: d.routes[r.id]?.active ?? null })), prs, queued: tasks.filter((t) => ['committed', 'queued'].includes(t.key)).map((t) => t.id) },
+    capabilities: { enabled: ctx.config.capabilities.enabled, list: caps.map(({ id, name, type, version, status, uses, worked, failed, reason, at, versions, saved }) => ({ id, name, type, version, status, uses, worked, failed, reason, at, versions: (versions ?? []).map((v) => ({ version: v.version, status: v.status, hash: v.hash?.slice(0, 10) })), saved: saved ?? null })), patterns: Object.values(d.patterns ?? {}).map(({ id, name, count, capability, status }) => ({ id, name, count, capability, status })) },
+    metrics: metrics(ctx, d), recent: ctx.store.recent(25).map(({ seq, ts, type, item, summary }) => ({ seq, ts, type, item, summary: summary ?? type })).reverse(), lastProgress: d.meta.lastProgress ?? null, at: new Date(now).toISOString(),
+  };
+}
+
+const bar = (p) => { const n = Math.floor(p / 5); return `${'█'.repeat(n)}${'░'.repeat(20 - n)}`; };
+export function statusText(ctx, { p = null, plain = false } = {}) {
+  const o = overview(ctx); p ??= o.progress; const out = [];
+  out.push(`${o.project}: ${o.run}${o.reason ? ` (${o.reason})` : ''}`);
+  if (p.total) out.push(`${bar(p.percent)} ${p.percent} %  ${p.verified} of ${p.total} tasks verified`);
+  else { const s = o.stages.find((x) => !['done', 'skipped'].includes(x.status)); out.push(s ? `Preparing: ${s.title}${s.status === 'running' ? ' (running)' : s.status === 'blocked' ? ' (blocked)' : ''}` : 'There is no plan yet'); }
+  if (p.total) out.push(['active', 'ready', 'waiting', 'blocked', 'failed', 'deferred'].filter((k) => p[k]).map((k) => `${p[k]} ${k}`).join(', ') || 'Nothing open');
+  if (p.delivery) out.push(`Delivered ${p.delivery.delivered}, in an open pull request ${p.delivery.inReview}, queued ${p.delivery.queued}`);
+  out.push(`Workers: ${o.capacity.active} of ${o.capacity.limit}${o.workers.length ? `\n${o.workers.map((w) => `  ${w.id} ${w.agent}: ${w.item ?? 'other work'}${w.cycle ? `, review ${w.cycle}` : ''} (${w.status}, ${w.elapsed})`).join('\n')}` : ''}`);
+  const open = o.delivery.prs.filter((x) => x.state === 'open'); if (open.length) out.push(`Pull requests:\n${open.map((x) => `  ${x.url || x.id}: ${x.source} → ${x.target}, review ${x.review}, checks ${x.checks}`).join('\n')}`);
+  if (o.blockers.length) out.push(`Blockers:\n${o.blockers.map((b) => `  ${b.id}${b.item ? ` (${b.item})` : ''}: ${b.title}${b.recommended ? `\n     Recommended: ${b.recommended}` : ''}`).join('\n')}`);
+  if (o.approvals.length) out.push(`Waiting for you:\n${o.approvals.map((a) => `  ${a.title}. Answer: approve ${a.id}`).join('\n')}`);
+  if (!plain && o.activation.mode && !['STANDALONE', 'EXCLUSIVE'].includes(o.activation.mode)) out.push([...o.activation.restrictions.map((r) => `Not available: ${r.operation} (${r.evidence})`), ...o.activation.notes.map((n) => n.text)].join('\n'));
+  return out.filter(Boolean).join('\n');
+}
+
+export function finalReport(ctx, d = ctx.state) {
+  const p = progress(ctx, d); const m = metrics(ctx, d); const cov = coverage(d); const work = projectWork(leaves(d.items)); const ev = Object.values(d.evidence); const last = new Map(); for (const e of ev) last.set(e.unit, e);
+  const L = (a) => (a.length ? a.map((x) => `- ${x}`).join('\n') : '- None');
+  return `# ${ctx.config.project.name}: implementation report
+
+${p.finished ? 'All approved work is verified.' : `${p.verified} of ${p.total} approved tasks are verified (${p.percent} %).`}${p.deferred ? ` ${p.deferred} deferred task(s) are not included.` : ''}
+
+## Scope
+
+| | Tasks |
+|---|---|
+| Approved | ${p.total} |
+| Verified | ${p.verified} |
+| In progress | ${p.active} |
+| Ready or waiting | ${p.ready + p.waiting} |
+| Blocked or failed | ${p.blocked + p.failed} |
+| Deferred | ${p.deferred} |
+${p.delivery ? `| Delivered (merged) | ${p.delivery.delivered} |\n| In an open pull request | ${p.delivery.inReview} |\n| Queued for delivery | ${p.delivery.queued} |\n` : ''}
+Acceptance criteria met: ${p.acceptance.met} of ${p.acceptance.total}. Requirements verified: ${cov.rows.filter((r) => r.state === 'verified').length} of ${cov.rows.length}.
+
+## Tasks
+
+| Task | State | Reviews | Findings | Commit |
+|---|---|---|---|---|
+${work.map((i) => `| ${i.id}: ${i.title.replace(/\|/g, '\\|')} | ${p.rows.find((r) => r.item.id === i.id)?.e.label} | ${i.cycle} | ${findingsOf(d, i).length} | ${i.commit?.slice(0, 10) ?? ''} |`).join('\n')}
+
+## Reviews
+
+${m.reviews.total} reviews: ${m.reviews.full} complete, ${m.reviews.changeOnly} limited to changes, ${m.reviews.confirmations} confirmations without changes. ${m.findings.total} findings, ${m.findings.verified} fixed and checked, ${m.findings.open} open.
+
+## Tests
+
+${m.tests.executed} checks were run, ${m.tests.reused} results were reused and ${m.tests.avoided} unaffected checks were not needed. Latest result for each check:
+
+${L([...last.values()].map((e) => `${e.unit}: ${e.status.toLowerCase()}${e.counts ? ` (${e.counts.passed} passed, ${e.counts.failed} failed)` : ''}, ${e.id}`))}
+
+## Still open
+
+${L([...openBlockers(d).map((b) => `${b.id}: ${b.title}`), ...cov.rows.filter((r) => r.state === 'uncovered').map((r) => `${r.id} has no task: ${d.meta.notPlanned?.[r.id] ?? r.text.slice(0, 160)}`), ...p.gatedForProduction.map((x) => `${x} needs approval before it is used in production`), ...work.flatMap((i) => (i.gates ?? []).filter((g) => g.status !== 'cleared' && ['qa'].includes(g.kind)).map((g) => `${i.id}: ${g.title}`))])}
+
+## How it ran
+
+Automatic continuations: ${m.continuations}. Times you had to ask it to continue: ${m.manualContinues}. Workers finished: ${m.workers}, interrupted: ${m.interrupted}. Token use: ${m.tokens}.
+`;
+}

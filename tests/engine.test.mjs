@@ -1,0 +1,160 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { approveAll, defaults, drive, finish, git, launch, makeProject, read, start, task, write } from './helpers.mjs';
+import { advance, run } from '../src/lib/engine.mjs';
+import { agentStarted, completeWorker, launchDecision } from '../src/lib/workers.mjs';
+import { clearGate, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
+import { acceptPlan } from '../src/lib/bootstrap.mjs';
+import { progress } from '../src/lib/report.mjs';
+import { reviewsOf } from '../src/lib/review.mjs';
+
+test('a task goes from plan to verified commit through five reviews', async (t) => {
+  const { root, ctx } = makeProject(t);
+  start(ctx, [task('T1')]);
+  await drive(ctx);
+  const d = ctx.state; const i = d.items.T1;
+  assert.equal(i.verification, 'verified', JSON.stringify(Object.values(d.blockers), null, 1));
+  assert.equal(i.cycle, 5); assert.equal(i.delivery, 'committed');
+  assert.deepEqual(reviewsOf(d, i).map((r) => r.mode), ['full', 'confirm', 'confirm', 'confirm', 'confirm']);
+  assert.match(git(root, 'log', '-1', '--format=%B'), /T1: Add T1[\s\S]*DevPilot-Task: T1/);
+  assert.equal(read(root, 'src/t1.mjs').includes("'t1'"), true);
+  assert.equal(git(root, 'status', '--porcelain'), '');
+  assert.equal(progress(ctx).percent, 100);
+  assert.equal(new Set(reviewsOf(d, i).map((r) => r.agentId)).size, 5);
+});
+
+const finding = (extra = {}) => ({ severity: 'high', title: 'Wrong value', file: 'src/t1.mjs', line: 1, requirement: 'AC-1', expected: 'good', actual: 'bad', evidence: 'src/t1.mjs:1', ...extra });
+const bug = { name: 'finds one bug in review 1', reviewer(a) { const r = defaults.reviewer(a); if (a.item.id === 'T1' && a.w.cycle === 1) { r.verdict = 'changes_requested'; r.acceptance[0].result = 'PARTIAL'; r.findings = [finding()]; } return r; } };
+
+test('a finding is fixed, tested again and checked in a review of the change only', async (t) => {
+  const { ctx } = makeProject(t); const packets = {};
+  start(ctx, [task('T1')]);
+  await drive(ctx, {
+    reviewer(a) { packets[a.w.cycle] = read(ctx.root, a.w.packet); return bug.reviewer(a); },
+    fixer(a) { write(a.dir, 'src/t1.mjs', "export const t1 = () => 't1'; // corrected\n"); return defaults.fixer(a); },
+  });
+  const d = ctx.state; const r = reviewsOf(d, d.items.T1);
+  assert.deepEqual(r.map((x) => x.mode), ['full', 'delta', 'confirm', 'confirm', 'confirm']);
+  assert.deepEqual(r[1].files, ['src/t1.mjs']); assert.deepEqual(r[1].verified, ['F-1']);
+  assert.equal(d.findings['F-1'].status, 'VERIFIED'); assert.equal(d.items.T1.delivery, 'committed');
+  assert.match(packets[2], /Check only the change since the last review/); assert.ok(packets[3].length < packets[1].length);
+});
+
+test('a "fix" that changes nothing does not count, and the user is asked after three attempts', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1'), task('T2')]);
+  await drive(ctx, { reviewer: bug.reviewer, fixer: (a) => defaults.fixer(a) });
+  const d = ctx.state; assert.equal(d.findings['F-1'].attempts, 3); assert.equal(d.findings['F-1'].status, 'OPEN');
+  assert.equal(d.items.T1.hold.kind, 'blocked'); assert.notEqual(d.items.T1.verification, 'verified');
+  assert.equal(d.items.T2.delivery, 'committed', 'other work goes on');
+  // Guidance releases it and the attempts start again.
+  ctx.store.transact((x, emit) => resolveBlocker(ctx, x, emit, d.items.T1.hold.blocker, { resolution: 'Use the constant' }));
+  let seen = ''; await drive(ctx, { fixer(a) { seen = read(ctx.root, a.w.packet); write(a.dir, 'src/t1.mjs', "export const t1 = () => 't1'; // done\n"); return defaults.fixer(a); } });
+  assert.match(seen, /Use the constant/); assert.equal(ctx.state.items.T1.delivery, 'committed');
+});
+
+test('findings that stay open after the extra cycles never lead to a verified task', async (t) => {
+  const { ctx } = makeProject(t, { settings: { review: { extraCycles: 1, attemptsPerFinding: 10 }, capabilities: { enabled: false } } }); start(ctx, [task('T1')]); let n = 0;
+  await drive(ctx, {
+    reviewer(a) { const r = defaults.reviewer(a); r.verdict = 'changes_requested'; r.findings = [finding({ title: `Problem ${a.w.cycle}` })]; return r; },
+    fixer(a) { write(a.dir, 'src/t1.mjs', `export const t1 = () => 't1'; // ${n++}\n`); return defaults.fixer(a); },
+  });
+  const i = ctx.state.items.T1; assert.equal(i.cycle, 6); assert.equal(i.hold.kind, 'blocked'); assert.equal(i.delivery, 'none');
+});
+
+test('a failing test becomes a finding, and the passing test closes it', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1')]);
+  await drive(ctx, {
+    builder(a) { const r = defaults.builder(a); write(a.dir, 'src/t1.mjs', "export const t1 = () => 'wrong';\n"); return r; },
+    fixer(a) { write(a.dir, 'src/t1.mjs', "export const t1 = () => 't1';\n"); return defaults.fixer(a); },
+  });
+  const d = ctx.state; const f = Object.values(d.findings)[0]; assert.equal(f.source, 'test'); assert.equal(f.status, 'VERIFIED'); assert.equal(d.items.T1.delivery, 'committed');
+  assert.ok(Object.values(d.evidence).some((e) => e.status === 'FAILED') && Object.values(d.evidence).some((e) => e.status === 'PASSED'));
+});
+
+test('clean review cycles reuse test evidence instead of running tests again', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1')]); await drive(ctx);
+  const d = ctx.state; assert.equal(Object.values(d.evidence).length, 1, 'one test file was affected and it ran once'); assert.equal(d.items.T1.testing.avoided, 1, 'the unrelated base test was not run');
+});
+
+test('independent tasks run at once, and tasks that share files do not', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1'), task('T2'), task('T3', { files: ['src/t1.mjs', 'src/t3.mjs', 'tests/t3.test.mjs'] }), task('T4', { dependsOn: ['T2'] })]);
+  const first = await advance(ctx); assert.deepEqual(first.started.map((w) => w.item).sort(), ['T1', 'T2']);
+  assert.match(first.skipped.find((s) => s.item === 'T3').why, /same files/); assert.equal(first.skipped.some((s) => s.item === 'T4'), false);
+  const again = await advance(ctx); assert.deepEqual(again.started.map((w) => w.id), first.started.map((w) => w.id), 'unused tickets are repeated, not duplicated');
+  for (const w of first.started) { const id = launch(ctx, w); finish(ctx, w, id, defaults.builder({ dir: path.join(ctx.root, ctx.state.items[w.item].workspace), item: ctx.state.items[w.item] })); }
+  await drive(ctx, { builder(a) { if (a.item.id !== 'T3') return defaults.builder(a); const r = defaults.builder(a); return r; } });
+  for (const id of ['T1', 'T2', 'T3', 'T4']) assert.equal(ctx.state.items[id].delivery, 'committed', id);
+});
+
+test('the worker limit counts every agent, including ones started outside the plan', async (t) => {
+  const { ctx } = makeProject(t, { settings: { concurrency: { maxWorkers: 3, reviewers: 1 }, capabilities: { enabled: false } } }); start(ctx, ['T1', 'T2', 'T3', 'T4', 'T5'].map((x) => task(x)));
+  agentStarted(ctx, { agentId: 'outside', agentType: 'Explore' });
+  const r = await advance(ctx); assert.equal(r.started.length, 2); assert.equal(r.capacity.active, 3); assert.equal(r.capacity.free, 0);
+  assert.equal(launchDecision(ctx, { prompt: 'look around', agentType: 'Explore' }).allow, false);
+});
+
+test('a conflict with a newer commit goes to a fixer and is reviewed again', async (t) => {
+  const { root, ctx } = makeProject(t, { files: { 'src/shared.mjs': 'export const list = [\n];\n' } });
+  const both = (id) => task(id, { files: [`src/${id.toLowerCase()}.mjs`, `tests/${id.toLowerCase()}.test.mjs`] });
+  start(ctx, [both('T1'), both('T2')]); let fixed = '';
+  await drive(ctx, {
+    builder(a) { const r = defaults.builder(a); write(a.dir, 'src/shared.mjs', `export const list = [\n  '${a.item.id}',\n];\n`); return r; },
+    fixer(a) { const file = read(a.dir, 'src/shared.mjs'); if (file.includes('<<<<<<<')) { fixed = file; write(a.dir, 'src/shared.mjs', "export const list = [\n  'T1',\n  'T2',\n];\n"); } return defaults.fixer(a); },
+  });
+  const d = ctx.state; assert.ok(fixed || Object.values(d.findings).some((f) => f.category === 'scope'), JSON.stringify(Object.values(d.findings)));
+  assert.deepEqual(['T1', 'T2'].map((x) => d.items[x].delivery), ['committed', 'committed'], JSON.stringify(Object.values(d.blockers)));
+  assert.match(read(root, 'src/shared.mjs'), /'T1',\n {2}'T2'/); assert.equal(read(root, 'src/shared.mjs').includes('<<<<'), false);
+});
+
+test('reviews by the author, by hand or with gaps are refused', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1')]);
+  const [b] = (await advance(ctx)).started; const author = launch(ctx, b); const item = () => ctx.state.items.T1;
+  finish(ctx, b, author, defaults.builder({ dir: path.join(ctx.root, item().workspace), item: item() }));
+  await run(ctx, { watch: false }); const [w] = (await advance(ctx)).started; assert.equal(w.role, 'reviewer'); launch(ctx, w); const ok = defaults.reviewer({ d: ctx.state, item: item(), w });
+  assert.match(completeWorker(ctx, w.id, { ticket: w.id, ...ok }, { runtime: false }).reason, /cannot be entered by hand/);
+  assert.match(finish(ctx, w, ctx.state.workers[w.id].agentId, { ...ok, acceptance: [] }).reason, /every acceptance criterion/);
+  assert.match(finish(ctx, w, ctx.state.workers[w.id].agentId, { ...ok, verdict: 'changes_requested' }).reason, /without a finding/);
+  ctx.store.transact((d) => { d.workers[w.id].agentId = author; }); assert.match(finish(ctx, w, author, ok).reason, /cannot review it/);
+  assert.equal(item().cycle, 0);
+});
+
+test('content that changes after the last review is tested and reviewed again', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1')]); let touched = false;
+  await drive(ctx, { reviewer(a) { const r = defaults.reviewer(a); if (a.w.cycle === 5) { touched = true; setImmediate(() => {}); fs.appendFileSync(path.join(a.dir, 'src/t1.mjs'), '// late change\n'); } return r; } });
+  const i = ctx.state.items.T1; assert.ok(touched); assert.equal(i.cycle, 6); assert.equal(i.delivery, 'committed'); assert.equal(reviewsOf(ctx.state, i).at(-1).mode, 'delta'); assert.match(read(ctx.root, 'src/t1.mjs'), /late change/);
+});
+
+test('a secret in the change stops the task before it is committed', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1')]); const key = ['AK', 'IA', 'ABCDEFGHIJ', 'KLMNOP'].join('');
+  await drive(ctx, { builder(a) { const r = defaults.builder(a); fs.appendFileSync(path.join(a.dir, 'src/t1.mjs'), `// ${key}\n`); return r; } });
+  const d = ctx.state; assert.equal(d.items.T1.delivery, 'none'); assert.match(Object.values(d.blockers)[0].evidence, /secret/i); assert.equal(JSON.stringify(d.blockers).includes(key), false);
+});
+
+test('uncommitted work and staged files of the user are left alone', async (t) => {
+  const { root, ctx } = makeProject(t); write(root, 'notes.txt', 'mine'); write(root, 'src/base.mjs', 'export const base = 1; // mine\n'); git(root, 'add', 'notes.txt');
+  start(ctx, [task('T1')]); await drive(ctx);
+  assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.match(git(root, 'status', '--porcelain'), /A {2}notes\.txt/); assert.match(read(root, 'src/base.mjs'), /mine/);
+  assert.deepEqual(git(root, 'show', '--name-only', '--format=', 'HEAD').split('\n').sort(), ['src/t1.mjs', 'tests/t1.test.mjs']);
+});
+
+test('the shared folder strategy works without extra working copies', async (t) => {
+  const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' }, capabilities: { enabled: false }, concurrency: { maxWorkers: 4, reviewers: 2 } } }); start(ctx, [task('T1'), task('T2')]);
+  await drive(ctx); assert.deepEqual(['T1', 'T2'].map((x) => ctx.state.items[x].delivery), ['committed', 'committed'], JSON.stringify(Object.values(ctx.state.blockers)));
+  assert.equal(git(root, 'worktree', 'list').split('\n').length, 1); assert.equal(git(root, 'branch', '--list').split('\n').length, 1);
+});
+
+test('a change in scope after approval needs a new approval', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]);
+  ctx.store.transact((d, emit) => acceptPlan(ctx, d, emit, { items: [task('T2', { dependsOn: ['T1'], acceptance: ['Something else'] })] }, [], { strict: false }));
+  await drive(ctx); const d = ctx.state; assert.equal(d.items.T1.delivery, 'committed'); assert.equal(d.items.T2.impl, 'proposed'); assert.ok(Object.values(d.approvals).some((a) => a.status === 'pending' && a.kind === 'scope'));
+  approveAll(ctx); await drive(ctx); assert.equal(ctx.state.items.T2.delivery, 'committed');
+});
+
+test('gates and decisions hold only the tasks that need them', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1', { gates: [{ kind: 'security-approval', title: 'Security approves the login design' }] }), task('T2')]);
+  await drive(ctx); assert.equal(ctx.state.items.T2.delivery, 'committed'); assert.equal(ctx.state.items.T1.impl, 'proposed');
+  assert.throws(() => ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G1', { evidence: 'looks fine' })), /only be cleared by the user/);
+  ctx.store.transact((d, emit) => requestGate(ctx, d, emit, 'T1-G1')); approveAll(ctx); await drive(ctx); assert.equal(ctx.state.items.T1.delivery, 'committed');
+});

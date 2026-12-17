@@ -1,0 +1,801 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DevPilot Flow project configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "type": "integer",
+      "const": 1,
+      "default": 1
+    },
+    "project": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": "",
+          "maxLength": 120
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "new",
+            "existing",
+            "hybrid"
+          ],
+          "default": "existing"
+        },
+        "description": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "advisory",
+        "autonomous",
+        "strict"
+      ],
+      "default": "autonomous",
+      "description": "advisory: analysis and planning only. autonomous: implement the approved scope. strict: every task needs its own approval"
+    },
+    "sources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requirements": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "instructions": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": [
+            "worktree",
+            "shared"
+          ],
+          "default": "worktree",
+          "description": "worktree: each task gets its own working copy. shared: tasks use the project folder and file ownership keeps them apart"
+        },
+        "link": {
+          "type": "array",
+          "default": [
+            "node_modules"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Ignored folders to link into task worktrees"
+        },
+        "disposable": {
+          "type": "array",
+          "default": [
+            "dist",
+            "build",
+            "out",
+            "coverage",
+            ".next",
+            ".nuxt",
+            ".turbo",
+            ".cache",
+            ".vite",
+            ".parcel-cache",
+            "target",
+            "bin",
+            "obj",
+            "__pycache__",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+            "*.pyc",
+            "*.tsbuildinfo",
+            "*.log",
+            ".eslintcache"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Ignored output that may be deleted together with a finished working copy. Anything else ignored keeps the copy"
+        }
+      }
+    },
+    "concurrency": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxWorkers": {
+          "type": "integer",
+          "default": 4,
+          "minimum": 1,
+          "maximum": 200,
+          "description": "Builders, reviewers, fixers, testers and nested agents together"
+        },
+        "reviewers": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 200
+        },
+        "testRunners": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 64
+        },
+        "externalWorkers": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 200,
+          "description": "Workers known to run elsewhere. They reduce local capacity"
+        },
+        "workstreams": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        },
+        "resources": {
+          "type": "object",
+          "default": {},
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "description": "How many workers may hold each shared resource. The default is 1"
+        },
+        "staleMinutes": {
+          "type": "integer",
+          "default": 30,
+          "minimum": 1,
+          "maximum": 1440,
+          "description": "After this, a silent worker is shown as stale"
+        },
+        "timeoutMinutes": {
+          "type": "integer",
+          "default": 120,
+          "minimum": 1,
+          "maximum": 2880,
+          "description": "After this, a silent worker is treated as interrupted"
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cycles": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 1,
+          "maximum": 10
+        },
+        "earlyExit": {
+          "type": "boolean",
+          "default": false,
+          "description": "Stop after a clean review. Takes effect only with a recorded user approval"
+        },
+        "blocking": {
+          "type": "array",
+          "default": [
+            "critical",
+            "high",
+            "medium"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low"
+            ]
+          }
+        },
+        "extraCycles": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 20,
+          "description": "Cycles allowed beyond the standard number before the task is escalated"
+        },
+        "attemptsPerFinding": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 10
+        },
+        "requireRuntimeEvidence": {
+          "type": "boolean",
+          "default": true,
+          "description": "Accept a review only when Claude Code itself reported the reviewer finishing"
+        },
+        "expandOn": {
+          "type": "array",
+          "default": [
+            "**/auth/**",
+            "**/*auth*",
+            "**/security/**",
+            "**/*permission*",
+            "**/*permission*/**",
+            "**/crypto/**",
+            "**/migrations/**",
+            "**/*.sql",
+            "**/*schema*",
+            "**/*schema*/**",
+            "**/*.proto",
+            "**/openapi*",
+            "**/shared/**",
+            "**/contracts/**"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "A fix touching these files widens the next review"
+        }
+      }
+    },
+    "tests": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "units": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "command": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "inputs": {
+                "type": "array",
+                "default": [
+                  "**"
+                ],
+                "items": {
+                  "type": "string"
+                },
+                "description": "Files this check depends on"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "test",
+                  "lint",
+                  "types",
+                  "build",
+                  "e2e",
+                  "performance",
+                  "other"
+                ],
+                "default": "test"
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "affected",
+                  "delivery"
+                ],
+                "default": "affected",
+                "description": "affected: runs when its inputs change. delivery: runs only before delivery"
+              },
+              "cwd": {
+                "type": "string",
+                "default": "."
+              },
+              "deterministic": {
+                "type": "boolean",
+                "default": true,
+                "description": "Set to false when results can change without a code change. They are then never reused"
+              },
+              "timeoutSeconds": {
+                "type": "integer",
+                "default": 600,
+                "minimum": 1,
+                "maximum": 14400
+              },
+              "resources": {
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "description": "Shared resources this check needs, such as a database"
+              }
+            },
+            "required": [
+              "id",
+              "command"
+            ]
+          },
+          "description": "Checks with their own command, such as lint, build or a whole suite"
+        },
+        "discover": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "pattern": {
+                "type": "string",
+                "minLength": 1
+              },
+              "command": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "test",
+                  "e2e"
+                ],
+                "default": "test"
+              },
+              "timeoutSeconds": {
+                "type": "integer",
+                "default": 600,
+                "minimum": 1,
+                "maximum": 14400
+              },
+              "resources": {
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "string"
+                }
+              },
+              "deterministic": {
+                "type": "boolean",
+                "default": true
+              }
+            },
+            "required": [
+              "pattern",
+              "command"
+            ]
+          },
+          "description": "File-based tests. {file} in the command is replaced by each test file"
+        },
+        "mappings": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "paths": {
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "string"
+                }
+              },
+              "units": {
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "paths",
+              "units"
+            ]
+          },
+          "description": "Project knowledge: these paths affect these checks"
+        },
+        "broadTriggers": {
+          "type": "array",
+          "default": [
+            "package.json",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "**/tsconfig*.json",
+            "**/*.csproj",
+            "**/*.sln",
+            "**/Directory.*.props",
+            "pyproject.toml",
+            "requirements*.txt",
+            "poetry.lock",
+            "go.mod",
+            "go.sum",
+            "pom.xml",
+            "build.gradle*",
+            "Cargo.*",
+            "Dockerfile*",
+            "docker-compose*",
+            ".github/**",
+            "azure-pipelines*",
+            "**/migrations/**"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "A change here runs every check"
+        },
+        "environment": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "Names of environment variables that can change test results"
+        },
+        "deliveryScope": {
+          "type": "string",
+          "enum": [
+            "all",
+            "affected"
+          ],
+          "default": "all",
+          "description": "Checks that must hold for the combined change before delivery"
+        }
+      }
+    },
+    "commits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "auto": {
+          "type": "boolean",
+          "default": true
+        },
+        "trailer": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": [
+            "none",
+            "simulated",
+            "github",
+            "azure-devops"
+          ],
+          "default": "none"
+        },
+        "remote": {
+          "type": "string",
+          "default": "origin"
+        },
+        "authorized": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow pushing branches and creating pull requests"
+        },
+        "simulatedStore": {
+          "type": "string",
+          "default": "",
+          "description": "File used by the simulated provider"
+        },
+        "github": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": {
+              "type": "string",
+              "default": "",
+              "description": "owner/name"
+            }
+          }
+        },
+        "azure": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "organization": {
+              "type": "string",
+              "default": ""
+            },
+            "project": {
+              "type": "string",
+              "default": ""
+            },
+            "repository": {
+              "type": "string",
+              "default": ""
+            }
+          }
+        },
+        "routes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9-]{0,40}$"
+              },
+              "source": {
+                "type": "string",
+                "default": "",
+                "description": "Branch that holds verified commits. Empty means the working branch"
+              },
+              "target": {
+                "type": "string",
+                "minLength": 1
+              },
+              "strategy": {
+                "type": "string",
+                "enum": [
+                  "delivery-branch",
+                  "frozen-source"
+                ],
+                "default": "delivery-branch",
+                "description": "delivery-branch: each pull request gets its own fixed branch. frozen-source: the source branch is pushed only while no pull request is open"
+              },
+              "waitsFor": {
+                "type": "array",
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "description": "Routes whose open pull request must finish first"
+              }
+            },
+            "required": [
+              "id",
+              "target"
+            ]
+          }
+        },
+        "maxCommitsPerPr": {
+          "type": "integer",
+          "default": 10,
+          "minimum": 1,
+          "maximum": 200
+        },
+        "draft": {
+          "type": "boolean",
+          "default": false
+        },
+        "autoComplete": {
+          "type": "boolean",
+          "default": false,
+          "description": "Not supported. People approve and complete pull requests"
+        },
+        "retries": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 20
+        },
+        "backoffSeconds": {
+          "type": "integer",
+          "default": 30,
+          "minimum": 1,
+          "maximum": 3600
+        },
+        "pollSeconds": {
+          "type": "integer",
+          "default": 120,
+          "minimum": 5,
+          "maximum": 3600
+        }
+      }
+    },
+    "continuation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "blocksWithoutProgress": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 7
+        },
+        "leaseMinutes": {
+          "type": "integer",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 1440
+        }
+      }
+    },
+    "models": {
+      "type": "object",
+      "default": {},
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9._\\[\\]-]{1,80}$"
+      },
+      "description": "Model by role, for example {\"code-reviewer\": \"opus\"}"
+    },
+    "dashboard": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "port": {
+          "type": "integer",
+          "default": 4680,
+          "minimum": 0,
+          "maximum": 65535
+        }
+      }
+    },
+    "notifications": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "desktop": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "team": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Share task claims and worker counts through a Git branch. Needs explicit authorization"
+        },
+        "developer": {
+          "type": "string",
+          "default": ""
+        },
+        "remote": {
+          "type": "string",
+          "default": "origin"
+        },
+        "branch": {
+          "type": "string",
+          "default": "devpilot/coordination"
+        },
+        "sharedLimit": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 500,
+          "description": "Combined worker limit across developers. 0 turns it off"
+        },
+        "leaseMinutes": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 5,
+          "maximum": 1440
+        }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Create and improve skills, agents and helper scripts for repeated work"
+        },
+        "threshold": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 2,
+          "maximum": 20,
+          "description": "How often a procedure must occur before a skill is considered"
+        },
+        "maxActive": {
+          "type": "integer",
+          "default": 20,
+          "minimum": 1,
+          "maximum": 200
+        },
+        "maxPerDay": {
+          "type": "integer",
+          "default": 6,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "maxInProgress": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 20
+        },
+        "maxImprovements": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 0,
+          "maximum": 20
+        },
+        "archiveAfterDays": {
+          "type": "integer",
+          "default": 60,
+          "minimum": 1,
+          "maximum": 3650,
+          "description": "Generated capabilities that are not used for this long are archived"
+        },
+        "publish": {
+          "type": "boolean",
+          "default": true,
+          "description": "Also place active skills and agents in .claude, kept out of Git, so Claude Code can find them"
+        }
+      }
+    },
+    "compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "string",
+          "default": "",
+          "description": "Private file that lists other orchestration plugins and whether they may be turned off for this project"
+        }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "termsFile": {
+          "type": "string",
+          "default": "",
+          "description": "File outside the repository with names that must never appear in commits"
+        }
+      }
+    },
+    "deferred": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "description": "Scope that is deliberately left for later"
+    }
+  }
+}

@@ -1,0 +1,166 @@
+#!/usr/bin/env node
+// The devpilot command. Skills and agents call it; people can use it too. It has no way to approve anything: approvals
+// come only from what the user types or chooses in Claude Code.
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { DevPilotError, clip, fail, hashOf, insideRoot, nowIso, readJson, redact, writeJson } from '../src/lib/util.mjs';
+import { claimCoordinator, createContext, findRoot, releaseCoordinator } from '../src/lib/context.mjs';
+import { acceptPlan, afterPlanning, initProject, replan, skipStages } from '../src/lib/bootstrap.mjs';
+import { activate, deactivate, inspectPlugins, restrict, unrestrict } from '../src/lib/activation.mjs';
+import { advance, run, setRun } from '../src/lib/engine.mjs';
+import { addBlocker, addDecision, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
+import { briefing, waitingFor } from '../src/lib/continuation.mjs';
+import { finalReport, metrics, overview, progress, statusText } from '../src/lib/report.mjs';
+import { configFile, normaliseConfig, saveConfig } from '../src/lib/config.mjs';
+import { finishMerge, retryRoute } from '../src/lib/delivery.mjs';
+import { requestApproval } from '../src/lib/approvals.mjs';
+import { exportCapability, rollback, runScript, unpublish } from '../src/lib/capabilities.mjs';
+import { coverage, importSource } from '../src/lib/registry.mjs';
+import { adoptFinished, syncTeam } from '../src/lib/team.mjs';
+import { scanRepository } from '../src/lib/identity.mjs';
+import { findingsOf, reviewsOf } from '../src/lib/review.mjs';
+import { writeDocuments } from '../src/lib/documents.mjs';
+import { doctor } from '../src/lib/doctor.mjs';
+
+const [, , command = 'help', ...rest] = process.argv;
+const flags = {}; const words = [];
+for (let i = 0; i < rest.length; i++) {
+  const a = rest[i];
+  if (a === '--') { flags._ = rest.slice(i + 1); break; }
+  if (!a.startsWith('--')) { words.push(a); continue; }
+  const eq = a.indexOf('='); const k = a.slice(2, eq < 0 ? undefined : eq);
+  const v = eq >= 0 ? a.slice(eq + 1) : rest[i + 1] !== undefined && !rest[i + 1].startsWith('--') ? rest[++i] : true;
+  flags[k] = k in flags ? [flags[k], v].flat() : v;
+}
+const many = (v) => [v ?? []].flat().filter((x) => x !== true);
+const str = (v) => (v === true || v === undefined ? '' : String([v].flat().at(-1)));
+const print = (s) => process.stdout.write(`${s}\n`);
+const show = (v, text) => print(flags.json ? JSON.stringify(v, null, 2) : text);
+const project = () => { const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot Flow yet. Run /devpilot:start or /devpilot:init.'); return createContext(root); };
+const need = (v, what) => v || fail('USAGE', `${what} is missing. See: devpilot help`);
+const item = (d, id) => d.items[id] ?? fail('UNKNOWN_TASK', `There is no task ${id}.`);
+
+function nextText(ctx, r) {
+  const out = [];
+  if (r.run.state !== 'running') out.push(`Work is ${r.run.state}. Nothing new is started until the user resumes it.`);
+  if (r.started.length) {
+    out.push(`START THESE ${r.started.length} AGENT(S) NOW, all in one message, in the background. Use exactly this type and prompt for each.`);
+    for (const w of r.started) out.push(`--- ${w.id}: ${w.item ?? w.stage}${w.cycle ? `, review ${w.cycle} (${w.mode})` : ''}\nsubagent_type: devpilot:${w.agent}${w.model ? `\nmodel: ${w.model}` : ''}\nprompt:\n${w.prompt}`);
+  }
+  if (r.runner) out.push('START THE RUNNER: run "devpilot run" with Bash in the background (run_in_background). It tests, verifies, commits and delivers, and ends when you are needed.');
+  if (r.approvals.length) out.push(`THE USER HAS TO ANSWER. Show this and how to answer, then do not ask again:\n${r.approvals.map((a) => `${a.id}: ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}\n  Answer: approve ${a.id}   or: reject ${a.id}`).join('\n')}`);
+  if (r.blockers.length) out.push(`BLOCKERS (other work goes on):\n${r.blockers.map((b) => `${b.id}${b.item ? ` ${b.item}` : ''}: ${b.title}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}`).join('\n')}`);
+  const p = progress(ctx);
+  if (!r.started.length && !r.runner) out.push(p.finished ? 'ALL APPROVED WORK IS FINISHED. Run "devpilot report" and tell the user the result.' : `Nothing to start now. Waiting for: ${waitingFor(ctx)}. You can end the turn: a finished agent or the runner wakes you.`);
+  if (p.total) out.push(`Progress: ${p.verified} of ${p.total} tasks verified. Workers: ${r.capacity.active} of ${r.capacity.limit}.`);
+  return out.join('\n\n');
+}
+
+const commands = {
+  async init() {
+    const root = path.resolve(str(flags.root) || process.cwd()); let idea = flags['idea-file'] ? fs.readFileSync(path.resolve(str(flags['idea-file'])), 'utf8') : str(flags.idea) || words.join(' ');
+    if (!idea && flags['idea-stdin']) idea = fs.readFileSync(0, 'utf8');
+    const r = initProject(root, { name: str(flags.name), idea, type: str(flags.type) || null, requirements: many(flags.requirements), instructions: many(flags.instructions), mode: str(flags.mode) || null });
+    const ctx = createContext(root); const a = activate(ctx, { disable: many(flags.disable) });
+    claimCoordinator(ctx, {});
+    show({ ...r, activation: a }, `${r.fresh ? 'Set up' : 'Already set up'}: ${r.config.project.name} (${r.config.project.type})\nFound: ${r.detected.codeFiles} code files${r.detected.stack.length ? `, ${r.detected.stack.join(', ')}` : ''}\nChecks: ${[...r.config.tests.discover.map((t) => t.pattern), ...r.config.tests.units.map((u) => u.id)].join(', ') || 'none yet'}\nMode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}${r.detected.requirements.length && !r.config.sources.requirements.length ? `\nPossible requirement documents: ${r.detected.requirements.join(', ')}. Import them with: devpilot import <file>` : ''}`);
+  },
+  async next() { const ctx = project(); if (ctx.state.meta.activation?.status !== 'ACTIVE') activate(ctx); const r = await advance(ctx, { takeover: !!flags.takeover }); if (ctx.config.team.enabled) adoptFinished(ctx); show({ ...r, started: r.started.map(({ id, agent, item: i, stage, model, prompt, cycle, mode }) => ({ id, agent: `devpilot:${agent}`, item: i, stage, model, prompt, cycle, mode })) }, nextText(ctx, r)); },
+  async run() { const ctx = project(); const stop = new AbortController(); process.on('SIGINT', () => stop.abort()); process.on('SIGTERM', () => stop.abort()); ctx.assertCoordinator(ctx.state); const why = await run(ctx, { signal: stop.signal, watch: !flags.once, log: print }); print(`Runner ended: ${why}. Run "devpilot next".`); },
+  status() { const ctx = project(); show(overview(ctx), flags.wait ? waitingFor(ctx) : statusText(ctx)); },
+  report() { const ctx = project(); const text = finalReport(ctx); writeDocuments(ctx); const f = path.join(ctx.root, '.devpilot', 'docs', 'REPORT.md'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); print(`${text}\nSaved as ${f}`); },
+  metrics() { const ctx = project(); print(JSON.stringify(metrics(ctx), null, 2)); },
+  show() {
+    const ctx = project(); const d = ctx.state; const id = need(words[0], 'An ID'); const hit = ['items', 'findings', 'reviews', 'workers', 'evidence', 'decisions', 'blockers', 'approvals', 'prs', 'commits', 'instructions', 'sources', 'capabilities', 'patterns', 'stages', 'snapshots'].map((c) => d[c][id]).find(Boolean);
+    if (!hit) fail('UNKNOWN_ID', `Nothing has the ID ${id}.`); print(redact(JSON.stringify(d.items[id] ? { ...hit, reviews: reviewsOf(d, hit), findings: findingsOf(d, hit) } : hit, null, 2)));
+  },
+  tasks() { const ctx = project(); const o = overview(ctx); const list = o.tasks.filter((t) => !words[0] || t.group === words[0] || t.workstream === words[0]); show(list, list.map((t) => `${t.id.padEnd(10)} ${t.status.padEnd(26)} ${t.title}${t.cycle ? `  [${t.cycle}/${t.cycles} reviews${t.findings.open ? `, ${t.findings.open} open` : ''}]` : ''}${t.detail ? `\n           ${t.detail}` : ''}`).join('\n') || 'No tasks'); },
+  import() { const ctx = project(); const kind = flags.instructions ? 'instructions' : 'requirements'; const raw = readJson(configFile(ctx.root)); const files = [...words, ...many(flags.instructions), ...many(flags.requirements)]; need(files.length, 'A file');
+    raw.sources ??= {}; const out = []; ctx.store.transact((d, emit) => { for (const f of files) { let external = false; try { insideRoot(ctx.root, f); } catch { external = true; } const name = external ? path.resolve(f) : insideRoot(ctx.root, f).rel; out.push({ file: name, ...importSource(ctx, d, emit, f, kind, { external }) }); raw.sources[kind] = [...new Set([...(raw.sources[kind] ?? []), name])]; } if (Object.values(d.stages).length && Object.keys(d.items).length && !flags['no-replan']) replan(d, emit, ctx.config, { from: 'requirements' }); });
+    normaliseConfig(raw); writeJson(configFile(ctx.root), raw); show(out, out.map((r) => `${r.file}: ${r.unchanged ? 'unchanged' : `${r.added.length} new, ${r.changed.length} changed, ${r.removed.length} removed${r.affected.length ? `. Affects ${r.affected.join(', ')}` : ''}`}`).join('\n')); },
+  registry() { const ctx = project(); const d = ctx.state; const c = coverage(d); show({ entries: Object.values(d.instructions), coverage: c }, `${Object.values(d.instructions).filter((r) => r.status === 'active' && (!words[0] || r.type === words[0])).map((r) => `${r.id} [${r.type}] ${clip(r.text, 160)}`).join('\n')}\n\nWithout a task: ${c.uncovered.join(', ') || 'none'}`); },
+  plan() {
+    const ctx = project(); claimCoordinator(ctx); const sub = words[0];
+    if (sub === 'apply') { const plan = readJson(path.resolve(need(words[1], 'A plan file'))); const r = ctx.store.transact((d, emit) => { const x = acceptPlan(ctx, d, emit, plan, [], { strict: !flags.partial }); if (!Object.values(d.stages).every((s) => s.status === 'done')) skipStages(d, emit, 'A complete plan was supplied'); afterPlanning(ctx, d, emit); return x; }); return show(r, `${r.added.length} items added, ${r.changed.length} changed${r.reopened.length ? `, reopened: ${r.reopened.join(', ')}` : ''}${r.warnings.length ? `\nNotes:\n- ${r.warnings.join('\n- ')}` : ''}`); }
+    if (sub === 'again') { ctx.store.transact((d, emit) => replan(d, emit, ctx.config, { idea: str(flags.idea) || words.slice(1).join(' '), from: str(flags.from) || 'requirements' })); return print('Planning starts again. Run: devpilot next'); }
+    return print(fs.existsSync(path.join(ctx.root, '.devpilot/docs/IMPLEMENTATION_PLAN.md')) ? fs.readFileSync(path.join(ctx.root, '.devpilot/docs/IMPLEMENTATION_PLAN.md'), 'utf8') : 'There is no plan yet. Run: devpilot next');
+  },
+  stage() { const ctx = project(); claimCoordinator(ctx); need(words[0] === 'retry' || words[0] === 'accept', '"retry" or "accept"'); ctx.store.transact((d, emit) => { const s = Object.values(d.stages).find((x) => x.status === 'blocked'); if (!s) fail('NO_STAGE', 'No preparation stage is blocked.'); if (words[0] === 'accept' && !s.reviews) fail('USAGE', 'Only the remaining findings of a review stage can be accepted.'); Object.assign(s, words[0] === 'accept' ? { status: 'done', accepted: true } : { status: 'pending', attempts: 0, guidance: str(flags.guidance) || words.slice(1).join(' ') }); for (const b of openBlockers(d)) if (b.source === 'stage') resolveBlocker(ctx, d, emit, b.id, { resolution: words[0] === 'accept' ? 'Remaining findings accepted' : 'Tried again' }); }); print('Done. Run: devpilot next'); },
+  async pause() { const ctx = project(); setRun(ctx, 'paused', words.join(' ')); print('Paused. Running agents finish their current step and their results are kept. Nothing new starts.'); },
+  async stop() { const ctx = project(); setRun(ctx, 'stopped', words.join(' ')); if (ctx.config.team.enabled) { try { await syncTeam(ctx, { release: true }); } catch { /* the claims expire by themselves */ } } releaseCoordinator(ctx, 'stopped by the user'); print('Stopped. Everything is saved. /devpilot:resume continues from here.'); },
+  resume() { const ctx = project(); if (ctx.state.meta.activation?.status !== 'ACTIVE') activate(ctx); claimCoordinator(ctx, { takeover: !!flags.takeover }); setRun(ctx, 'running'); print(`${briefing(ctx, 'resume')}\n\nRun: devpilot next`); },
+  activate() { const ctx = project(); const a = activate(ctx, { disable: [...many(flags.disable), ...(words[0] === 'disable' ? words.slice(1) : [])] }); show(a, `Active. Mode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}`); },
+  deactivate() { const ctx = project(); const r = deactivate(ctx, { restore: !flags['keep-settings'] }); print(`DevPilot Flow is off for this project. All data is kept.${r.restored.length ? ` Restored: ${r.restored.join(', ')}. They load again in the next session.` : ''}${r.kept.length ? ` Left as they are, because someone changed them since: ${r.kept.join(', ')}.` : ''}`); },
+  plugins() { const ctx = project(); const r = inspectPlugins(ctx); show(r, r.plugins.map((p) => `${p.id}: ${p.enabled ? 'on' : 'off'} (${p.managed ? 'set by your organization' : p.scope}), ${p.relation}: ${p.basis}`).join('\n') || 'No other plugins are configured'); },
+  restrict() { const ctx = project(); if (words[0] === 'clear') { unrestrict(ctx, need(words[1], 'An operation')); return print('Available again'); } restrict(ctx, { operation: words[0], evidence: str(flags.evidence) || words.slice(1).join(' ') }); return print('Recorded. Other work continues'); },
+  blockers() { const ctx = project(); const l = openBlockers(ctx.state); show(l, l.map((b) => `${b.id} ${b.item ?? ''} [${b.kind}] ${b.title}${b.evidence ? `\n  Evidence: ${clip(b.evidence, 300)}` : ''}${b.options?.length ? `\n  Options: ${b.options.join(' | ')}` : ''}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}${b.affects?.length ? `\n  Also waiting: ${b.affects.join(', ')}` : ''}`).join('\n') || 'No blockers'); },
+  blocker() {
+    const ctx = project(); const [sub, id] = words;
+    if (sub === 'add') { const b = ctx.store.transact((d, emit) => { if (flags.item) item(d, str(flags.item)); return addBlocker(ctx, d, emit, { item: str(flags.item) || null, kind: str(flags.kind) || 'technical', title: need(str(flags.title) || words.slice(1).join(' '), 'A title'), evidence: str(flags.evidence), recommended: str(flags.recommended), options: many(flags.option) }); }); return print(`${b.id} recorded`); }
+    need(sub === 'resolve' && id, '"resolve <ID>"'); ctx.assertCoordinator(ctx.state); ctx.store.transact((d, emit) => resolveBlocker(ctx, d, emit, id, { resolution: str(flags.resolution) || words.slice(2).join(' '), evidence: str(flags.evidence) })); return print(`${id} resolved. Run: devpilot next`);
+  },
+  decisions() { const ctx = project(); const l = Object.values(ctx.state.decisions); show(l, l.map((q) => `${q.id} [${q.status}] ${q.question}\n  Recommended: ${q.recommended}${q.answer ? `\n  Answer: ${q.answer}` : `\n  Answer with: approve ${q.approval}   or: approve ${q.approval} <your own answer>`}`).join('\n') || 'No decisions'); },
+  decision() { const ctx = project(); need(words[0] === 'add', '"add"'); const q = ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { question: need(str(flags.question), '--question'), context: str(flags.context), options: many(flags.option), recommended: need(str(flags.recommended), '--recommended'), reason: str(flags.reason), items: many(flags.item) })); print(`${q.id} is waiting for the user as ${q.approval}`); },
+  approvals() { const ctx = project(); const l = Object.values(ctx.state.approvals).filter((a) => flags.all || a.status === 'pending'); show(l, l.map((a) => `${a.id} [${a.status}] ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}`).join('\n') || 'Nothing is waiting for an answer'); },
+  gate() { const ctx = project(); need(words[0] === 'request', '"request <gate ID>"'); const a = ctx.store.transact((d, emit) => requestGate(ctx, d, emit, need(words[1], 'A gate ID'))); print(`Waiting for the user: ${a.id}`); },
+  hold() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); if (flags.release) { if (i.hold?.kind !== 'on_hold') fail('NOT_HELD', `${i.id} is not on hold.`); i.hold = null; } else i.hold = { kind: 'on_hold', reason: words.slice(1).join(' ') || 'On hold', at: nowIso() }; emit('task.hold', { item: i.id, summary: `${i.id} ${i.hold ? 'is on hold' : 'continues'}` }); }); print('Done'); },
+  urgent() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); i.priority = 'urgent'; emit('task.priority', { item: i.id, summary: `${i.id} is urgent and starts next` }); }); print('Done. Run: devpilot next'); },
+  guide() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); i.guidance = [...(i.guidance ?? []), { at: nowIso(), text: need(words.slice(1).join(' '), 'The guidance'), blocker: 'note' }].slice(-10); emit('task.guidance', { item: i.id, summary: `Guidance added to ${i.id}` }); }); print('The next agent on this task gets it'); },
+  delivery() {
+    const ctx = project(); const [sub, id] = words; const o = overview(ctx).delivery;
+    if (sub === 'retry') { ctx.assertCoordinator(ctx.state); for (const r of id ? [id] : ctx.config.delivery.routes.map((x) => x.id)) retryRoute(ctx, r); return print('Tried again with the next run'); }
+    if (sub === 'amend') { const pr = ctx.state.prs[id] ?? fail('UNKNOWN_PR', `There is no pull request ${id}.`); const items = words.slice(2); need(items.length, 'The task IDs to add'); const a = ctx.store.transact((d, emit) => { const x = requestApproval(ctx, d, emit, { kind: 'amend', title: `Add ${items.join(', ')} to the open pull request ${pr.url || pr.id}`, item: id, binding: hashOf([id, pr.head, items]), details: ['Reviewers will see additional commits. Existing commits do not change'] }); x.items = items; return x; }); return print(`Waiting for the user: ${a.id}`); }
+    if (sub === 'accept') { const pr = ctx.state.prs[id]; if (!pr?.mismatch) fail('NOT_NEEDED', 'That pull request has no open difference.'); ctx.assertCoordinator(ctx.state); finishMerge(ctx, ctx.config.delivery.routes.find((r) => r.id === pr.route), id); return print('Recorded as delivered'); }
+    if (sub === 'check') return import('../src/providers/index.mjs').then(async (m) => { const p = await m.createProvider(ctx.config.delivery, { git: ctx.git, root: ctx.root }); const r = await p.check(); const pol = r.ok ? await Promise.all(ctx.config.delivery.routes.map(async (x) => ({ route: x.id, ...(await p.getPolicies(x.target)) }))) : []; print(JSON.stringify({ provider: p.name, live: p.live, ...r, policies: pol }, null, 2)); });
+    return show(o, o.enabled ? `${o.routes.map((r) => `${r.id} → ${r.target}: ${r.active ? `open: ${ctx.state.prs[r.active].url || r.active}` : r.hold ?? r.error ?? 'ready'}`).join('\n')}\nQueued: ${o.queued.join(', ') || 'nothing'}` : 'Pull requests are off. Verified commits stay in this repository');
+  },
+  capabilities() { const ctx = project(); const c = overview(ctx).capabilities; show(c, `${c.list.map((x) => `${x.id} ${x.type} "${x.name}" v${x.version} [${x.status.toLowerCase()}] used ${x.uses}, worked ${x.worked}, failed ${x.failed}`).join('\n') || 'None yet'}${c.patterns.length ? `\n\nRepeated work:\n${c.patterns.map((p) => `${p.id} "${p.name}": ${p.count} time(s)${p.capability ? `, ${p.capability}` : ''}`).join('\n')}` : ''}`); },
+  capability() {
+    const ctx = project(); const [sub, id, third] = words;
+    if (sub === 'run') { const r = runScript(ctx, id, need(third, 'A script name'), flags._ ?? words.slice(3), { cwd: path.relative(ctx.root, process.cwd()) || '.' }); process.stdout.write(r.out); process.stderr.write(r.err); process.exitCode = r.code ?? 1; return; }
+    if (sub === 'rollback') { ctx.store.transact((d, emit) => rollback(ctx, d, emit, id, Number(need(third, 'A version')))); return print('Done'); }
+    if (sub === 'off') { ctx.store.transact((d, emit) => { const c = d.capabilities[id] ?? fail('UNKNOWN_CAPABILITY', `There is no capability ${id}.`); c.status = 'DEPRECATED'; unpublish(ctx, c); emit('capability.archived', { summary: `${id} is no longer used` }); }); return print('Done'); }
+    if (sub === 'export') return print(`Copied to ${exportCapability(ctx, id, need(third ?? str(flags.to), 'A folder'))}`);
+    return fail('USAGE', 'Use: devpilot capability run|rollback|off|export');
+  },
+  config() {
+    const ctx = project(); const raw = readJson(configFile(ctx.root)); if (!words.length) return print(JSON.stringify(flags.effective ? ctx.config : raw, null, 2));
+    const [key, ...v] = words; if (key === 'set') { const [k, ...val] = v; const parts = need(k, 'A setting').split('.'); if (parts.some((p) => ['__proto__', 'constructor', 'prototype'].includes(p))) fail('BAD_CONFIG', 'That is not a setting.'); let t = raw; for (const p of parts.slice(0, -1)) t = t[p] ??= {}; let value = val.join(' '); try { value = JSON.parse(value); } catch { /* plain text */ } t[parts.at(-1)] = value; saveConfig(ctx.root, raw); ctx.store.transact((d, emit) => { emit('config.changed', { summary: `${k} was changed` }); afterPlanning(createContext(ctx.root), d, emit); }); return print(`${k} = ${JSON.stringify(value)}. If this changes an approved policy, a new approval is requested.`); }
+    return print(JSON.stringify(key.split('.').reduce((o, k) => o?.[k], ctx.config), null, 2));
+  },
+  async team() { const ctx = project(); if (!ctx.config.team.enabled) return print('Team coordination is off'); if (words[0] === 'sync') { claimCoordinator(ctx); await syncTeam(ctx); } const t = ctx.state.meta.team; return show(t, t?.members?.map((m) => `${m.developer}: ${m.active ? `${m.workers} worker(s), ${m.items.join(', ') || 'no tasks'}` : 'not active'}`).join('\n') ?? 'Not synchronized yet'); },
+  async dashboard() {
+    const ctx = project(); const { startDashboard, dashboardInfo, stopDashboard } = await import('../src/dashboard/server.mjs'); const sub = words[0];
+    if (sub === 'stop') return print((await stopDashboard(ctx)) ? 'The dashboard is stopped' : 'The dashboard is not running');
+    if (sub === 'serve') { const s = await startDashboard(ctx, { port: flags.port ? Number(flags.port) : undefined }); print(s.url); return undefined; }
+    let info = await dashboardInfo(ctx); if (!info) { const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'dashboard', 'serve', ...(flags.port ? ['--port', str(flags.port)] : [])], { cwd: ctx.root, detached: true, stdio: 'ignore', windowsHide: true }); child.unref(); for (let i = 0; i < 50 && !info; i++) { await new Promise((r) => setTimeout(r, 100)); info = await dashboardInfo(ctx); } }
+    return print(info ? `Dashboard: ${info.url}` : fail('NO_DASHBOARD', 'The dashboard did not start. Try: devpilot dashboard serve'));
+  },
+  async doctor() { const root = findRoot(process.cwd()); const r = await doctor(root ? createContext(root) : null, { repair: !!flags.repair }); show(r, r.map((c) => `${c.ok === true ? 'ok     ' : c.ok === false ? 'PROBLEM' : 'note   '} ${c.name}: ${c.text}`).join('\n')); if (r.some((c) => c.ok === false)) process.exitCode = 1; },
+  scan() { const ctx = project(); const r = scanRepository(ctx); print(JSON.stringify(r, null, 2)); if (!r.ok) process.exitCode = 1; },
+  checkpoint() { const ctx = project(); const v = ctx.store.verify(); ctx.store.transact((d, emit) => { d.meta.checkpoint = { at: nowIso(), session: ctx.session, head: ctx.git.head() }; emit('checkpoint.saved', { summary: 'Checkpoint saved' }); }); writeDocuments(ctx); print(v.ok ? `Saved. ${v.entries} entries, all intact.` : `Saved, with problems: ${v.problems.join('; ')}`); },
+  log() { const ctx = project(); print(ctx.store.recent(Number(words[0]) || 30).map((e) => `${e.ts.slice(0, 19).replace('T', ' ')}  ${e.summary ?? e.type}`).join('\n')); },
+  help() { print(`devpilot <command>
+
+Work        next, run, status, tasks [group], show <ID>, report, log, metrics
+Setup       init [--idea "..."] [--requirements file], import <file> [--instructions], config [set key value], doctor [--repair]
+Planning    plan [apply <file> | again], registry, stage retry|accept
+Control     pause, stop, resume [--takeover], activate [disable <plugin>], deactivate, plugins, restrict, checkpoint
+Questions   approvals, decisions, decision add, gate request <ID>, blockers, blocker add|resolve
+Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
+Delivery    delivery [check | retry | amend | accept]
+Own tools   capabilities, capability run|rollback|off|export
+Monitoring  dashboard [stop], team [sync]
+
+Add --json for machine-readable output. Approvals are given by the user in the chat: approve A-1`); },
+};
+
+try {
+  const fn = Object.hasOwn(commands, command) ? commands[command] : null;
+  if (!fn) fail('USAGE', `Unknown command "${command}". See: devpilot help`);
+  await fn();
+} catch (e) {
+  if (e instanceof DevPilotError || e.name === 'DevPilotError') { process.stderr.write(`${redact(e.message)}\n`); process.exitCode = e.code === 'USAGE' ? 2 : 1; } else { process.stderr.write(`Unexpected error: ${redact(e.stack ?? e.message)}\n`); process.exitCode = 70; }
+}

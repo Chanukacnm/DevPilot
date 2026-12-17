@@ -1,0 +1,16 @@
+{
+  "name": "devpilot",
+  "displayName": "DevPilot Flow",
+  "version": "0.1.0",
+  "description": "Takes a project from an idea or an existing code base to reviewed, tested and delivered changes: plan, parallel agents, five independent reviews, change-aware tests, verified commits and pull requests.",
+  "keywords": [
+    "planning",
+    "agents",
+    "code-review",
+    "testing",
+    "delivery"
+  ],
+  "author": {
+    "name": "DevPilot Flow maintainers"
+  }
+}

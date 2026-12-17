@@ -1,0 +1,14 @@
+{
+  "name": "devpilot-flow",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DevPilot Flow: a Claude Code plugin that takes a project from idea or existing code to reviewed, tested and delivered changes.",
+  "type": "module",
+  "engines": { "node": ">=20.11" },
+  "bin": { "devpilot": "bin/devpilot.mjs" },
+  "scripts": {
+    "test": "node --test tests/",
+    "check": "node scripts/check.mjs",
+    "demo": "node examples/demo/run-demo.mjs"
+  }
+}
