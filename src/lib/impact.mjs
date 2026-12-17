@@ -18,7 +18,7 @@ const HERE = /%~dp0\\?|\$PSScriptRoot[\\/]?|"?\$\(\s*dirname\s+(?:--\s+)?"?\$(?:
 const JS_TRY = ['', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.json', '.vue', '.svelte', '/index.ts', '/index.tsx', '/index.js', '/index.jsx', '/index.mjs', '/index.cjs'];
 const BUILTIN = new Set(builtinModules);
 /** Settings of test runners. They name setup files and plugins that every test depends on. */
-const RUNNER = /(^|\/)(?:(?:vite|vitest|jest|playwright|cypress|babel|webpack|karma|ava|wdio)(?:\.[\w-]+)*\.config\.[cm]?[jt]s|\.mocharc\.[cm]?js|\.babelrc\.[cm]?js)$/;
+const RUNNER = /(^|\/)(?:(?:vite|vitest|jest|playwright|cypress|babel|webpack|karma|ava|wdio)(?:\.[\w-]+)*\.config\.(?:[cm]?[jt]s|json)|\.mocharc(?:\.[cm]?js|\.json|\.ya?ml)?|\.babelrc(?:\.[cm]?js|\.json)?|package\.json)$/;
 const MAX_TEXT = 2 * 1024 * 1024;
 
 /**
@@ -114,12 +114,16 @@ function fileNames(code, { python = false } = {}) {
   for (const m of code.matchAll(/(['"])((?:(?!\1)[^\\\n]|\\.){2,240})\1/g)) if (/[./\\]/.test(m[2]) && !/[<>|{}]/.test(m[2])) add(m[2]);
   if (!python) for (const x of templates(code)) if (pathLike(x) && /\w/.test(x)) add(x);
   if (python) for (const m of code.matchAll(/\b[fF](['"])((?:(?!\1)[^\\\n]|\\.){2,240})\1/g)) { const x = m[2].replace(/\{[^}]*\}/g, '*'); if (pathLike(x) && /\w/.test(x)) add(x); }
+  // Names kept in a constant of the same file count like the text itself.
+  const consts = new Map([...code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(['"])([^'"\n]{1,200})\2\s*[;\n]/g)].map((m) => [m[1], m[3]]));
   // path.join(here, 'fixtures', name): the known parts are kept, an unknown one in between can be anything.
-  for (const m of code.matchAll(/\b(?:join|resolve|joinpath|readdir(?:Sync)?|opendir(?:Sync)?|listdir|scandir|readFile(?:Sync)?|createReadStream|openSync|open|existsSync|Path|URL|spawn(?:Sync)?|execFile(?:Sync)?|fork|globSync|glob)\s*\(/g)) {
+  for (const m of code.matchAll(/\b(?:exec(?:Sync)?|join|resolve|joinpath|readdir(?:Sync)?|opendir(?:Sync)?|listdir|scandir|readFile(?:Sync)?|createReadStream|openSync|open|existsSync|Path|URL|spawn(?:Sync)?|execFile(?:Sync)?|fork|globSync|glob)\s*\(/g)) {
     const args = callArgs(code, m.index + m[0].length); if (!args?.length) continue;
     const listing = /^(?:readdir|opendir|listdir|scandir)/.test(m[0]); if (listing && /^(?:__dirname|import\.meta\.dirname|process\.cwd\(\)|os\.getcwd\(\)|(['"])\.?\/?\1)$/.test(args[0])) everything = true;
-    const parts = args.map((x) => literal(x) ?? (/^`/.test(x) ? templates(x)[0] ?? null : null)); const known = parts.findIndex((x) => x !== null); if (known < 0) continue;
+    const parts = args.map((x) => literal(x) ?? consts.get(x) ?? (/^`/.test(x) ? templates(x)[0] ?? null : null)); const known = parts.findIndex((x) => x !== null); if (known < 0) continue;
     const joined = /^(?:join|resolve|joinpath)/.test(m[0]) ? parts.slice(known).map((x) => x ?? '*').join('/').replace(/(?:\/\*)+$/, '/') : parts[known];
+    // A command line names its programs and files as words.
+    if (joined && /^(?:exec|spawn)/.test(m[0]) && /\s/.test(joined)) { for (const w of joined.split(/\s+/)) if (pathLike(w) && /\w/.test(w)) add(w); continue; }
     if (joined && joined !== '.' && joined !== '..' && !/[\n<>|:]/.test(joined)) add(joined.replace(/\/{2,}/g, '/'));
   }
   if (python) for (const m of code.matchAll(/(?:\/\s*[fr]?(['"])[^'"\n]+\1\s*)+/g)) add([...m[0].matchAll(/(['"])([^'"\n]+)\1/g)].map((x) => x[2]).join('/').replace(/\{[^}]*\}/g, '*'));
@@ -169,7 +173,8 @@ export class ImpactGraph {
     const index = (m, p) => { const k = path.posix.basename(p); if (m.has(k)) m.get(k).push(p); else m.set(k, [p]); }; for (const f of this.sorted) index(this.base, f); for (const f of this.folders) index(this.folderBase, f);
     this.pyNames = new Set(this.sorted.filter((f) => PY.test(f)).flatMap((f) => f.replace(PY, '').split('/')));
     this.loadPackages();
-    this.runners = this.sorted.filter((f) => RUNNER.test(f));
+    // package.json counts as runner settings only where it has a section for a test runner.
+    this.runners = this.sorted.filter((f) => RUNNER.test(f) && (!/(^|\/)package\.json$/.test(f) || /"(?:jest|mocha|ava|vitest|c8|nyc)"\s*:/.test(this.text(f) ?? '')));
   }
 
   text(f) { try { const p = path.join(this.dir, f); return fs.statSync(p).size > MAX_TEXT ? null : fs.readFileSync(p, 'utf8'); } catch { return null; } }
@@ -255,7 +260,8 @@ export class ImpactGraph {
       }
     }
     // Not found: a third-party package, covered by the dependency files, unless the project has something of that name.
-    return !out.size && rest.length && (dots || (this.pyNames.has(rest[0]) && rest.length > 1) || this.pyNames.has(rest.at(-1))) ? 'unknown' : [...out];
+    const own = rest.length && roots.some((r) => this.files.has(path.posix.join(r, `${rest[0]}.py`)) || this.folders.has(path.posix.join(r, rest[0])));
+    return !out.size && rest.length && (dots || own) ? 'unknown' : [...out];
   }
 
   /** The files a name in a string can mean: beside the file that names it, from the top folder, or anywhere with this ending. */
@@ -279,6 +285,8 @@ export class ImpactGraph {
     const res = { deps: new Set(), uncertain: null };
     this.parsed.set(f, res);
     const isJs = JS.test(f); const isPy = PY.test(f);
+    // Runner settings in JSON or YAML name setup files too. Of package.json only the sections of test runners count.
+    if (RUNNER.test(f) && !isJs) { let src = this.text(f) ?? ''; if (/(^|\/)package\.json$/.test(f)) { try { const j = JSON.parse(src); src = JSON.stringify(['jest', 'mocha', 'ava', 'vitest', 'c8', 'nyc'].map((k) => j[k] ?? null), null, 1); } catch { src = ''; } } const p = fileNames(src.replace(/^(\s*-?\s*[\w-]+\s*:\s*)([^'"\s][^\n#]*)$/gm, '$1"$2"')); for (const s of p.names) this.named(f, s).forEach((x) => res.deps.add(x)); return res; }
     if (OPAQUE.test(f)) res.uncertain = `what ${f} uses is not analysed`;
     const shell = SHELL.test(f);
     if (!isJs && !isPy && !shell && !MARKUP.test(f)) return res; // data files name nothing. Other languages are handled in closure()

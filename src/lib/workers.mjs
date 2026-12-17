@@ -127,7 +127,8 @@ export function dispatch(ctx) {
   const places = new Map(); const draft = ctx.state; let n = 0;
   fill(ctx, draft, {
     open(item) {
-      try { places.set(item.id, { fields: gitLock(ctx, () => openWorkspace(scoped({ ...ctx, state: draft }, item), item)) }); } catch (e) { if (e.name !== 'DevPilotError' || ['LOCKED', 'FENCED', 'NOT_COORDINATOR'].includes(e.code)) throw e; places.set(item.id, { error: e }); return e.message; }
+      // Commits and tests in the background hold the Git lock for a while. This task then waits for the next step.
+      try { places.set(item.id, { fields: gitLock(ctx, () => openWorkspace(scoped({ ...ctx, state: draft }, item), item), { timeoutMs: 3_000 }) }); } catch (e) { if (e.code === 'LOCKED' && e.details?.lock !== 'State') return 'busy'; if (e.name !== 'DevPilotError' || ['LOCKED', 'FENCED', 'NOT_COORDINATOR'].includes(e.code)) throw e; places.set(item.id, { error: e }); return e.message; }
       Object.assign(item, places.get(item.id).fields); return null;
     },
     begin(item, role) { draft.workers[`draft-${++n}`] = { id: `draft-${n}`, role, item: item.id, workstream: item.workstream, status: 'reserved' }; },
@@ -427,6 +428,7 @@ export function recordTests(ctx, itemId, selection, results) {
     const problems = [
       ...bad.map((r) => ({ key: `test:${r.unit}`, severity: 'high', title: `${r.unit}: ${r.note ?? 'the check fails'}`, expected: 'The check passes', actual: r.note ?? `The check ended with status ${r.status}`, evidence: `${r.evidence}: .devpilot/evidence/${r.evidence}.log`, tests: [r.unit] })),
       ...selection.missing.map((m) => ({ key: `missing:${m}`, severity: 'high', title: `Required test ${m} does not exist`, expected: `${m} exists and passes`, actual: 'No such test was found', evidence: 'Test discovery' })),
+      ...(selection.outside ?? []).map((f) => ({ key: `outside:${f}`, severity: 'high', title: `${f} is used by the change but is not part of it`, expected: 'Every new file the change needs is part of its commit', actual: 'It exists only in the working folder, so the commit would not work for anybody else', correction: 'Name it in the files of your result if it belongs to the task, or stop using it', evidence: 'Imports of the changed files' })),
       ...(selection.ignored ?? []).map((f) => ({ key: `ignored:${f}`, severity: 'high', title: `${f} is left out by an ignore rule`, expected: 'Every file the task needs is part of the commit', actual: 'Git ignores it, so it would be missing for everybody else', correction: 'Move it to a place that is not ignored, or add an exception to .gitignore. Delete it if it is not needed', evidence: 'git ls-files --ignored' })),
       ...(!selection.selected.length && item.role !== 'documentation' && d.snapshots[item.snapshot].files.length ? [{ key: 'uncovered', severity: 'high', title: 'No test or check covers this change', expected: 'At least one automated check exercises the change', actual: 'Impact analysis found none', evidence: 'Test selection' }] : []),
     ];

@@ -82,3 +82,20 @@ test('a result is not kept for content that changed while the check ran', async 
   write(root, 'src/v.mjs', 'export const v = 2;\n'); const again = selectChecks(ctx, { dir: root, changed: ['src/v.mjs'] }); assert.equal(again.selected.find((s) => s.unit.id === 'tests/v.test.mjs').action, 'run');
   assert.equal((await runChecks(ctx, { dir: root, selection: again })).find((x) => x.unit === 'tests/v.test.mjs').status, 'FAILED');
 });
+
+test('commands in strings, names kept in constants and runner settings in JSON belong to the check', (t) => {
+  uses(t, { 'tests/a.test.mjs': `${T}import { execSync } from 'node:child_process';\nexecSync('node bin/cli.mjs --help');`, 'bin/cli.mjs': '' }, 'bin/cli.mjs');
+  uses(t, { 'tests/a.test.mjs': `${T}const CMD = 'node bin/cli.mjs';\nexecSync(CMD);`, 'bin/cli.mjs': '' }, 'bin/cli.mjs');
+  uses(t, { 'tests/a.test.mjs': `${T}const DIR = 'fixtures';\nfs.readdirSync(path.join(import.meta.dirname, DIR));`, 'tests/fixtures/a.json': '{}' }, 'tests/fixtures/a.json');
+  uses(t, { 'tests/a.test.mjs': T, 'jest.config.json': '{ "setupFiles": ["./setup/env.js"] }', 'setup/env.js': '' }, 'setup/env.js');
+  uses(t, { 'tests/a.test.mjs': T, 'package.json': '{ "main": "src/index.js", "jest": { "setupFiles": ["./setup/env.js"] } }', 'setup/env.js': '', 'src/index.js': '' }, 'setup/env.js');
+  uses(t, { 'tests/a.test.mjs': T, '.mocharc.yml': 'require: setup/hooks.js\n', 'setup/hooks.js': '' }, 'setup/hooks.js');
+  // Only the runner's part of package.json counts: its main file is not part of every check.
+  assert.ok(!closure(t, { 'tests/a.test.mjs': T, 'package.json': '{ "main": "src/index.js" }', 'src/index.js': '' }).files.includes('src/index.js'));
+});
+
+test('a Python import of an installed package is not taken for a project module of the same last name', (t) => {
+  const certain = closure(t, { 'tests/test_a.py': 'from django.utils import timezone\n', 'app/timezone.py': '' }, { command: ['python', '-m', 'pytest'] });
+  assert.equal(certain.uncertain, null, 'an outside package is not a reason for doubt');
+  doubts(t, { 'tests/test_a.py': 'import app.missing\n', 'app/other.py': '' }, { command: ['python', '-m', 'pytest'] });
+});

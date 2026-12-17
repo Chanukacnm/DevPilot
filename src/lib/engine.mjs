@@ -17,7 +17,7 @@ import { claimCoordinator } from './context.mjs';
 import { afterPlanning, applyRejectedScope, applyStage, dispatchStage, importConfigured, nextStage } from './bootstrap.mjs';
 import { restricted } from './activation.mjs';
 import { isCapability, scoped } from './spaces.mjs';
-import { checkCombined, deliveryDue, deliverOnce } from './delivery.mjs';
+import { checkCombined, deliveryDue, deliveryEnabled, deliverOnce } from './delivery.mjs';
 import { adoptFinished, syncTeam } from './team.mjs';
 import { reconcileCapabilities } from './capabilities.mjs';
 import { writeDocuments } from './documents.mjs';
@@ -55,8 +55,10 @@ function askToCommit(ctx, d, emit) {
   for (const i of leaves(d.items)) {
     if (!isVerified(i) || i.delivery !== 'none' || isCapability(i) || i.commitAnswer?.snapshot === i.snapshot) continue;
     const snap = d.snapshots[i.snapshot]; if (!snap) continue;
-    const sha = snap.files.length && snap.base !== ctx.git.head() && !ctx.git.changedBetween(snap.commit, ctx.git.head(), snap.files).length ? ctx.git.text(['log', '-n', '1', '--format=%H', 'HEAD', '--', snap.files[0]]) : null;
-    if (sha) { move(i, 'delivery', 'committed', `by the user: ${sha.slice(0, 10)}`, ctx.now()); i.commit = sha; d.commits[sha] = { ...d.commits[sha], sha, item: i.id, snapshot: snap.id, files: snap.files, status: 'verified', at: nowIso(ctx.now()), n: d.commits[sha]?.n ?? Object.keys(d.commits).length + 1 }; emit('commit.adopted', { item: i.id, summary: `${i.id} was committed by the user as ${sha.slice(0, 10)}` }); continue; }
+    // A commit by the user counts as the task's commit only when it changes exactly the reviewed files to exactly the reviewed content.
+    const last = snap.files.length && snap.base !== ctx.git.head() ? ctx.git.text(['log', '-n', '1', '--format=%H', 'HEAD', '--', snap.files[0]]) : null;
+    const sha = last && ctx.git.resolve(`${last}^`) && !ctx.git.changedBetween(snap.commit, last, snap.files).length && [...new Set(ctx.git.changedBetween(`${last}^`, last))].sort().join('\n') === [...snap.files].sort().join('\n') ? last : null;
+    if (sha) { move(i, 'delivery', 'committed', `by the user: ${sha.slice(0, 10)}`, ctx.now()); i.commit = sha; d.commits[sha] = { ...d.commits[sha], sha, item: i.id, snapshot: snap.id, files: snap.files, status: 'verified', at: nowIso(ctx.now()), n: d.commits[sha]?.n ?? Object.keys(d.commits).length + 1 }; for (const a of Object.values(d.approvals)) if (a.kind === 'commit-task' && a.item === i.id && a.status === 'pending') Object.assign(a, { status: 'superseded', closedAt: nowIso(ctx.now()) }); emit('commit.adopted', { item: i.id, summary: `${i.id} was committed by the user as ${sha.slice(0, 10)}` }); continue; }
     requestApproval(ctx, d, emit, { kind: 'commit-task', title: `Commit ${i.id}: ${i.title}`, item: i.id, binding: i.snapshot, details: [`Reviewed ${i.cycle} times. Files: ${snap.files.slice(0, 12).join(', ')}${snap.files.length > 12 ? ` and ${snap.files.length - 12} more` : ''}`, 'Tasks that build on it wait for this commit'] });
   }
 }
@@ -206,6 +208,27 @@ export async function checkBranch(ctx) {
   return true;
 }
 
+/**
+ * Without pull requests nothing would run all checks on the committed result. Test selection cannot see every way a test
+ * uses a file, so when the work is quiet every check runs once on the branch as it is, unless that exact content passed.
+ */
+export async function checkWhole(ctx) {
+  const d0 = ctx.state; const head = ctx.git.head(); const base = d0.meta.branch?.baseline;
+  if (deliveryEnabled(ctx, d0) || ctx.config.tests.deliveryScope !== 'all' || !base || !head || head === base || d0.meta.wholeChecked?.head === head) return false;
+  if (activeWorkers(d0).length || pendingTests(d0).length || !Object.values(d0.commits).some((c) => c.item && !isCapability(d0.items[c.item] ?? {}))) return false;
+  if (!ctx.config.tests.units.length && !ctx.config.tests.discover.length) return false;
+  let r; try { r = await checkCombined(ctx, { base, head, purpose: 'branch', scope: 'delivery' }); } catch (e) { r = { failed: [{ unit: 'checks', evidence: null, note: e.message }] }; }
+  ctx.store.transact((d, emit) => {
+    ctx.assertCoordinator(d); d.meta.wholeChecked = { head, at: nowIso(ctx.now()), failed: r.failed.map((f) => f.unit) };
+    const open = openBlockers(d).find((b) => b.source === 'whole');
+    if (!r.failed.length) { if (open) resolveQuietly(ctx, d, emit, open, 'All checks pass on the branch now'); emit('branch.checked', { summary: `All ${r.results?.length ?? 0} checks pass on the branch` }); return; }
+    if (open) { open.head = head; return; }
+    const last = Object.values(d.commits).filter((c) => c.item).sort((a, b) => b.n - a.n)[0];
+    addBlocker(ctx, d, emit, { item: last?.item, kind: 'technical', title: `Checks fail on the committed branch: ${r.failed.map((f) => f.unit).slice(0, 5).join(', ')}`, evidence: r.failed.map((f) => (f.evidence ? `${f.unit}: .devpilot/evidence/${f.evidence}.log` : `${f.unit}: ${f.note}`)).join('\n'), source: 'whole', recommended: 'Add a task that corrects it. The checks run again with its commit' }).head = head;
+  });
+  return true;
+}
+
 export const pendingTests = (d) => leaves(d.items).filter((i) => i.verification === 'testing' && !heldBy(d, i));
 export async function testTask(ctx, id) {
   const it = ctx.state.items[id]; const s = scoped(ctx, it); ensureWorkspace(s, it);
@@ -325,6 +348,7 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
         continue;
       }
       if (await checkBranch(ctx)) { if (startable(ctx).length) return 'work is ready'; continue; }
+      if (!startable(ctx).length && await checkWhole(ctx)) continue;
       if (startable(ctx).length) {
         // Claude Code wakes the coordinator itself when an agent finishes. Only when nothing happens then is it called from here.
         const last = Math.max(0, ...Object.values(ctx.state.workers).map((w) => Date.parse(w.endedAt ?? 0) || 0));

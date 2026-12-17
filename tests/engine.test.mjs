@@ -5,7 +5,7 @@ import path from 'node:path';
 import { approveAll, defaults, drive, finish, git, launch, makeProject, read, start, task, write } from './helpers.mjs';
 import { advance, run } from '../src/lib/engine.mjs';
 import { agentStarted, completeWorker, launchDecision } from '../src/lib/workers.mjs';
-import { clearGate, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
+import { clearGate, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
 import { acceptPlan } from '../src/lib/bootstrap.mjs';
 import { progress } from '../src/lib/report.mjs';
 import { findingsOf, reviewsOf } from '../src/lib/review.mjs';
@@ -75,7 +75,8 @@ test('a failing test becomes a finding, and the passing test closes it', async (
 
 test('clean review cycles reuse test evidence instead of running tests again', async (t) => {
   const { ctx } = makeProject(t); start(ctx, [task('T1')]); await drive(ctx);
-  const d = ctx.state; assert.equal(Object.values(d.evidence).length, 1, 'one test file was affected and it ran once'); assert.equal(d.items.T1.testing.avoided, 1, 'the unrelated base test was not run');
+  const d = ctx.state; assert.equal(Object.values(d.evidence).filter((e) => e.item === 'T1').length, 1, 'one test file was affected and it ran once'); assert.equal(d.items.T1.testing.avoided, 1, 'the unrelated base test was not run');
+  assert.deepEqual(Object.values(d.evidence).filter((e) => e.item !== 'T1').map((e) => e.purpose), ['branch'], 'at the end only the check that was left out runs once on the branch: the task result is reused for the same content');
 });
 
 test('independent tasks run at once, and tasks that share files do not', async (t) => {
@@ -174,4 +175,31 @@ test('an independent reviewer settles a finding that the fixer calls wrong, once
   const d = one.ctx.state; assert.equal(fixers, 1); assert.match(packet, /Disputed findings[\s\S]*The test shows it returns t1/); assert.equal(d.findings['F-1'].status, 'WITHDRAWN'); assert.equal(d.items.T1.delivery, 'committed'); assert.equal(d.items.T1.cycle, 5);
   const two = makeProject(t); start(two.ctx, [task('T1')]); await drive(two.ctx, { reviewer: answer('reopened'), fixer: dispute }); const f = two.ctx.state.findings['F-1']; assert.equal(f.status, 'REOPENED'); assert.equal(f.attempts, 3); assert.equal(two.ctx.state.items.T1.hold.kind, 'blocked', 'after that the user is asked');
   const three = makeProject(t); start(three.ctx, [task('T1')]); await assert.rejects(drive(three.ctx, { reviewer(a) { const r = claim(a); if (a.w.cycle === 2) r.verified = [{ finding: 'F-1', result: 'withdrawn', evidence: 'x' }]; return r; }, fixer: (a) => { write(a.dir, 'src/t1.mjs', "export const t1 = () => 't1'; // checked\n"); return defaults.fixer(a); } }), /Only a disputed finding can be withdrawn/);
+});
+
+test('in the shared folder a file joins the task only when its agent names it', async (t) => {
+  const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' }, capabilities: { enabled: false } } }); start(ctx, [task('T1')]);
+  await drive(ctx, { builder(a) { const r = defaults.builder(a); write(a.dir, 'notes/user.txt', 'mine'); write(a.dir, 'src/extra.mjs', 'export const x = 1;\n'); return { ...r, files: ['src/extra.mjs'] }; } });
+  assert.equal(ctx.state.items.T1.delivery, 'committed', JSON.stringify(Object.values(ctx.state.blockers)));
+  assert.deepEqual(git(root, 'show', '--name-only', '--format=', ctx.state.items.T1.commit).split('\n').sort(), ['src/extra.mjs', 'src/t1.mjs', 'tests/t1.test.mjs']); assert.match(git(root, 'status', '--porcelain'), /notes\//);
+});
+
+test('a commit by the user counts for a task only when it is exactly the reviewed change', async (t) => {
+  for (const extra of [true, false]) {
+    const { root, ctx } = makeProject(t, { settings: { commits: { auto: false } } }); start(ctx, [task('T1')]); await drive(ctx);
+    const ask = () => Object.values(ctx.state.approvals).find((x) => x.kind === 'commit-task'); assert.equal(ask()?.status, 'pending'); const snap = ctx.state.snapshots[ctx.state.items.T1.snapshot];
+    git(root, 'checkout', snap.commit, '--', ...snap.files); if (extra) write(root, 'other.txt', 'x'); git(root, 'add', ...snap.files, ...(extra ? ['other.txt'] : [])); git(root, 'commit', '-q', '-m', 'mine');
+    await advance(ctx);
+    if (extra) { assert.equal(ctx.state.items.T1.delivery, 'none'); assert.equal(ask().status, 'pending'); } else { assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.equal(ctx.state.items.T1.commit, git(root, 'rev-parse', 'HEAD')); assert.equal(ask().status, 'superseded'); }
+  }
+});
+
+test('without pull requests every check runs once on the committed branch, and a failure there is reported', async (t) => {
+  const env = "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\nconst { file } = JSON.parse(fs.readFileSync('tests/data.json', 'utf8'));\ntest('mode', () => assert.equal(fs.readFileSync(file, 'utf8'), 'on'));\n";
+  const { root, ctx } = makeProject(t, { files: { 'tests/env.test.mjs': env, 'tests/data.json': '{ "file": "src/mode.txt" }', 'src/mode.txt': 'on' } }); start(ctx, [task('T1')]);
+  await drive(ctx, { builder(a) { const r = defaults.builder(a); write(a.dir, 'src/mode.txt', 'off'); return { ...r, files: ['src/mode.txt'] }; } });
+  assert.equal(ctx.state.items.T1.delivery, 'committed', 'the analysis does not see this use, so the task check passes');
+  assert.equal(ctx.state.meta.wholeChecked?.head, git(root, 'rev-parse', 'HEAD')); assert.ok(ctx.state.meta.wholeChecked.failed.some((u) => /env/.test(u)), JSON.stringify(ctx.state.meta.wholeChecked));
+  const open = () => openBlockers(ctx.state).filter((b) => b.source === 'whole'); assert.equal(open().length, 1);
+  await run(ctx, { watch: false, sleep: async () => {} }); assert.equal(open().length, 1, 'asked once');
 });

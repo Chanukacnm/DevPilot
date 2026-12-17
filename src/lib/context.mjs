@@ -46,6 +46,10 @@ const cloneFile = (ctx) => { const dir = path.join(ctx.root, '.git'); return fs.
 export function markOwnState(ctx, d) { d.meta.copy = shortId(16); const f = cloneFile(ctx); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, `${d.meta.copy}\n`); }
 export function foreignState(ctx) {
   const own = ctx.state.meta.copy; let here = null; try { here = fs.readFileSync(cloneFile(ctx), 'utf8').trim(); } catch { /* none */ }
+  if (!own && here === null && ctx.store) {
+    let tracked = 'unknown'; try { tracked = ctx.git.text(['ls-files', '--', '.devpilot/state']); } catch { /* not readable */ }
+    if (tracked === '') { ctx.store.transact((d, emit) => { if (!d.meta.copy) { markOwnState(ctx, d); emit('state.adopted', { summary: 'State saved by an earlier version now belongs to this copy of the project' }); } }); return false; }
+  }
   return !own || own !== here;
 }
 export const FOREIGN = 'The saved state in .devpilot did not come from this copy of the project, so its approvals and settings do not count here. Look at it, delete .devpilot/state and set the project up again with /devpilot:start.';

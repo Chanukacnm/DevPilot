@@ -10,7 +10,7 @@ import { closeWorkspace, currentTree, taskDir } from './workspace.mjs';
 import { scanText } from './identity.mjs';
 import { homeDir, isCapability } from './spaces.mjs';
 
-export const gitLock = (ctx, fn) => withLock(path.join(ctx.store.stateDir, 'git.lock'), fn, { timeoutMs: 120_000, staleMs: 600_000 });
+export const gitLock = (ctx, fn, { timeoutMs = 120_000 } = {}) => withLock(path.join(ctx.store.stateDir, 'git.lock'), fn, { timeoutMs, staleMs: 600_000, what: 'Git work of DevPilot Flow' });
 
 export function commitMessage(ctx, item, snap) {
   const cycles = item.cycle;

@@ -41,6 +41,7 @@ export function waitingFor(ctx, d = ctx.state) {
   if (no?.status === 'rejected') out.push(`a changed plan, because the user rejected ${no.id}${no.note ? ` ("${no.note}")` : ''}. Ask what should be different`);
   const gates = [...new Set(list.filter((i) => !isVerified(i) && !heldBy(d, i)).flatMap((i) => openGates(d, i)).map((g) => `${g.id} (${g.title})`))]; if (gates.length && !a.length && !w) out.push(`gates: ${gates.slice(0, 5).join(', ')}`);
   const own = list.filter((i) => isVerified(i) && i.delivery === 'none' && i.commitAnswer?.status === 'rejected').map((i) => i.id); if (own.length && !p.finished) out.push(`a commit of ${own.join(', ')}, which the user declined`);
+  if (!w && startable(ctx, d).length) out.unshift(`nothing: ${startable(ctx, d).length} task(s) can start. Run "devpilot next"`);
   if (!out.length) out.push(p.finished ? 'nothing: all approved work is finished' : p.total ? 'nothing can start yet' : 'a goal or a plan');
   return out.join(', ');
 }

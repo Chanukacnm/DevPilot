@@ -20,7 +20,7 @@ export function projectFiles(git, skip = []) {
 }
 
 /** From version 21 on, "node --test" reads the names it is given as patterns. A name such as [id] has to be written so that it means itself. */
-const testName = (command, file) => (command[0] === 'node' && command.includes('--test') && Number(process.versions.node.split('.')[0]) >= 21 ? file.replace(/[[\]{}()*?!]/g, (c) => (c === ']' || c === '}' || c === ')' ? c : `[${c}]`)) : file);
+const testName = (command, file) => (command[0] === 'node' && command.includes('--test') && Number(process.versions.node.split('.')[0]) >= 21 ? file.replace(/[[\]{}()*?]/g, (c) => (c === ']' || c === '}' || c === ')' ? c : `[${c}]`)).replace(/^!/, './!') : file);
 
 export function listUnits(config, files) {
   const out = new Map();
@@ -236,10 +236,19 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
 }
 const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
+/** Files that the task's files import, that Git does not have yet, and that are not part of the task: the commit would lack them. */
+function outsideImports(ctx, item, graph, files) {
+  if (!files.length) return [];
+  const tracked = new Set(ctx.git.at(taskDir(ctx, item)).zlist(['ls-files', '-z']).map(toPosix)); const mine = new Set(files); const out = new Set();
+  for (const f of files) for (const x of graph.direct(f).deps) if (!tracked.has(x) && !mine.has(x) && !x.startsWith('.devpilot/')) out.add(x);
+  return [...out].sort();
+}
+
 /** With `complete`, files that the change needs but Git ignores are listed too. */
 export function taskSelection(ctx, item, { complete = false } = {}) {
   const snap = ctx.state.snapshots[item.snapshot];
-  const selection = selectChecks(ctx, { dir: taskDir(ctx, item), changed: snap?.files ?? [], named: item.tests, tree: snap?.tree ?? null });
-  if (complete) selection.ignored = leftOut(ctx, item, selection.graph.notTracked(snap?.files ?? []));
+  // Only a separate working copy holds exactly the snapshot. In the shared folder other uncommitted files are present too.
+  const selection = selectChecks(ctx, { dir: taskDir(ctx, item), changed: snap?.files ?? [], named: item.tests, tree: item.workspace ? snap?.tree ?? null : null });
+  if (complete) { selection.ignored = leftOut(ctx, item, selection.graph.notTracked(snap?.files ?? [])); selection.outside = outsideImports(ctx, item, selection.graph, snap?.files ?? []); }
   return selection;
 }

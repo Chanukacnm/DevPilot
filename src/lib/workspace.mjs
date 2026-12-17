@@ -153,11 +153,12 @@ export function changedFiles(ctx, item) {
 }
 
 /**
- * In the shared folder: did this task change a file that is not on its list? The user's own edits from before the start
- * do not count, and neither do files of a task that was being worked on at the same time.
+ * In the shared folder: a file that is not on the task's list joins it only when its agent named it in its result. A file
+ * that changed for another reason may be the user's, so it is never taken. Files the task needs but left out are found by
+ * the test selection (imports that are not part of the commit).
  */
 function strayed(ctx, item, f) {
-  if (!item.opened || item.before?.[f] === contentOf(ctx.root, f)) return false;
+  if (!item.opened || !(item.reported ?? []).includes(f) || item.before?.[f] === contentOf(ctx.root, f)) return false;
   const d = ctx.state; const busy = (o) => Object.values(d.workers).some((w) => w.item === o.id && ['builder', 'fixer'].includes(w.role) && (ACTIVE.has(w.status) || w.endedAt >= item.opened));
   return !owners(d).some((o) => o.id !== item.id && isCapability(o) === isCapability(item) && matchesAny(f, o.files) && busy(o));
 }

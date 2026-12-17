@@ -22,7 +22,7 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `tests.discover` * | found in the project | File-based tests: a pattern and a command with `{file}` |
 | `tests.units` * | found in the project | Other checks, such as lint and build |
 | `tests.mappings` * | | Extra knowledge: these paths affect these checks |
-| `tests.deliveryScope` * | `all` | Checks before a pull request: `all` runs every check on exactly the delivered content, `affected` only what the change touches |
+| `tests.deliveryScope` * | `all` | Checks before a pull request: `all` runs every check on exactly the delivered content, `affected` only what the change touches. Without pull requests, `all` runs every check once on the committed branch when the work is quiet |
 | `commits.auto` * | on | Commit verified tasks. Off: each verified task asks first |
 | `commits.trailer` * | | A line to add to every commit message. Lines of the form `Name: value` join the trailers, other text goes above them |
 | `delivery.*` * | off | See below |

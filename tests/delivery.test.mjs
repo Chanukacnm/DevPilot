@@ -127,4 +127,13 @@ test('a pull request is extended only with checked, existing work', async (t) =>
   assert.throws(() => checkAmend(ctx, 'main-1', ['T2', 'T9']), /T9 has no verified commit/);
 });
 
+test('an extension that stopped after its push goes on with the commits already pushed', async (t) => {
+  const { root, ctx, people, later } = setup(t); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await drive(ctx); people.review('1', 'changes_requested'); later(); await drive(ctx);
+  const { amendNow } = await import('../src/lib/delivery.mjs'); const rec = () => prs(ctx)[0]; const before = rec().head; const transact = ctx.store.transact.bind(ctx.store); let once = true;
+  ctx.store.transact = (fn) => { if (once && /r\.amending = null/.test(String(fn))) { once = false; throw new Error('stopped'); } return transact(fn); };
+  await assert.rejects(amendNow(ctx, rec().key, ['T2']), /stopped/); ctx.store.transact = transact;
+  const pushed = git(root, 'ls-remote', 'origin', rec().branch).split('\t')[0]; assert.equal(rec().head, before); assert.equal(rec().amending.tip, pushed);
+  await amendNow(ctx, rec().key, ['T2']); assert.equal(rec().head, pushed, 'no second, different push'); assert.deepEqual(rec().items, ['T1', 'T2']); assert.equal(rec().amending, null);
+});
+
 void defaults;

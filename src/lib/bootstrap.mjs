@@ -55,7 +55,7 @@ export function initProject(root, { name = '', idea = '', type = null, requireme
     saveConfig(root, raw); made.push('configuration');
   }
   const config = normaliseConfig(readJson(conf));
-  const store = new Store(root); if (store.exists && foreignState({ root, git, state: store.read() })) fail('FOREIGN_STATE', FOREIGN);
+  const store = new Store(root); if (store.exists && foreignState({ root, git, store, state: store.read() })) fail('FOREIGN_STATE', FOREIGN);
   store.transact((d, emit) => {
     if (d.meta.createdAt) return;
     markOwnState({ root, git }, d);

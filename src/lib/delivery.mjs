@@ -334,7 +334,10 @@ export function checkAmend(ctx, key, items) {
 
 /** Extend an open pull request, only after the user approved exactly these tasks. Adds commits and never rewrites any. */
 export async function amendNow(ctx, key, items) {
-  const d = ctx.state; const rec = d.prs[key]; const add = addable(d, rec, items);
+  const d = ctx.state; const rec = d.prs[key];
+  // An earlier attempt may have pushed and stopped before it was recorded. Its commits are on the server, so they are used.
+  if (rec.amending && (ctx.git.remoteHead(ctx.config.delivery.remote, rec.branch).sha === rec.amending.tip)) return finishAmend(ctx, key, rec.amending);
+  const add = addable(d, rec, items);
   // Problems are for the user to look at. Asking again with every check of the pull request would not change them.
   const stop = (code, text) => { ctx.store.transact((x) => { x.prs[key].amend = null; }); fail(code, text); };
   const plan = compose(ctx, d, add, rec.head, rec.route); if (!plan.taken.length) stop('NOTHING_TO_ADD', 'Those tasks have no commit that can be added.');
@@ -342,6 +345,10 @@ export async function amendNow(ctx, key, items) {
   try { safeToPush(ctx, rec.head, plan); } catch (e) { stop(e.code, e.message); }
   const checks = ctx.config.tests.units.length || ctx.config.tests.discover.length ? await checkCombined(ctx, { base: rec.base, head: plan.tip }) : null;
   if (checks?.failed.length) stop('CHECKS_FAILED', `The pull request was not extended, because these checks fail with the added tasks: ${checks.failed.map((f) => f.unit).slice(0, 5).join(', ')}. Correct them, then ask again.`);
+  ctx.store.transact((x) => { x.prs[key].amending = { tip: plan.tip, taken: plan.taken }; });
   push(ctx, plan.tip, rec.branch);
-  ctx.store.transact((x, emit) => { const r = x.prs[key]; r.head = plan.tip; r.commits = [...r.commits, ...plan.taken]; r.items = [...new Set([...r.items, ...plan.taken.map((c) => x.commits[c].item)])]; r.amend = null; r.notified = {}; for (const c of plan.taken) (x.commits[c].routes ??= {})[r.route] = { status: 'pr_open', pr: key }; setItems(x, plan.taken, 'pr_open', 'added to the open pull request', ctx.now()); for (const b of openBlockers(x)) if (b.pr === key) Object.assign(b, { status: 'resolved', resolution: 'The requested changes were added', closedAt: nowIso(ctx.now()) }); emit('pr.amended', { summary: `${items.join(', ')} added to pull request ${r.id}, as approved` }); });
+  finishAmend(ctx, key, plan);
+}
+function finishAmend(ctx, key, plan) {
+  ctx.store.transact((x, emit) => { const r = x.prs[key]; r.amending = null; r.head = plan.tip; r.commits = [...r.commits, ...plan.taken]; r.items = [...new Set([...r.items, ...plan.taken.map((c) => x.commits[c].item)])]; r.amend = null; r.notified = {}; for (const c of plan.taken) (x.commits[c].routes ??= {})[r.route] = { status: 'pr_open', pr: key }; setItems(x, plan.taken, 'pr_open', 'added to the open pull request', ctx.now()); for (const b of openBlockers(x)) if (b.pr === key) Object.assign(b, { status: 'resolved', resolution: 'The requested changes were added', closedAt: nowIso(ctx.now()) }); emit('pr.amended', { summary: `${[...new Set(plan.taken.map((c) => x.commits[c].item))].join(', ')} added to pull request ${r.id}, as approved` }); });
 }

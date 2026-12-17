@@ -14,3 +14,14 @@ Corrections from the first independent review:
 - State: a lock held by a running process is never taken away; a shortened journal stops changes; `doctor --restore-snapshot`.
 - Approvals: scheduled prompts and messages from other sessions cannot approve; in VS Code only the typed part counts.
 - Notices on the desktop and in chat, project profiles, a prototype step, and generated scripts in a restricted process.
+
+Corrections from the second independent review:
+
+- Tests: commands in strings, folder names kept in constants and runner settings in JSON, YAML and `package.json` count. A Python package of the same name as a project module no longer makes everything uncertain. Without pull requests every check runs once on the committed branch. Runs in the shared folder are not reused for delivery.
+- Commits: in the shared folder a file joins a task only when its agent names it. New files the change imports but leaves out become findings. A commit by you counts for a task only when it is exactly the reviewed change.
+- Delivery: an extension of a pull request that stopped after its push goes on with the commits already pushed.
+- Agents: an agent whose start was not reported is matched at its first step; when the hook fails, an agent of the plugin waits. A cleared conversation in the same process keeps its agents.
+- Approvals: the scope is approved by typing only. More spellings of hook calls and state changes are refused, and the documents say what this check cannot stop.
+- Secrets: personal access tokens kept under a name with PAT or TOKEN are found.
+- State saved by an earlier version is taken over once when Git does not carry it; `doctor` reports state from another copy.
+- Generated scripts do not run while the project holds a link that leads outside it.

@@ -69,7 +69,7 @@ export function addDecision(ctx, d, emit, { id = null, question, context = '', o
   const list = Object.values(d.decisions); const exact = list.find((q) => q.question === question && ['pending', 'approved'].includes(q.status)); if (exact) { addItems(ctx, d, exact, items); return exact; }
   // The same question in other words, still open and with the same choices, is asked once. Both wordings are shown, because the
   // answer counts for both. A question that was answered is never taken as the answer to another one.
-  const twin = list.find((q) => q.status === 'pending' && q.source !== 'registry' && source !== 'registry' && q.sensitive === sensitive && hashOf([...q.options].sort()) === hashOf([...options].sort()) && similar(q.question, question) > 0.7);
+  const twin = list.find((q) => q.status === 'pending' && q.source !== 'registry' && source !== 'registry' && q.sensitive === sensitive && q.options.length > 0 && options.length > 0 && hashOf([...q.options].sort()) === hashOf([...options].sort()) && similar(q.question, question) > 0.7);
   if (twin) { twin.also = uniq([...(twin.also ?? []), question]); addItems(ctx, d, twin, items); ask(ctx, d, emit, twin); return twin; }
   const n = (d.meta.decisionSeq ?? 0) + 1; d.meta.decisionSeq = n;
   const q = { id: id ?? `D-${n}`, question, context, options, recommended, reason, items, sensitive, source, status: 'pending', answer: null, at: nowIso(ctx.now()) };
@@ -153,5 +153,5 @@ export function requestGate(ctx, d, emit, gateId) {
 export function pruneBlockers(ctx, d, emit) {
   // A story, or a task that was split, is live as long as one of its parts is.
   const live = new Set(leaves(d.items).filter((i) => !isVerified(i)).flatMap((i) => ancestors(d.items, i).map((n) => n.id)));
-  for (const b of openBlockers(d)) if (b.item && d.items[b.item] && !live.has(b.item) && !['delivery', 'commit', 'combined'].includes(b.source)) { Object.assign(b, { status: 'resolved', resolution: 'The task is finished or no longer exists', closedAt: nowIso(ctx.now()) }); if (d.items[b.item].hold?.blocker === b.id) d.items[b.item].hold = blockedBy(d, d.items[b.item]); emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` }); }
+  for (const b of openBlockers(d)) if (b.item && d.items[b.item] && !live.has(b.item) && !['delivery', 'commit', 'combined', 'whole'].includes(b.source)) { Object.assign(b, { status: 'resolved', resolution: 'The task is finished or no longer exists', closedAt: nowIso(ctx.now()) }); if (d.items[b.item].hold?.blocker === b.id) d.items[b.item].hold = blockedBy(d, d.items[b.item]); emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` }); }
 }

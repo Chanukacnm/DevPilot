@@ -11,14 +11,14 @@ import { clone, fail, nowIso, readJson, redactDeep, sha256, shortId, sleepSync, 
 export const SCHEMA_VERSION = 1;
 const COLLECTIONS = ['items', 'findings', 'reviews', 'snapshots', 'workers', 'evidence', 'runs', 'decisions', 'blockers', 'approvals', 'commits', 'prs', 'routes', 'sources', 'instructions', 'notifications', 'stages', 'sessions', 'capabilities', 'patterns'];
 const LOCK_STALE_MS = 30_000; // for owners that cannot be checked, for example on another computer
-const LOCK_REUSED_MS = 3_600_000; // after this the process number must belong to another program
+const LOCK_REUSED_MS = 600_000; // after this the process number must belong to another program
 
 export const emptyState = () => ({ schema: SCHEMA_VERSION, meta: {}, ...Object.fromEntries(COLLECTIONS.map((c) => [c, {}])) });
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
 /** Cross-process lock. It is never taken from a process that still runs here, however long that one needs. */
-export function withLock(file, fn, { timeoutMs = 15_000, staleMs = LOCK_STALE_MS } = {}) {
+export function withLock(file, fn, { timeoutMs = 15_000, staleMs = LOCK_STALE_MS, what = 'State' } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const token = `${process.pid}-${shortId(6)}`;
   const deadline = Date.now() + timeoutMs;
@@ -44,7 +44,7 @@ export function withLock(file, fn, { timeoutMs = 15_000, staleMs = LOCK_STALE_MS
         } catch { /* another waiter took it */ }
         continue;
       }
-      if (Date.now() > deadline) fail('LOCKED', `State is locked by process ${owner?.pid ?? 'unknown'}. Try again shortly.`);
+      if (Date.now() > deadline) fail('LOCKED', `${what} is locked by process ${owner?.pid ?? 'unknown'}. Try again shortly.`, { lock: what });
       sleepSync(8 + Math.floor(Math.random() * 20));
     }
   }

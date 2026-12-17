@@ -29,6 +29,10 @@ const GIT_CHANGE = new RegExp(String.raw`(?:^|[\s;&|("'\`/\\])git(?:\.exe)?["']?
 const STATE = /(^|\/)\.devpilot\/(?!docs\/)/i;
 // Saved state is changed by the engine only, and hooks are started by Claude Code only. This stops mistakes and plain
 // attempts. It cannot stop a program that hides what it does, because agents run with the rights of the user.
+// The second form sees spellings that put the words together only when the shell runs: quotes, escapes and variables.
+const flat = (c) => String(c).replace(/["'`\\^]/g, '').replace(/\/\.(?=\/)/g, '');
+const FORGED_FLAT = /hooks\/+hook\b|^(?=[\s\S]*\b(?:node|hook)\b)(?=[\s\S]*\b(?:session-start|user-prompt|pre-tool|post-tool|agent-start|agent-stop|pre-compact|config-change|session-end)\b)|^(?=[\s\S]*\.devpilot\b)(?=[\s\S]*\b(?:state|inbox|journal|snapshot)\b)/i;
+const forged = (c) => FORGED.test(String(c ?? '')) || FORGED_FLAT.test(flat(c ?? ''));
 const FORGED = /\bhook\.mjs\b[^|;&\n]*\b(?:session-start|user-prompt|pre-tool|post-tool|agent-start|agent-stop|pre-compact|stop|config-change|session-end)\b|\.devpilot[\\/]+(?:state|inbox)\b|devpilot-id\b/i;
 
 const last = (ctx, agent) => Object.values(ctx.state.workers).filter((x) => x.agentId === agent).at(-1) ?? null;
@@ -49,10 +53,10 @@ function finished(ctx, e) {
 const handlers = {
   'session-start'(ctx, e) {
     if (ctx.state.meta.activation?.status !== 'ACTIVE') return;
-    continueSession(ctx); // after "/clear" the same process goes on with a new session ID
+    const same = continueSession(ctx); // after "/clear" or a resume the same process goes on with a new session ID
     // Plugins, hooks and agents are loaded when a session starts, so this is the moment to confirm what really runs.
     activate(ctx, { sessionStarted: e.source !== 'compact' });
-    if (['startup', 'resume', 'clear'].includes(e.source) && isCoordinator(ctx) && e.source !== 'clear') ctx.store.transact((d, emit) => interruptSession(ctx, d, emit));
+    if (['startup', 'resume'].includes(e.source) && !same && isCoordinator(ctx)) ctx.store.transact((d, emit) => interruptSession(ctx, d, emit));
     context('SessionStart', briefing(ctx, e.source));
   },
 
@@ -69,6 +73,8 @@ const handlers = {
 
   'pre-tool'(ctx, e) {
     const tool = e.tool_name; const input = e.tool_input ?? {}; const agent = e.agent_id ?? null;
+    if (agent && active(ctx) && /^devpilot:/.test(String(e.agent_type ?? '')) && !Object.values(ctx.state.workers).some((x) => x.agentId === agent) && isCoordinator(ctx)) agentStarted(ctx, { agentId: agent, agentType: e.agent_type });
+    if (agent && tool === 'Read' && input.file_path) { settleAgent(ctx, agent, path.resolve(e.cwd ?? ctx.root, String(input.file_path))); return; }
     if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
       const file = input.file_path ?? input.notebook_path; if (!file) return;
       const rel = toPosix(path.relative(ctx.root, path.resolve(e.cwd ?? ctx.root, file)));
@@ -78,7 +84,9 @@ const handlers = {
       if (w.status !== 'running') return deny(WITHDRAWN(w));
       if (w.role === 'reviewer') return deny('A reviewer does not change files. Report a finding instead.');
       const item = ctx.state.items[w.item];
-      if (item?.workspace && !rel.toLowerCase().startsWith(`${item.workspace}/`.toLowerCase())) return deny(`Work on ${item.id} belongs in ${path.join(ctx.root, item.workspace)}. This file is outside it.`);
+      // An agent that has not yet shown which ticket it holds may hold another of the same type, so no folder is named.
+      const twin = !w.bound && Object.values(ctx.state.workers).some((x) => x.id !== w.id && x.agent === w.agent && x.toolUseId && ['reserved', 'running'].includes(x.status));
+      if (item?.workspace && !rel.toLowerCase().startsWith(`${item.workspace}/`.toLowerCase())) return deny(!twin ? `Work on ${item.id} belongs in ${path.join(ctx.root, item.workspace)}. This file is outside it.` : 'Work only in the folder that your packet names. Read your packet first.');
       if (w.stage && !rel.toLowerCase().startsWith('.devpilot/docs/')) return deny('In this stage only documents in .devpilot/docs are written.');
       return;
     }
@@ -92,7 +100,7 @@ const handlers = {
       if (!r.allow) deny(r.reason);
       return;
     }
-    if (['Bash', 'PowerShell'].includes(tool) && FORGED.test(String(input.command ?? ''))) return deny('Saved state and hooks of DevPilot Flow are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
+    if (['Bash', 'PowerShell'].includes(tool) && forged(input.command)) return deny('Saved state and hooks of DevPilot Flow are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
     if (['Bash', 'PowerShell'].includes(tool) && agent) {
       const c = String(input.command ?? ''); const w = settleAgent(ctx, agent, c) ?? last(ctx, agent); if (!w || w.untracked) return;
       if (w.status !== 'running') return deny(WITHDRAWN(w));
@@ -108,7 +116,9 @@ const handlers = {
     const answers = e.tool_response?.answers ?? {}; const told = [];
     for (const [q, v] of Object.entries(answers)) {
       // The question has to show what is approved: the ID and the title. Other dialogs never count as an approval.
-      const id = /\b(A-\d{1,6})\b/.exec(q)?.[1]; const ap = ctx.state.approvals[id]; if (!ap || !plain(q).includes(plain(ap.title))) continue; const value = [v].flat().join(', ');
+      const id = /\b(A-\d{1,6})\b/.exec(q)?.[1]; const ap = ctx.state.approvals[id]; if (!ap || !plain(q).includes(plain(ap.title))) continue;
+      // The scope covers the whole plan. Its title is the same for every plan, so a dialog cannot show which plan is meant.
+      if (ap.kind === 'scope') { told.push(`not ${id}: the scope is approved only by typing "approve ${id}"`); continue; } const value = [v].flat().join(', ');
       const yes = /^\s*approved?\b/i.test(value); const no = /^\s*(reject|decline)d?\b/i.test(value); if (!yes && !no) continue;
       if (yes && unclear(ap, value.replace(/^\s*approved?[\s:,-]*/i, '').replace(/^\((?:recommended)\)$/i, ''))) continue;
       ctx.store.transact((d, emit) => { const r = resolveApproval(ctx, d, emit, id, yes ? 'approved' : 'rejected', { source: 'user-question', session: ctx.session, text: `${q} → ${value}`, note: value.replace(/^\s*(approve|reject|decline)d?[\s:,-]*/i, '') }); if (r.changed) told.push(`${id} ${r.approval.status}`); });
@@ -143,9 +153,9 @@ const handlers = {
 
 // Shorter than the time limits in hooks.json, so that a hook can still say what went wrong.
 const WAIT = { 'user-prompt': 40_000, 'agent-stop': 40_000 };
-const event = process.argv[2]; let root = null;
+const event = process.argv[2]; let root = null; let e = {};
 try {
-  const raw = fs.readFileSync(0, 'utf8'); const e = raw.trim() ? JSON.parse(raw) : {};
+  const raw = fs.readFileSync(0, 'utf8'); e = raw.trim() ? JSON.parse(raw) : {};
   root = findRoot(e.cwd ?? process.cwd()) ?? (process.env.CLAUDE_PROJECT_DIR ? findRoot(process.env.CLAUDE_PROJECT_DIR) : null);
   if (root && handlers[event]) { const ctx = createContext(root, { session: e.session_id }); ctx.store.lockWaitMs = WAIT[event] ?? 8_000; if (ctx.store.exists) {
     // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
@@ -155,5 +165,7 @@ try {
 } catch (err) {
   try { if (root) { const f = path.join(root, '.devpilot', 'logs', 'hooks.log'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.appendFileSync(f, `${nowIso()} ${event}: ${redact(clip(err.stack ?? err.message, 1500)).replace(/\n\s*/g, ' | ')}\n`); } } catch { /* nothing else can be done here */ }
   process.stderr.write(`DevPilot Flow hook "${event}" failed: ${redact(err.message)}\n`);
-  process.exitCode = 1; // shown to the user, does not block
+  // An agent of the plugin whose ticket could not be checked does not change anything. Other tools and the user's own work go on.
+  if (event === 'pre-tool' && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny(`DevPilot Flow could not check this step (${clip(redact(err.message), 200)}). Try again in a moment.`);
+  else process.exitCode = 1; // shown to the user, does not block
 }
