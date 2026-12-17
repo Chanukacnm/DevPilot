@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "name": "web-app",
+  "description": "A small web application in TypeScript. A starting point: copy it and change it.",
+  "stack": [
+    { "layer": "Language", "choice": "TypeScript on Node.js 22", "reason": "One language for the interface and the server" },
+    { "layer": "Server", "choice": "Fastify" },
+    { "layer": "Interface", "choice": "React with Vite" },
+    { "layer": "Data", "choice": "SQLite through node:sqlite, PostgreSQL when several servers are needed" },
+    { "layer": "Tests", "choice": "Vitest, and Playwright for a few main flows" }
+  ],
+  "rules": [
+    "Every request that changes data must check the signed-in user's permission on the server.",
+    "Never log passwords, tokens or personal data.",
+    "Input from outside must be validated where it enters the system.",
+    "Every screen must work with the keyboard alone."
+  ],
+  "deferred": ["Native mobile apps", "Offline use"],
+  "settings": {
+    "mode": "autonomous",
+    "concurrency": { "maxWorkers": 4, "reviewers": 2, "testRunners": 1 },
+    "review": { "cycles": 5 },
+    "tests": {
+      "discover": [{ "pattern": "**/*.test.ts", "command": ["npx", "vitest", "run", "{file}"] }],
+      "units": [
+        { "id": "types", "command": ["npx", "tsc", "--noEmit"], "kind": "types" },
+        { "id": "build", "command": ["npm", "run", "build"], "kind": "build", "scope": "delivery" }
+      ]
+    }
+  }
+}

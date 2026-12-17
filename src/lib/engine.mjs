@@ -21,6 +21,7 @@ import { syncTeam } from './team.mjs';
 import { reconcileCapabilities } from './capabilities.mjs';
 import { writeDocuments } from './documents.mjs';
 import { runnerAlive } from './report.mjs';
+import { desktopNotices } from './notify.mjs';
 
 export const running = (d) => (d.meta.run?.state ?? 'running') === 'running';
 
@@ -233,10 +234,11 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
       const agents = Object.values(d.workers).some((w) => ACTIVE.has(w.status)); const prs = !!deliveryDue(ctx, d, { ignoreTime: true });
       if (!agents && !prs) return 'nothing left to do';
       if (!watch) return agents ? 'waiting for agents' : 'waiting for a pull request';
+      desktopNotices(ctx);
       seen = fs.statSync(ctx.store.journalFile).size; // agents finishing and answers from the user arrive as new entries
     }
   } finally {
-    clearInterval(beat);
+    clearInterval(beat); desktopNotices(ctx);
     ctx.store.transact((d) => { if (d.meta.runner?.pid === process.pid) d.meta.runner = null; });
   }
 }

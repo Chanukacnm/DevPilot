@@ -29,6 +29,7 @@ export function requestScopeApproval(ctx, d, emit) {
   const policy = policyFingerprint(c);
   const details = [
     `Scope: ${work.length} task(s) in ${all.filter((i) => i.kind === 'epic').length} epic(s)${work.some((w) => w.deferred) ? `, ${work.filter((w) => w.deferred).length} deferred` : ''}`,
+    ...(c.deferred.length ? [`Left for later: ${c.deferred.join(', ')}`] : []),
     ...(Object.keys(documents).length ? [`Documents: ${Object.keys(documents).join(', ')}`] : []),
     `Mode: ${c.mode}${c.mode === 'strict' ? ' (each task also needs its own approval)' : ''}`,
     `Workers: at most ${c.concurrency.maxWorkers} at once, in ${c.workspace.strategy === 'worktree' ? 'separate working copies' : 'the project folder'}`,

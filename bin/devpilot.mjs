@@ -22,6 +22,7 @@ import { adoptFinished, syncTeam } from '../src/lib/team.mjs';
 import { scanRepository } from '../src/lib/identity.mjs';
 import { findingsOf, reviewsOf } from '../src/lib/review.mjs';
 import { writeDocuments } from '../src/lib/documents.mjs';
+import { exportProfile, loadProfile, shippedProfiles } from '../src/lib/profiles.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
 
 const [, , command = 'help', ...rest] = process.argv;
@@ -62,7 +63,7 @@ const commands = {
   async init() {
     const root = path.resolve(str(flags.root) || process.cwd()); let idea = flags['idea-file'] ? fs.readFileSync(path.resolve(str(flags['idea-file'])), 'utf8') : str(flags.idea) || words.join(' ');
     if (!idea && flags['idea-stdin']) idea = fs.readFileSync(0, 'utf8');
-    const r = initProject(root, { name: str(flags.name), idea, type: str(flags.type) || null, requirements: many(flags.requirements), instructions: many(flags.instructions), mode: str(flags.mode) || null, compact: !!flags.compact });
+    const r = initProject(root, { name: str(flags.name), idea, type: str(flags.type) || null, requirements: many(flags.requirements), instructions: many(flags.instructions), mode: str(flags.mode) || null, compact: !!flags.compact, profile: flags.profile ? loadProfile(str(flags.profile)) : null });
     const ctx = createContext(root); const a = activate(ctx, { disable: many(flags.disable) });
     claimCoordinator(ctx, {});
     show({ ...r, activation: a }, `${r.fresh ? 'Set up' : 'Already set up'}: ${r.config.project.name} (${r.config.project.type})\nFound: ${r.detected.codeFiles} code files${r.detected.stack.length ? `, ${r.detected.stack.join(', ')}` : ''}\nChecks: ${[...r.config.tests.discover.map((t) => t.pattern), ...r.config.tests.units.map((u) => u.id)].join(', ') || 'none yet'}\nMode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}${r.detected.requirements.length && !r.config.sources.requirements.length ? `\nPossible requirement documents: ${r.detected.requirements.join(', ')}. Import them with: devpilot import <file>` : ''}`);
@@ -130,6 +131,11 @@ const commands = {
     const [key, ...v] = words; if (key === 'set') { const [k, ...val] = v; const parts = need(k, 'A setting').split('.'); if (parts.some((p) => ['__proto__', 'constructor', 'prototype'].includes(p))) fail('BAD_CONFIG', 'That is not a setting.'); let t = raw; for (const p of parts.slice(0, -1)) t = t[p] ??= {}; let value = val.join(' '); try { value = JSON.parse(value); } catch { /* plain text */ } t[parts.at(-1)] = value; saveConfig(ctx.root, raw); ctx.store.transact((d, emit) => { emit('config.changed', { summary: `${k} was changed` }); afterPlanning(createContext(ctx.root), d, emit); }); return print(`${k} = ${JSON.stringify(value)}. If this changes an approved policy, a new approval is requested.`); }
     return print(JSON.stringify(key.split('.').reduce((o, k) => o?.[k], ctx.config), null, 2));
   },
+  profile() {
+    if (words[0] === 'check') { const p = loadProfile(need(words[1], 'A profile')); return print(`${p.name}: valid`); }
+    if (words[0] === 'export') { const ctx = project(); const to = path.resolve(need(words[1], 'A file')); if (fs.existsSync(to)) fail('EXISTS', `${to} exists already. Choose another name.`); writeJson(to, exportProfile(ctx, ctx.state, readJson(configFile(ctx.root)), path.basename(to, '.json'))); return print(`Saved ${to}. Add the stack and rules you want to reuse, then use it with: devpilot init --profile ${to}`); }
+    return print(`Supplied profiles: ${shippedProfiles().join(', ')}. Use one with: devpilot init --profile <name or file>`);
+  },
   async team() { const ctx = project(); if (!ctx.config.team.enabled) return print('Team coordination is off'); if (words[0] === 'sync') { claimCoordinator(ctx); await syncTeam(ctx); } const t = ctx.state.meta.team; return show(t, t?.members?.map((m) => `${m.developer}: ${m.active ? `${m.workers} worker(s), ${m.items.join(', ') || 'no tasks'}` : 'not active'}`).join('\n') ?? 'Not synchronized yet'); },
   async dashboard() {
     const ctx = project(); const { startDashboard, dashboardInfo, stopDashboard } = await import('../src/dashboard/server.mjs'); const sub = words[0];
@@ -145,7 +151,7 @@ const commands = {
   help() { print(`devpilot <command>
 
 Work        next, run, status, tasks [group], show <ID>, report, log, metrics
-Setup       init [--idea "..."] [--requirements file], import <file> [--instructions], config [set key value], doctor [--repair]
+Setup       init [--idea "..."] [--requirements file] [--profile name], profile [check <file> | export <file>], import <file> [--instructions], config [set key value], doctor [--repair]
 Planning    plan [apply <file> | again], registry, stage retry|accept
 Control     pause, stop, resume [--takeover], activate [disable <plugin>], deactivate, plugins, restrict, checkpoint
 Questions   approvals, decisions, decision add, gate request <ID>, blockers, blocker add|resolve

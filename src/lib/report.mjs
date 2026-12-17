@@ -3,7 +3,7 @@
 import { approvalCheck } from './approvals.mjs';
 import { leaves } from './plan.mjs';
 import { rows } from './lifecycle.mjs';
-import { findingsOf, isBlocking } from './review.mjs';
+import { UNCHECKED, findingsOf, isBlocking } from './review.mjs';
 import { ACTIVE, capacity } from './workers.mjs';
 import { openBlockers } from './blockers.mjs';
 import { coverage } from './registry.mjs';
@@ -41,7 +41,7 @@ export function metrics(ctx, d = ctx.state) {
   const by = (k) => reviews.filter((r) => r.mode === k).length;
   return {
     reviews: { total: reviews.length, full: by('full'), changeOnly: by('delta') + by('expanded'), confirmations: by('confirm'), contextBytes: reviews.reduce((s, r) => s + (r.packetBytes ?? 0), 0) },
-    findings: { total: f.length, open: f.filter((x) => ['OPEN', 'REOPENED', 'FIXED'].includes(x.status)).length, verified: f.filter((x) => x.status === 'VERIFIED').length },
+    findings: { total: f.length, open: f.filter((x) => ['OPEN', 'REOPENED', 'FIXED', 'DISPUTED'].includes(x.status)).length, verified: f.filter((x) => x.status === 'VERIFIED').length },
     tests: t, continuations: m.continuations ?? 0, manualContinues: m.manualContinues ?? 0, idleSeconds: Math.round((m.idleMs ?? 0) / 1000), workers: Object.values(d.workers).filter((w) => w.status === 'finished').length, interrupted: Object.values(d.workers).filter((w) => w.status === 'interrupted').length,
     tokens: 'not available: Claude Code does not report token use to plugins',
   };
@@ -57,7 +57,7 @@ export function overview(ctx, d = ctx.state) {
   const tasks = p.rows.map(({ item, e }) => {
     const f = findingsOf(d, item);
     return { id: item.id, title: item.title, status: e.label, key: e.key, group: e.group, detail: e.detail ?? '', workstream: item.workstream, cycle: item.cycle, cycles: ctx.config.review.cycles, worker: workers.find((w) => w.item === item.id)?.id ?? null, commit: item.commit?.slice(0, 10) ?? null, updated: item.history.at(-1)?.at ?? item.createdAt,
-      findings: { open: f.filter((x) => ['OPEN', 'REOPENED'].includes(x.status) && isBlocking(ctx, x)).length, fixed: f.filter((x) => x.status === 'FIXED').length, verified: f.filter((x) => x.status === 'VERIFIED').length }, testing: item.testing ? { run: item.testing.executed, reused: item.testing.reused, avoided: item.testing.avoided } : null };
+      findings: { open: f.filter((x) => ['OPEN', 'REOPENED'].includes(x.status) && isBlocking(ctx, x)).length, fixed: f.filter((x) => UNCHECKED.has(x.status)).length, verified: f.filter((x) => x.status === 'VERIFIED').length }, testing: item.testing ? { run: item.testing.executed, reused: item.testing.reused, avoided: item.testing.avoided } : null };
   });
   const prs = Object.values(d.prs).map((x) => ({ key: x.key, route: x.route, id: x.id, url: x.url, title: x.title, source: x.branch, target: x.target, state: x.state, review: x.review, checks: x.checks, items: x.items, at: x.createdAt }));
   const pending = Object.values(d.approvals).filter((a) => a.status === 'pending').map(({ id, title, details, kind }) => ({ id, title, details, kind }));

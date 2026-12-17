@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { approveAll, drive, git, makeProject, start, task, tempDir, write } from './helpers.mjs';
+import { approveAll, drive, git, makeProject, read, start, task, tempDir, write } from './helpers.mjs';
 import { claimCoordinator, createContext } from '../src/lib/context.mjs';
 import { activate } from '../src/lib/activation.mjs';
 import { acceptPlan, afterPlanning, initProject, skipStages } from '../src/lib/bootstrap.mjs';
 import { advance } from '../src/lib/engine.mjs';
 import { adoptFinished, syncTeam } from '../src/lib/team.mjs';
 import { dashboardInfo, startDashboard, stopDashboard } from '../src/dashboard/server.mjs';
+import { addBlocker, resolveBlocker } from '../src/lib/blockers.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
 import { ImpactGraph } from '../src/lib/impact.mjs';
 import { closeWorkspace, openWorkspace, takeSnapshot } from '../src/lib/workspace.mjs';
@@ -64,4 +65,24 @@ test('a check depends on what it really uses, and doubt means more', (t) => {
 test('removing a working copy never reaches linked folders or unrecorded work', (t) => {
   const { root, ctx } = makeProject(t, { files: { '.gitignore': 'node_modules\nlocal.txt\n' } }); start(ctx, [task('T1')]); write(root, 'node_modules/dep/index.js', 'kept'); const item = { ...ctx.state.items.T1 }; Object.assign(item, openWorkspace(ctx, item)); const dir = path.join(root, item.workspace); assert.ok(fs.existsSync(path.join(dir, 'node_modules/dep/index.js'))); write(dir, 'src/t1.mjs', 'x'); ctx.store.transact((d) => { takeSnapshot({ ...ctx, state: d }, d, item, 'x'); }); write(dir, 'src/t1.mjs', 'newer'); assert.match(closeWorkspace(ctx, item).reason, /not reviewed/); write(dir, 'src/t1.mjs', 'x'); write(dir, 'local.txt', 'mine'); assert.match(closeWorkspace(ctx, item).reason, /local\.txt/); fs.rmSync(path.join(dir, 'local.txt')); assert.equal(closeWorkspace(ctx, item).removed, true); assert.equal(fs.existsSync(dir), false); assert.equal(fs.readFileSync(path.join(root, 'node_modules/dep/index.js'), 'utf8'), 'kept');
   write(root, '.devpilot/worktrees/T1/notes.txt', 'mine'); assert.throws(() => openWorkspace(ctx, { ...ctx.state.items.T1 }), /already exists/);
+});
+
+test('notices are given once for each channel, and nothing in them can run', async (t) => {
+  const { takeNotices, desktopNotices } = await import('../src/lib/notify.mjs'); const { root, ctx } = makeProject(t, { settings: { notifications: { desktop: true } } }); start(ctx, [task('T1')], { approve: false });
+  const first = takeNotices(ctx, 'chat'); assert.equal(first.length, 1); assert.match(first[0].text, /approval is needed.*approve A-1/); assert.deepEqual(takeNotices(ctx, 'chat'), []);
+  ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, { item: 'T1', title: 'Broken "; calc.exe; $(whoami)' })); const ran = []; const fake = (cmd, args, o) => { ran.push({ cmd, args, o }); return { unref() {} }; };
+  assert.equal(desktopNotices(ctx, { start: fake, platform: 'win32' }), 2, 'the desktop has its own list'); assert.equal(desktopNotices(ctx, { start: fake, platform: 'win32' }), 0); assert.equal(ran.length, 1); assert.doesNotMatch(ran[0].args.join(' '), /calc/); assert.match(ran[0].o.env.DEVPILOT_TEXT, /calc/);
+  approveAll(ctx); ctx.store.transact((d, emit) => resolveBlocker(ctx, d, emit, 'B-1', { resolution: 'was a test' })); await drive(ctx); assert.match(takeNotices(ctx, 'chat').map((n) => n.text).join('\n'), /All 1 approved task/);
+  write(root, '.devpilot/config.json', JSON.stringify({ ...JSON.parse(read(root, '.devpilot/config.json')), notifications: { enabled: false } })); ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, { title: 'Later' })); assert.deepEqual(takeNotices(createContext(root, { session: 'session-1' }), 'chat'), []);
+});
+
+test('a profile brings settings, rules, a stack and deferred scope, and never an approval', async (t) => {
+  const { loadProfile, shippedProfiles, exportProfile } = await import('../src/lib/profiles.mjs'); const { initProject, nextStage } = await import('../src/lib/bootstrap.mjs'); const { advance } = await import('../src/lib/engine.mjs'); const { activate } = await import('../src/lib/activation.mjs'); const { normaliseConfig } = await import('../src/lib/config.mjs');
+  assert.ok(shippedProfiles().includes('web-app')); const p = loadProfile('web-app'); const root = tempDir(t); initProject(root, { idea: 'A list of plants', profile: p }); const ctx = createContext(root, { session: 'session-1' }); const d = ctx.state;
+  assert.equal(ctx.config.tests.units.length, 2); assert.equal(d.stages.stack.status, 'done'); assert.match(read(root, '.devpilot/docs/TECH_STACK.md'), /Fastify/); assert.equal(nextStage(d).id, 'requirements'); assert.equal(Object.keys(d.approvals).length, 0);
+  activate(ctx, { env: { CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } }); const [w] = (await advance(ctx)).started; const packet = read(root, w.packet); assert.match(packet, /Never log passwords/); assert.match(packet, /Left for later[\s\S]*Offline use/);
+  const { root: old } = makeProject(t, { init: { profile: p } }); assert.deepEqual(createContext(old, { session: 's' }).config.tests.discover[0].command.slice(0, 2), ['node', '--test'], 'checks found in the project win'); assert.equal(fs.existsSync(path.join(old, '.devpilot/docs/TECH_STACK.md')), false);
+  const bad = (x) => { const f = path.join(tempDir(t), 'p.json'); fs.writeFileSync(f, JSON.stringify({ schema: 1, name: 'x', ...x })); return () => loadProfile(f); };
+  assert.throws(bad({ settings: { delivery: { authorized: true } } }), /cannot authorize/); assert.throws(bad({ settings: { team: {} } }), /belong to one project/); assert.throws(bad({ settings: { nonsense: 1 } }), /configuration/); assert.throws(bad({ extra: 1 }), /not valid/);
+  const out = exportProfile(ctx, d, JSON.parse(read(root, '.devpilot/config.json')), 'mine'); assert.deepEqual(Object.keys(out.settings).filter((k) => ['project', 'sources', 'delivery'].includes(k)), []); normaliseConfig({ schema: 1, project: { name: 'x' }, ...out.settings });
 });

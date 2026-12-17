@@ -13,6 +13,8 @@ import { latestResult, taskSelection } from './testing.mjs';
 
 export const FOCUS = ['requirements coverage and correct behaviour', 'security, privacy and permissions', 'error handling, concurrency and regression risk', 'final acceptance of every criterion'];
 const OPEN = new Set(['OPEN', 'REOPENED']);
+/** Waiting for an independent check: a fix was made, or the fixer showed that the finding is wrong. */
+export const UNCHECKED = new Set(['FIXED', 'DISPUTED']);
 
 export const findingsOf = (d, item) => Object.values(d.findings).filter((f) => f.item === item.id);
 export const isBlocking = (ctx, f) => ctx.config.review.blocking.includes(f.severity);
@@ -38,7 +40,7 @@ export function reviewScope(ctx, d, item) {
   const snap = d.snapshots[item.snapshot];
   const cycle = item.cycle + 1;
   const done = reviewsOf(d, item); const last = done.at(-1);
-  const pending = findingsOf(d, item).filter((f) => f.status === 'FIXED');
+  const pending = findingsOf(d, item).filter((f) => UNCHECKED.has(f.status));
   if (!last) return { cycle, mode: 'full', from: item.base, to: snap.commit, files: snap.files, pending, focus: null };
   const prev = d.snapshots[last.snapshot];
   if (prev.tree === snap.tree) return { cycle, mode: 'confirm', from: prev.commit, to: snap.commit, files: [], pending, focus: FOCUS[Math.max(0, cycle - 2) % FOCUS.length] };
@@ -70,6 +72,10 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
   const checked = new Map((result.verified ?? []).map((v) => [v.finding, v]));
   const unanswered = scope.pending.filter((f) => !checked.has(f.id));
   if (unanswered.length) fail('INCOMPLETE_REVIEW', `Every fixed finding must be checked individually. Missing: ${unanswered.map((f) => f.id).join(', ')}.`);
+  const wrong = scope.pending.filter((f) => checked.get(f.id).result === 'withdrawn' && f.status !== 'DISPUTED');
+  if (wrong.length) fail('BAD_RESULT', `Only a disputed finding can be withdrawn. Say "verified" or "reopened" for: ${wrong.map((f) => f.id).join(', ')}.`);
+  // A focused cycle may leave a criterion unanswered. The last answer stands then, and the final cycle asks for all of them.
+  if (scope.mode !== 'full' && !final) for (const [k, a] of answered) if (['NOT_VERIFIED', 'BLOCKED'].includes(a.result)) answered.delete(k);
   const blockingNew = result.findings.filter((f) => isBlocking(ctx, f));
   const notMet = [...answered.values()].filter((a) => a.result !== 'MET');
   const reopened = scope.pending.filter((f) => checked.get(f.id).result === 'reopened');
@@ -79,7 +85,9 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
   const at = nowIso(ctx.now());
   for (const f of scope.pending) {
     const v = checked.get(f.id);
-    setFinding(ctx, f, v.result === 'verified' ? 'VERIFIED' : 'REOPENED', v.evidence);
+    setFinding(ctx, f, v.result === 'reopened' ? 'REOPENED' : f.status === 'DISPUTED' ? 'WITHDRAWN' : 'VERIFIED', v.evidence);
+    // The independent check shows the criterion is met after all, unless this review says something else about it.
+    const a = f.status === 'WITHDRAWN' && item.acceptance.find((x) => x.id === f.requirement); if (a && !answered.has(a.id)) Object.assign(a, { result: 'MET', evidence: v.evidence, cycle: scope.cycle });
     f.verification = { cycle: scope.cycle, result: v.result, evidence: v.evidence, worker: worker.id };
   }
   const created = result.findings.map((f) => addFinding(ctx, d, emit, item, { ...f, cycle: scope.cycle, worker: worker.id }));
@@ -116,7 +124,7 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
 export function readyToVerify(ctx, d, item) {
   if (item.verification !== 'review') return false;
   const last = reviewsOf(d, item).at(-1);
-  return !!last && last.snapshot === item.snapshot && last.verdict === 'pass' && (item.cycle >= ctx.config.review.cycles || earlyExitApproved(ctx, d)) && !findingsOf(d, item).some((f) => f.status === 'FIXED' || (OPEN.has(f.status) && isBlocking(ctx, f)));
+  return !!last && last.snapshot === item.snapshot && last.verdict === 'pass' && (item.cycle >= ctx.config.review.cycles || earlyExitApproved(ctx, d)) && !findingsOf(d, item).some((f) => UNCHECKED.has(f.status) || (OPEN.has(f.status) && isBlocking(ctx, f)));
 }
 
 /** Everything that must be true before a task counts as verified. Returns the reasons it is not, as { code, text }. */
@@ -129,7 +137,7 @@ export function verificationProblems(ctx, d, item) {
   if (ctx.config.review.requireRuntimeEvidence && done.some((r) => !r.runtime)) add('NO_RUNTIME_EVIDENCE', 'A review has no runtime evidence');
   const open = openBlocking(ctx, d, item);
   if (open.length) add('OPEN_FINDINGS', `Findings are still open: ${open.map((f) => f.id).join(', ')}`);
-  const waiting = findingsOf(d, item).filter((f) => f.status === 'FIXED');
+  const waiting = findingsOf(d, item).filter((f) => UNCHECKED.has(f.status));
   if (waiting.length) add('UNCHECKED_FIXES', `Fixes have not been checked: ${waiting.map((f) => f.id).join(', ')}`);
   const unmet = item.acceptance.filter((a) => a.result !== 'MET');
   if (unmet.length) add('ACCEPTANCE', `Acceptance criteria are not met: ${unmet.map((a) => a.id).join(', ')}`);

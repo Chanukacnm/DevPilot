@@ -671,9 +671,15 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Say once in the chat what needs an answer, failed or was delivered"
+        },
         "desktop": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "description": "Also show it as a desktop notice"
         }
       }
     },

@@ -11,6 +11,7 @@ import { activate } from '../src/lib/activation.mjs';
 import { parseAnswer, resolveApproval } from '../src/lib/approvals.mjs';
 import { agentStarted, completeWorker, interruptSession, launchDecision, parseResult, touchWorker, workerLost } from '../src/lib/workers.mjs';
 import { applyStage } from '../src/lib/bootstrap.mjs';
+import { desktopNotices, takeNotices } from '../src/lib/notify.mjs';
 import { briefing, isContinuePrompt, stopDecision } from '../src/lib/continuation.mjs';
 
 const out = (v) => { process.stdout.write(JSON.stringify(v)); };
@@ -101,7 +102,11 @@ const handlers = {
   },
 
   'pre-compact'(ctx) { if (active(ctx)) ctx.store.transact((d, emit) => { d.meta.checkpoint = { at: nowIso(), session: ctx.session, head: ctx.git.head() }; emit('checkpoint.saved', { summary: 'State checked before the conversation is shortened' }); }); },
-  stop(ctx) { const r = stopDecision(ctx); if (r.block) out({ decision: 'block', reason: r.reason }); },
+  stop(ctx) {
+    const r = stopDecision(ctx); const mine = active(ctx) && isCoordinator(ctx); if (mine) desktopNotices(ctx);
+    const news = mine ? takeNotices(ctx, 'chat').map((n) => n.text) : [];
+    if (r.block || news.length) out({ ...(r.block ? { decision: 'block', reason: r.reason } : {}), ...(news.length ? { systemMessage: `DevPilot Flow\n${news.slice(0, 8).map((t) => `- ${t}`).join('\n')}${news.length > 8 ? `\n- and ${news.length - 8} more: /devpilot:status` : ''}` } : {}) });
+  },
   'config-change'(ctx) { if (active(ctx)) activate(ctx); },
   'session-end'(ctx, e) { if (active(ctx) && e.reason !== 'clear') { ctx.store.transact((d, emit) => { if (d.meta.coordinator?.session === ctx.session) interruptSession(ctx, d, emit); }); releaseCoordinator(ctx, `session ended (${e.reason ?? 'unknown'})`); } },
 };

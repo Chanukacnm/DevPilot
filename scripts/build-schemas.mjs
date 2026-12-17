@@ -112,7 +112,7 @@ const schemas = {
       continuation: obj({ enabled: bool(true), blocksWithoutProgress: int(2, 1, 7), leaseMinutes: int(20, 1, 1440) }),
       models: { type: 'object', default: {}, additionalProperties: { type: 'string', pattern: '^[A-Za-z0-9._\\[\\]-]{1,80}$' }, description: 'Model by role, for example {"code-reviewer": "opus"}' },
       dashboard: obj({ port: int(4680, 0, 65535) }),
-      notifications: obj({ desktop: bool(false) }),
+      notifications: obj({ enabled: bool(true, 'Say once in the chat what needs an answer, failed or was delivered'), desktop: bool(false, 'Also show it as a desktop notice') }),
       team: obj({
         enabled: bool(false, 'Share task claims and worker counts through a Git branch. Needs explicit authorization'),
         developer: str(''),
@@ -132,6 +132,18 @@ const schemas = {
       identity: obj({ termsFile: str('', 'File outside the repository with names that must never appear in commits') }),
       deferred: list([], undefined, 'Scope that is deliberately left for later'),
     }),
+  },
+  profile: {
+    title: 'DevPilot Flow project profile',
+    ...obj({
+      schema: { type: 'integer', enum: [1] },
+      name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$' },
+      description: { type: 'string', maxLength: 1000 },
+      settings: { type: 'object', description: 'Any settings except project, sources, team, identity and compatibility' },
+      stack: { type: 'array', items: obj({ layer: text(80), choice: text(500), reason: { type: 'string', maxLength: 1000 } }, { required: ['layer', 'choice'] }) },
+      rules: { type: 'array', items: text(1000), description: 'Standing rules for every agent' },
+      deferred: { type: 'array', items: text(300), description: 'Scope that is deliberately left for later' },
+    }, { required: ['schema', 'name'] }),
   },
   plan: {
     title: 'DevPilot Flow implementation plan',
@@ -187,7 +199,7 @@ const schemas = {
           tests: { type: 'array', items: text(300) },
         }, { required: ['severity', 'title', 'expected', 'actual', 'evidence'] }),
       },
-      verified: { type: 'array', items: obj({ finding: text(60), result: { type: 'string', enum: ['verified', 'reopened'] }, evidence: text(2000) }, { required: ['finding', 'result', 'evidence'] }) },
+      verified: { type: 'array', items: obj({ finding: text(60), result: { type: 'string', enum: ['verified', 'reopened', 'withdrawn'] }, evidence: text(2000) }, { required: ['finding', 'result', 'evidence'] }) },
     }, { required: ['ticket', 'verdict', 'summary', 'acceptance', 'findings'] }),
   },
   'work-result': {

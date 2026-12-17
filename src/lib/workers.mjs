@@ -8,7 +8,7 @@ import { loadSchema, validate } from './schema.mjs';
 import { PRIORITY, criticalPath, effectiveDeps, filesConflict, leaves } from './plan.mjs';
 import { isVerified, move, readiness, satisfiesDependents } from './lifecycle.mjs';
 import { approvalCheck } from './approvals.mjs';
-import { addFinding, findingsOf, isBlocking, readyToVerify, recordReview, reviewScope, setFinding } from './review.mjs';
+import { UNCHECKED, addFinding, findingsOf, isBlocking, readyToVerify, recordReview, reviewScope, setFinding } from './review.mjs';
 import { openWorkspace, takeSnapshot } from './workspace.mjs';
 import { writePacket } from './packets.mjs';
 import { addBlocker } from './blockers.mjs';
@@ -209,7 +209,7 @@ export function reapWorkers(ctx, d, emit) {
   for (const w of activeWorkers(d)) {
     const quiet = (now - Date.parse(w.lastSeen)) / 60_000;
     if (w.status === 'reserved' && quiet > RESERVED_MINUTES) { finish(ctx, w, 'expired'); release(ctx, d, emit, w, 'the agent was never started'); n++; }
-    else if (w.status === 'running' && quiet > ctx.config.concurrency.timeoutMinutes) { finish(ctx, w, 'interrupted'); release(ctx, d, emit, w, `no sign of life for ${Math.round(quiet)} minutes`); n++; }
+    else if (w.status === 'running' && quiet > ctx.config.concurrency.timeoutMinutes) { finish(ctx, w, 'interrupted'); w.failed = true; release(ctx, d, emit, w, `no sign of life for ${Math.round(quiet)} minutes`); n++; }
   }
   return n;
 }
@@ -269,7 +269,7 @@ export function workerLost(ctx, agentId, why) {
     const w = Object.values(d.workers).find((x) => x.agentId === agentId && ACTIVE.has(x.status));
     if (!w) return null;
     if (w.untracked) { finish(ctx, w, 'finished'); return w.id; }
-    finish(ctx, w, 'interrupted', why); release(ctx, d, emit, w, why);
+    finish(ctx, w, 'interrupted', why); w.failed = true; release(ctx, d, emit, w, why);
     return w.id;
   });
 }
@@ -313,10 +313,15 @@ function recordWork(ctx, d, emit, item, w, result) {
     const r = reported.get(f.id); f.attempts += 1;
     f.fixes = [...(f.fixes ?? []), { worker: w.id, from: before.id, to: snap.id, files: delta, result: r.result, explanation: r.explanation }];
     if (r.result === 'fixed' && changed) setFinding(ctx, f, 'FIXED', r.explanation);
+    // "This finding is wrong" is settled once by an independent reviewer, not by asking the next fixer the same thing.
+    else if (r.result === 'not_fixed' && f.source === 'review' && !f.disputed && r.explanation?.trim()) { f.disputed = w.id; setFinding(ctx, f, 'DISPUTED', r.explanation); }
   }
-  const stuck = open.filter((f) => f.status !== 'FIXED' && f.attempts >= ctx.config.review.attemptsPerFinding);
+  const stuck = open.filter((f) => !UNCHECKED.has(f.status) && f.attempts >= ctx.config.review.attemptsPerFinding);
   if (stuck.length) return { next: 'escalate', reason: `${stuck.map((f) => f.id).join(', ')} could not be fixed in ${ctx.config.review.attemptsPerFinding} attempts`, findings: stuck.map((f) => f.id) };
-  if (!changed) return { next: 'fix' };
+  if (!changed) {
+    if (!open.length || !open.every((f) => UNCHECKED.has(f.status))) return { next: 'fix' };
+    move(item, 'verification', 'review', 'a finding is disputed', at); return { next: 'review' };
+  }
   move(item, 'verification', 'testing', '', at);
   return { next: 'test' };
 }

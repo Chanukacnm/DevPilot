@@ -8,7 +8,7 @@ import { agentStarted, completeWorker, launchDecision } from '../src/lib/workers
 import { clearGate, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
 import { acceptPlan } from '../src/lib/bootstrap.mjs';
 import { progress } from '../src/lib/report.mjs';
-import { reviewsOf } from '../src/lib/review.mjs';
+import { findingsOf, reviewsOf } from '../src/lib/review.mjs';
 
 test('a task goes from plan to verified commit through five reviews', async (t) => {
   const { root, ctx } = makeProject(t);
@@ -157,4 +157,21 @@ test('gates and decisions hold only the tasks that need them', async (t) => {
   await drive(ctx); assert.equal(ctx.state.items.T2.delivery, 'committed'); assert.equal(ctx.state.items.T1.impl, 'proposed');
   assert.throws(() => ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G1', { evidence: 'looks fine' })), /only be cleared by the user/);
   ctx.store.transact((d, emit) => requestGate(ctx, d, emit, 'T1-G1')); approveAll(ctx); await drive(ctx); assert.equal(ctx.state.items.T1.delivery, 'committed');
+});
+
+test('a focused review that leaves a criterion out does not create work, and the final one must answer', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1', { acceptance: ['works', 'is described'] })]); let refused = 0;
+  await drive(ctx, { reviewer(a) { const r = defaults.reviewer(a); if (a.w.cycle > 1) r.acceptance[1] = { id: 'AC-2', result: 'NOT_VERIFIED', evidence: 'outside the focus' }; if (a.w.cycle === 5) { refused++; r.acceptance[1].result = 'MET'; } return r; }, fixer() { throw new Error('nothing to fix'); } });
+  const d = ctx.state; assert.equal(Object.keys(d.findings).length, 0); assert.equal(refused, 1); assert.equal(d.items.T1.delivery, 'committed'); assert.equal(d.items.T1.acceptance[1].cycle, 5);
+  const other = makeProject(t); start(other.ctx, [task('T1')]); await drive(other.ctx, { reviewer(a) { const r = defaults.reviewer(a); if (a.w.cycle === 5) r.acceptance[0] = { id: 'AC-1', result: 'NOT_VERIFIED', evidence: 'could not check' }; return r; }, fixer: () => null }, { rounds: 8 }); assert.equal(other.ctx.state.findings['F-1'].requirement, 'AC-1'); assert.notEqual(other.ctx.state.items.T1.verification, 'verified');
+});
+
+test('an independent reviewer settles a finding that the fixer calls wrong, once', async (t) => {
+  const claim = (a) => { const r = defaults.reviewer(a); if (a.w.cycle === 1) { r.verdict = 'changes_requested'; r.findings = [{ severity: 'high', title: 'It returns the wrong name', expected: 't1', actual: 'T1', evidence: 'reading the code' }]; } return r; };
+  const dispute = ({ d, item }) => ({ status: 'completed', summary: 'Nothing is wrong', fixes: findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED'].includes(f.status)).map((f) => ({ finding: f.id, result: 'not_fixed', explanation: 'The test shows it returns t1' })) });
+  const answer = (result) => (a) => { const r = claim(a); r.verified = findingsOf(a.d, a.item).filter((f) => f.status === 'DISPUTED').map((f) => ({ finding: f.id, result, evidence: 'ran it' })); return r; };
+  const one = makeProject(t); start(one.ctx, [task('T1')]); let packet = ''; let fixers = 0; await drive(one.ctx, { reviewer(a) { if (a.w.cycle === 2) packet = read(one.root, a.w.packet); return answer('withdrawn')(a); }, fixer: (a) => { fixers++; return dispute(a); } });
+  const d = one.ctx.state; assert.equal(fixers, 1); assert.match(packet, /Disputed findings[\s\S]*The test shows it returns t1/); assert.equal(d.findings['F-1'].status, 'WITHDRAWN'); assert.equal(d.items.T1.delivery, 'committed'); assert.equal(d.items.T1.cycle, 5);
+  const two = makeProject(t); start(two.ctx, [task('T1')]); await drive(two.ctx, { reviewer: answer('reopened'), fixer: dispute }); const f = two.ctx.state.findings['F-1']; assert.equal(f.status, 'REOPENED'); assert.equal(f.attempts, 3); assert.equal(two.ctx.state.items.T1.hold.kind, 'blocked', 'after that the user is asked');
+  const three = makeProject(t); start(three.ctx, [task('T1')]); await assert.rejects(drive(three.ctx, { reviewer(a) { const r = claim(a); if (a.w.cycle === 2) r.verified = [{ finding: 'F-1', result: 'withdrawn', evidence: 'x' }]; return r; }, fixer: (a) => { write(a.dir, 'src/t1.mjs', "export const t1 = () => 't1'; // checked\n"); return defaults.fixer(a); } }), /Only a disputed finding can be withdrawn/);
 });
