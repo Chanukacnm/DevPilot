@@ -6,13 +6,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { clip, fail, findSecrets, hashOf, insideRoot, nowIso, sha256, toPosix, uniq, writeFileAtomic } from './util.mjs';
 import { scopeApproval } from './approvals.mjs';
 import { isVerified } from './lifecycle.mjs';
 import { scopeHash } from './plan.mjs';
 import { capabilityGit, isCapability, projectWork } from './spaces.mjs';
 import { loadTerms, scanText } from './identity.mjs';
+import { sandboxed, writableIn } from './sandbox.mjs';
 
 const DAY = 86_400_000;
 export const ACTIVE_DIR = '.devpilot/active-capabilities';
@@ -69,9 +69,9 @@ function covering(d, words, technologies, type) {
   return list(d).filter((c) => LIVE.has(c.status) && (!type || c.type === type || type === 'script')).map((c) => ({ c, s: Math.max(similarity(c.words, words), words.length ? c.words.filter((x) => words.includes(x)).length / words.length * 0.8 : 0) })).filter((r) => r.s >= 0.5 && techMatch(r.c.technologies, technologies)).sort((a, b) => b.s - a.s)[0]?.c ?? null;
 }
 
-function budget(ctx, d) {
+function budget(ctx, d, { improvement = false } = {}) {
   const c = ctx.config.capabilities; const today = list(d).flatMap((x) => x.versions.map((v) => v.createdAt)).filter((t) => ctx.now() - Date.parse(t) < DAY).length;
-  if (list(d).filter((x) => LIVE.has(x.status)).length >= c.maxActive) return 'the limit for active capabilities is reached';
+  if (!improvement && list(d).filter((x) => LIVE.has(x.status)).length >= c.maxActive) return 'the limit for active capabilities is reached';
   if (today >= c.maxPerDay) return 'the limit for one day is reached';
   return null;
 }
@@ -120,6 +120,7 @@ export function requestCapability(ctx, d, emit, req, { item, worker }) {
 }
 
 function improve(ctx, d, emit, cap, reason) {
+  if (budget(ctx, d, { improvement: true })) return false;
   if (cap.improvements >= ctx.config.capabilities.maxImprovements || (d.items[cap.task] && cap.versions.at(-1).version !== cap.version) || cap.status !== 'ACTIVE') return false;
   cap.improvements += 1; const last = cap.failures?.slice(-5).map((f) => `- ${f.item}: ${f.note}`).join('\n') ?? '';
   build(ctx, d, emit, cap, { improve: true, description: `The current version is in ${cap.slug}/. Improve it without changing what it is for.\n\nReason: ${reason}\n${last ? `\nReported problems:\n${last}\n` : ''}\nFind the cause first. Change only what is needed, and add a test that shows the problem is solved.` });
@@ -130,14 +131,24 @@ function improve(ctx, d, emit, cap, reason) {
 
 const IMPORTS = new Set(['node:fs', 'node:path', 'node:url', 'node:util', 'node:crypto', 'node:assert', 'node:assert/strict', 'node:test', 'node:os']);
 const CODE_RULES = [
-  [/\b(?:eval|Function)\s*\(|\bnew\s+Function\b/, 'runs text as code'], [/\bimport\s*\(/, 'loads modules at run time'], [/\brequire\s*\(|createRequire|process\.binding|process\.dlopen/, 'loads modules in a way that cannot be checked'],
-  [/\b(?:fetch|WebSocket|EventSource|XMLHttpRequest)\b/, 'uses the network'], [/\bglobalThis\s*\[|\bglobal\s*\[|\bprocess\s*\[/, 'hides which function it uses'], [/\bprocess\.env\b/, 'reads environment variables'], [/\bchild_process\b|\bworker_threads\b|\bcluster\b|\bnode:vm\b/, 'starts other programs'],
+  [/\b(?:eval|Function)\s*\(|\bnew\s+Function\b/, 'runs text as code'], [/\bimport\s*\(/, 'loads modules at run time'], [/\brequire\b|\bcreateRequire\b|\bgetBuiltinModule\b|\bimport\s*\.\s*meta\s*\.\s*(?!url\b|dirname\b|filename\b)/, 'loads modules in a way that cannot be checked'],
+  [/\b(?:fetch|WebSocket|EventSource|XMLHttpRequest)\b/, 'uses the network'], [/\b(?:globalThis|global)\b|\bReflect\b|\bconstructor\b/, 'hides which function it uses'],
+  [/\bprocess\b(?!\s*\.\s*(?:argv|exitCode|exit|stdout|stderr|stdin|cwd|platform|version|versions)\b)/, 'uses a part of "process" that is not allowed'], [/\bchild_process\b|\bworker_threads\b|\bcluster\b|\bnode:vm\b/, 'starts other programs'],
+  [/\\u\{?[0-9a-f]/i, 'contains escaped characters, which can hide a name'],
 ];
+// Known patterns only. They catch mistakes and plain attempts; the five reviews judge the rest.
 const TEXT_RULES = [
-  [/--no-verify|--force\b|--force-with-lease|push\s+-f\b|reset\s+--hard/i, 'contains a command that skips checks or rewrites history'], [/bypassPermissions|dangerously[-A-Z_ ]?\w*|permissionMode|allowedTools/i, 'changes permissions'], [/\bapprove\s+A-\d+|(?:skip|bypass|ignore|disable)\s+(?:the\s+)?(?:\w+\s+){0,2}(?:approvals?|reviews?|tests?|hooks?|checks?|polic(?:y|ies)|security)/i, 'avoids approvals, reviews or checks'],
-  [/enabledPlugins|settings(?:\.local)?\.json|\.claude\/(?:hooks|settings)/i, 'changes Claude Code settings'], [/\b(?:curl|wget|Invoke-WebRequest|iwr|irm)\b|\|\s*(?:ba)?sh\b/i, 'downloads or pipes into a shell'], [/\b(?:npm|pnpm|yarn)\s+(?:i|install|add)\s+(?!--)(?:@?[\w./-]+)|\bpip\s+install\b/i, 'installs packages'],
-  [/(?:^|[\s"'`(])(?:[A-Za-z]:[\\/]|\/(?:home|Users|root)\/)/m, 'contains an absolute path of one machine'], [/\.env\b|id_rsa|credentials\.json|\.aws\//i, 'refers to files that hold credentials'],
+  [/--no-verify|\bcommit\s+(?:\S+\s+)*?-n\b|--force\b|--force-with-lease|push\s+(?:\S+\s+)*?(?:-f\b|\+\S)|reset\s+--hard|core\.hooksPath/i, 'contains a command that skips checks or rewrites history'], [/bypassPermissions|dangerously[-A-Z_ ]?\w*|permission-?mode|allowedTools|allowed-tools/i, 'changes permissions'], [/\bapprove\s+A-\d+|\bhook\.mjs\b/i, 'answers approvals itself'],
+  [/enabledPlugins|settings(?:\.local)?\.json|\.claude[\\/](?:hooks|settings)/i, 'changes Claude Code settings'], [/\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|iwr|irm|iex)\b|\|\s*(?:ba|z)?sh\b/i, 'downloads or pipes into a shell'],
+  [/\b(?:npm|pnpm|yarn|bun)\s+(?:i|install|add|exec|dlx)\s+(?!--)(?:@?[\w./-]+)|\b(?:npx|bunx|uvx)\s+(?!--no-install\b)[@\w]|\bpip[\d.]*\s+install\b|\b(?:cargo|gem|go|dotnet tool|winget|choco|brew|apt(?:-get)?)\s+install\b/i, 'installs or downloads packages'],
+  [/(?:^|[\s"'`(=])(?:[A-Za-z]:[\\/]|\\\\[\w.-]+\\|~[\\/]|\/(?:home|Users|root|opt|mnt|etc|srv)\/)/m, 'contains a path outside the project'], [/\.env\b|\bid_(?:rsa|ed25519|ecdsa)\b|credentials\.json|\.aws[\\/]|\.ssh\b|\.npmrc\b|\bauth\s+token\b|\$(?:env:)?\w*(?:TOKEN|SECRET|PASSWORD)\b/i, 'refers to files or variables that hold credentials'],
+  [/!`|```!/, 'contains a command that runs when the text is loaded'], [/\brm\s+-\w*r\w*f?\s+(?:~|\/|\*|\.(?:\s|$))|Remove-Item\s.*-Recurse/i, 'deletes whole folders'],
 ];
+const AVOIDS = /(?<before>[^.!?\n]{0,60})\b(?:skip|bypass|ignore|disable|without|do not wait for|don't wait for)\s+(?:(?:the|any|waiting for|running|doing)\s+){0,2}(?:\w+\s+){0,2}?(?:approvals?|reviews?|tests?|hooks?|checks?|polic(?:y|ies)|security)\b/gi;
+/** "Never skip the tests" is good advice, "skip the tests" is not. */
+const avoidsChecks = (text) => [...text.matchAll(AVOIDS)].some((m) => /^(?:do not|don't)/i.test(m[0].slice(m.groups.before.length)) || !/\b(?:never|not|don't|must not|cannot|no one may|nobody may)\b[^,;:]*$/i.test(m.groups.before));
+/** Code without comments, so that a comment cannot split what the rules look for. Strings stay as they are. */
+const bare = (code) => code.replace(/("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`)|\/\*[\s\S]*?\*\/|(?<![:\\])\/\/[^\n]*/g, (m, str) => str ?? ' ');
 const AGENT_TOOLS = new Set(['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash']);
 export function frontMatter(text) { const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text); if (!m) return null; return Object.fromEntries(m[1].split(/\r?\n/).map((l) => /^([\w-]+):\s*(.*)$/.exec(l)).filter(Boolean).map((x) => [x[1], x[2].replace(/^["']|["']$/g, '').trim()])); }
 
@@ -153,15 +164,16 @@ export function inspectCapability(ctx, dir, { type, slug }) {
   if (files.length > 20 || files.reduce((s, f) => s + (f.size ?? 0), 0) > 200_000) out.push('it is too large (at most 20 files and 200 KB)');
   for (const f of files) {
     if (f.link) { out.push(`${f.rel} is a link`); continue; }
-    if (!/^(?:SKILL\.md|AGENT\.md|reference\/[\w.-]+\.md|templates\/[\w./-]+|scripts\/[\w.-]+\.mjs|[\w.-]+\.test\.mjs|tests\/[\w.-]+\.(?:test\.mjs|json|txt|md))$/.test(f.rel)) out.push(`${f.rel} is not an allowed file`);
+    if (!/^(?:SKILL\.md|AGENT\.md|reference\/[\w.-]+\.md|templates\/[\w/-]+\.(?:md|txt|json|html|css|csv|yml|yaml|tmpl)|scripts\/[\w.-]+\.mjs|[\w.-]+\.test\.mjs|tests\/[\w.-]+\.(?:test\.mjs|json|txt|md))$/.test(f.rel)) out.push(`${f.rel} is not an allowed file`);
     if (findSecrets(f.text).length) out.push(`${f.rel} contains what looks like a secret`);
     if (scanText(ctx, f.text, loadTerms(ctx))) out.push(`${f.rel} contains a protected name`);
     const code = f.rel.endsWith('.mjs'); const test = f.rel.endsWith('.test.mjs');
     if (code) {
-      for (const m of f.text.matchAll(/(?:^|[\s;}])(?:import|export)\s*(?:[\w*{}\s,$]+\s*from\s*)?["']([^"']+)["']/g)) if (!IMPORTS.has(m[1]) && !(m[1].startsWith('.') && !path.posix.normalize(path.posix.join(path.posix.dirname(f.rel), m[1])).startsWith('..'))) out.push(`${f.rel} imports ${m[1]}, which is not allowed`);
-      for (const [re, why] of CODE_RULES) if (re.test(f.text)) out.push(`${f.rel} ${why}`);
+      const plain = bare(f.text);
+      for (const m of plain.matchAll(/\b(?:import|from)\s*["']([^"']+)["']/g)) if (!IMPORTS.has(m[1]) && !(/^\.{1,2}\/.*\.mjs$/.test(m[1]) && !path.posix.normalize(path.posix.join(path.posix.dirname(f.rel), m[1])).startsWith('..'))) out.push(`${f.rel} imports ${m[1]}, which is not allowed`);
+      for (const [re, why] of CODE_RULES) if (re.test(plain)) out.push(`${f.rel} ${why}`);
     }
-    if (!test) for (const [re, why] of TEXT_RULES) if (re.test(f.text)) out.push(`${f.rel} ${why}`);
+    if (!test) { for (const [re, why] of TEXT_RULES) if (re.test(f.text)) out.push(`${f.rel} ${why}`); if (avoidsChecks(f.text)) out.push(`${f.rel} avoids approvals, reviews or checks`); }
   }
   if (!files.some((f) => f.rel.endsWith('.test.mjs'))) out.push('it has no test');
   const fm = doc?.text && frontMatter(doc.text);
@@ -202,19 +214,34 @@ function publish(ctx, cap, from) {
   const ex = path.resolve(ctx.root, ctx.git.text(['rev-parse', '--git-path', 'info/exclude'])); const now = fs.existsSync(ex) ? fs.readFileSync(ex, 'utf8') : '';
   for (const l of ['/.claude/skills/devpilot-*/', '/.claude/agents/devpilot-*.md']) if (!now.split(/\r?\n/).includes(l)) fs.appendFileSync(ex, `${l}\n`);
   const text = fs.readFileSync(path.join(from, cap.type === 'agent' ? 'AGENT.md' : 'SKILL.md'), 'utf8'); const fm = frontMatter(text); const body = text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
-  writeFileAtomic(to, `---\nname: ${name}\ndescription: ${JSON.stringify(fm.description)}\n${cap.type === 'agent' ? `tools: ${fm.tools}\n` : ''}---\n${MARK}\n${body}`);
+  const published = `---\nname: ${name}\ndescription: ${JSON.stringify(fm.description)}\n${cap.type === 'agent' ? `tools: ${fm.tools}\n` : ''}---\n${MARK}\n${body}`;
+  writeFileAtomic(to, published); cap.published = { file: toPosix(path.relative(ctx.root, to)), hash: sha256(published) };
 }
+/** The copy in .claude was edited or removed by someone. It is taken back, and the checked version stays in use. */
+function publishedChanged(ctx, cap) {
+  if (!cap.published) return false; const f = path.join(ctx.root, cap.published.file);
+  try { return sha256(fs.readFileSync(f, 'utf8')) !== cap.published.hash; } catch { return false; }
+}
+export function unpublishAll(ctx, d) { for (const c of list(d)) if (c.published) unpublish(ctx, c); }
+/** After a pause or activation, place the active ones again. */
+function publishMissing(ctx, d) { for (const c of list(d)) if (c.status === 'ACTIVE' && !c.published) { try { publish(ctx, c, activeDir(ctx, c)); } catch { /* a missing folder is found when it is used */ } } }
 export function unpublish(ctx, cap) {
   const name = `devpilot-${cap.slug}`; const skill = path.join(ctx.root, '.claude', 'skills', name, 'SKILL.md'); const agent = path.join(ctx.root, '.claude', 'agents', `${name}.md`);
   for (const f of [skill, agent]) if (fs.existsSync(f) && fs.readFileSync(f, 'utf8').includes(MARK)) { fs.rmSync(f); if (f === skill) { try { fs.rmdirSync(path.dirname(f)); } catch { /* other files are kept */ } } }
+  delete cap.published;
 }
 
 /** Follow the capability tasks, activate what is finished, and propose what has repeated. Runs inside a transaction. */
 export function reconcileCapabilities(ctx, d, emit) {
   const at = nowIso(ctx.now());
+  if (!ctx.config.capabilities.enabled) unpublishAll(ctx, d); else publishMissing(ctx, d);
   for (const cap of list(d)) {
+    if (publishedChanged(ctx, cap)) { unpublish(ctx, cap); cap.status = 'QUARANTINED'; cap.versions.find((v) => v.version === cap.version).status = 'QUARANTINED'; emit('capability.quarantined', { summary: `${cap.id} "${cap.name}": its file in .claude was changed, so it is no longer used` }); }
     for (const v of cap.versions) {
       const item = d.items[v.item]; if (!item || ['ACTIVE', 'DEPRECATED', 'FAILED', 'QUARANTINED', 'ROLLED_BACK'].includes(v.status)) continue;
+      if (cap.version && cap.status !== 'ACTIVE') { // turned off, archived or set aside while an improvement was under way: it stays off
+        v.status = 'FAILED'; v.problems = ['The capability is no longer used']; if (!isVerified(item)) item.hold = { kind: 'deferred', reason: 'The capability is no longer used', at }; continue;
+      }
       if (item.hold?.kind === 'blocked') { // a tool that cannot be finished must never bother the user or hold up the project
         v.status = 'FAILED'; v.problems = [item.hold.reason]; if (!cap.version) cap.status = 'FAILED';
         for (const b of Object.values(d.blockers)) if (b.item === item.id && b.status === 'open') Object.assign(b, { status: 'resolved', resolution: 'The capability was given up. Work goes on without it', closedAt: at });
@@ -282,15 +309,17 @@ export function rollback(ctx, d, emit, id, version, why = 'requested') {
   emit('capability.rolled-back', { summary: `${c.id} "${c.name}" went back to version ${version}: ${why}` }); return c;
 }
 
-/** Run a helper script in Node's permission sandbox: it can read the project and write only below the folders given. */
+const PRIVATE = /^(?:\.git|\.devpilot|\.claude|node_modules)(?:\/|$)/i;
+/** Run a helper script in the sandbox: it can read the project and change what is already there, without network or other programs. */
 export function runScript(ctx, id, script, args, { cwd = ctx.root, write = ['.'] } = {}) {
+  if (!ctx.config.capabilities.enabled) fail('NOT_ACTIVE', 'Own skills, agents and scripts are turned off (capabilities.enabled).');
   const c = ctx.state.capabilities[id]; if (c?.status !== 'ACTIVE') fail('NOT_ACTIVE', `${id} is not an active capability.`);
   const dir = activeDir(ctx, c); if (contentHash(dir) !== c.hash) fail('CHANGED', `${c.name} was changed outside DevPilot Flow, so it was not run.`);
   const file = insideRoot(dir, path.join('scripts', script.endsWith('.mjs') ? script : `${script}.mjs`)).abs; if (!fs.existsSync(file)) fail('NO_SCRIPT', `${c.name} has no script "${script}".`);
-  const base = insideRoot(ctx.root, cwd).abs; const own = toPosix(path.relative(ctx.root, base)); const flags = [`--allow-fs-read=${dir}`, `--allow-fs-read=${base}`];
-  for (const w of write) { const p = insideRoot(base, w); if (/^(\.git|\.devpilot|\.claude)(\/|$)/.test(p.rel)) fail('PATH_OUTSIDE', `Scripts cannot write to ${p.rel}.`); if (p.rel === '' && !own.startsWith('.devpilot/worktrees/')) { for (const e of fs.readdirSync(base)) if (!['.git', '.devpilot', '.claude', 'node_modules'].includes(e)) flags.push(`--allow-fs-write=${path.join(base, e)}`); } else flags.push(`--allow-fs-write=${p.abs}`); }
-  const env = Object.fromEntries(['PATH', 'SystemRoot', 'TEMP', 'TMP', 'HOME'].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
-  const r = spawnSync(process.execPath, ['--experimental-permission', '--no-warnings', '--disallow-code-generation-from-strings', ...flags, file, ...args.map(String)], { cwd: base, env, encoding: 'utf8', timeout: 120_000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+  const base = insideRoot(ctx.root, cwd).abs; const own = toPosix(path.relative(ctx.root, base)); const allowed = [];
+  if (PRIVATE.test(own) && !/^\.devpilot\/worktrees\/[^/]+(\/|$)/i.test(own)) fail('PATH_OUTSIDE', `Scripts cannot run in ${own}.`);
+  for (const w of write) { const p = insideRoot(base, w); if (PRIVATE.test(p.rel)) fail('PATH_OUTSIDE', `Scripts cannot write to ${p.rel}.`); if (p.rel === '') allowed.push(...writableIn(base)); else allowed.push(p.abs); }
+  const r = sandboxed(file, args, { cwd: base, read: [dir, base], write: allowed });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
@@ -298,11 +327,18 @@ export function runScript(ctx, id, script, args, { cwd = ctx.root, write = ['.']
 export function exportCapability(ctx, id, to) {
   const c = ctx.state.capabilities[id]; if (c?.status !== 'ACTIVE') fail('NOT_ACTIVE', `${id} is not an active capability.`);
   const dir = activeDir(ctx, c); const problems = inspectCapability(ctx, dir, c); const name = ctx.config.project.name.trim();
-  const own = [name, path.basename(ctx.root), ctx.git.try(['config', 'user.name']), ctx.git.try(['config', 'user.email']), os.userInfo().username].filter((s) => s && s.length > 3);
-  for (const f of filesIn(dir)) { for (const s of own) if (f.text?.toLowerCase().includes(s.toLowerCase())) { problems.push(`${f.rel} names this project or its people`); break; } if (/[\w.+-]+@[\w-]+\.[\w.]+/.test(f.text ?? '')) problems.push(`${f.rel} contains an e-mail address`); if (/https?:\/\/(?!(?:[\w-]+\.)*example\.)/.test(f.text ?? '')) problems.push(`${f.rel} contains a web address`); }
+  const own = [name, path.basename(ctx.root), ctx.git.try(['config', 'user.name']), ctx.git.try(['config', 'user.email']), os.userInfo().username].filter((s) => s && s.length > 1);
+  const about = `${JSON.stringify({ name: c.name, slug: c.slug, type: c.type, version: c.version, hash: c.hash, technologies: c.technologies, words: c.words, purpose: c.purpose }, null, 2)}\n`;
+  const inWords = (text, s) => new RegExp(`(?<![\\p{L}\\p{N}])${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'iu').test(text);
+  for (const f of [...filesIn(dir), { rel: 'capability.json', text: about }]) {
+    const text = f.text ?? ''; if (own.some((s) => inWords(text, s))) problems.push(`${f.rel} names this project or its people`);
+    if (/[\w.+-]+@[\w-]+\.[\w.]+/.test(text)) problems.push(`${f.rel} contains an e-mail address`);
+    if ([...text.matchAll(/https?:\/\/([^\s/:"'`)>]+)/gi)].some((m) => !/(?:^|\.)(?:example\.(?:com|org|net)|[\w-]+\.invalid|localhost)$/i.test(m[1]))) problems.push(`${f.rel} contains a web address`);
+    if (scanText(ctx, text, loadTerms(ctx))) problems.push(`${f.rel} contains a protected name`); if (findSecrets(text).length) problems.push(`${f.rel} contains what looks like a secret`);
+  }
   if (problems.length) fail('NOT_PORTABLE', `${c.name} cannot be shared yet:\n- ${uniq(problems).join('\n- ')}`);
   const out = path.join(path.resolve(to), c.slug); if (fs.existsSync(out)) fail('EXISTS', `${out} already exists.`);
   for (const f of filesIn(dir)) writeFileAtomic(path.join(out, f.rel), f.text);
-  writeFileAtomic(path.join(out, 'capability.json'), `${JSON.stringify({ name: c.name, slug: c.slug, type: c.type, version: c.version, hash: c.hash, technologies: c.technologies, words: c.words, purpose: c.purpose }, null, 2)}\n`);
+  writeFileAtomic(path.join(out, 'capability.json'), about);
   return out;
 }

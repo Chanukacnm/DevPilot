@@ -10,9 +10,10 @@ import { Store } from './store.mjs';
 import { applyPlan, checkPlan, leaves } from './plan.mjs';
 import { loadSchema, validate } from './schema.mjs';
 import { classify, coverage, importSource } from './registry.mjs';
-import { addBlocker, addDecision } from './blockers.mjs';
+import { addBlocker, addDecision, openBlockers, resolveBlocker } from './blockers.mjs';
 import { requestScopeApproval, scopeApproval } from './approvals.mjs';
 import { activeWorkers, reserve } from './workers.mjs';
+import { FOREIGN, foreignState, markOwnState } from './context.mjs';
 import { resultBlock } from './packets.mjs';
 import { writeDocuments } from './documents.mjs';
 import { projectWork } from './spaces.mjs';
@@ -54,9 +55,10 @@ export function initProject(root, { name = '', idea = '', type = null, requireme
     saveConfig(root, raw); made.push('configuration');
   }
   const config = normaliseConfig(readJson(conf));
-  const store = new Store(root);
+  const store = new Store(root); if (store.exists && foreignState({ root, git, state: store.read() })) fail('FOREIGN_STATE', FOREIGN);
   store.transact((d, emit) => {
     if (d.meta.createdAt) return;
+    markOwnState({ root, git }, d);
     const at = nowIso(); Object.assign(d.meta, { createdAt: at, idea: clip(idea, 20_000), detected: { ...found, tests: undefined }, run: { state: 'running', since: at }, branch: { name: git.branch(), baseline: git.head(), lastSeen: git.head(), hold: null } });
     setStages(d, config, { idea, compact });
     const stack = path.join(root, file('TECH_STACK.md'));
@@ -88,14 +90,21 @@ function setStages(d, config, { idea, compact = false }) {
 export const stageList = (d) => Object.values(d.stages).sort((a, b) => a.order - b.order);
 export const planningDone = (d) => stageList(d).every((s) => ['done', 'skipped'].includes(s.status));
 
+/** An agent that still works on a stage which starts again or is not needed any more. Its result no longer counts. */
+function withdrawStage(d, s, note) {
+  for (const w of activeWorkers(d)) if (w.stage === s.id) Object.assign(w, { status: 'discarded', endedAt: nowIso(), note });
+  s.worker = null;
+}
+
 /** A complete plan that a person supplied makes the preparation stages unnecessary. */
-export function skipStages(d, emit, reason) { for (const s of stageList(d)) if (s.status !== 'done') { s.status = 'skipped'; s.note = reason; } emit('stage.skipped', { summary: reason }); }
+export function skipStages(d, emit, reason) { for (const s of stageList(d)) withdrawStage(d, s, reason); for (const s of stageList(d)) if (s.status !== 'done') { s.status = 'skipped'; s.note = reason; } emit('stage.skipped', { summary: reason }); }
 
 /** Start preparation again, for a new goal or changed requirements. What is already built stays. */
-export function replan(d, emit, config, { idea = '', from = 'requirements', compact = false } = {}) {
+export function replan(d, emit, config, { idea = '', from = 'requirements', compact = false, guidance = '' } = {}) {
+  const first = d.stages[from]?.order ?? 0; for (const s of stageList(d)) if (s.order >= first) withdrawStage(d, s, 'Planning started again');
   if (!Object.keys(d.stages).length || (idea && compact !== (d.stages.plan?.mode === 'compact'))) setStages(d, config, { idea, compact });
   const start = d.stages[from]?.order ?? 0;
-  for (const s of stageList(d)) if (s.order >= start) Object.assign(s, { status: 'pending', attempts: 0, findings: [], note: '' });
+  for (const s of stageList(d)) if (s.order >= start) Object.assign(s, { status: 'pending', attempts: 0, findings: [], note: '', guidance: s.order === start ? guidance : '' });
   if (idea) d.meta.idea = clip(`${d.meta.idea ? `${d.meta.idea}\n\nAdded later: ` : ''}${idea}`, 20_000);
   emit('stage.restarted', { summary: `Planning starts again from: ${d.stages[from]?.title ?? 'the beginning'}` });
 }
@@ -104,7 +113,8 @@ export function replan(d, emit, config, { idea = '', from = 'requirements', comp
 export function importConfigured(ctx, d, emit) {
   const out = [];
   for (const [kind, list] of [['instructions', ctx.config.sources.instructions], ['requirements', ctx.config.sources.requirements]]) {
-    for (const f of list) { try { out.push({ file: f, ...importSource(ctx, d, emit, f, kind, { external: path.isAbsolute(f) && !path.resolve(f).startsWith(ctx.root) }) }); } catch (e) { if (e.name !== 'DevPilotError') throw e; addBlocker(ctx, d, emit, { kind: 'external', title: `Source ${path.basename(f)}: ${e.message}`, source: 'import' }); } }
+    for (const f of list) { const label = `Source ${path.basename(f)}: `; let external = false; if (path.isAbsolute(f)) try { insideRoot(ctx.root, f); } catch { external = true; }
+      try { out.push({ file: f, ...importSource(ctx, d, emit, f, kind, { external }) }); for (const b of openBlockers(d)) if (b.source === 'import' && b.title.startsWith(label)) { Object.assign(b, { status: 'resolved', resolution: 'The source can be read now', closedAt: nowIso(ctx.now()) }); emit('blocker.resolved', { summary: `${b.id} no longer applies` }); } } catch (e) { if (e.name !== 'DevPilotError') throw e; addBlocker(ctx, d, emit, { kind: 'external', title: `${label}${e.message}`, source: 'import' }); } }
   }
   const news = out.filter((r) => !r.unchanged && ctx.config.sources.requirements.includes(r.file) && r.added.length + r.changed.length + r.removed.length);
   if (news.length && planningDone(d) && projectWork(Object.values(d.items)).length && !Object.values(d.stages).every((s) => s.status === 'skipped')) noteChangedRequirements(ctx, d, emit, news);
@@ -205,7 +215,7 @@ export function applyStage(ctx, d, emit, w, result) {
   }
   const doc = path.join(ctx.root, file(s.document));
   if (!fs.existsSync(doc) || fs.statSync(doc).size < 20) fail('NO_DOCUMENT', `${file(s.document)} was not written.`);
-  for (const f of uniq([file(s.document), ...(result.documents ?? [])])) { const p = insideRoot(ctx.root, f); if (!p.rel.startsWith(`${DOCS}/`)) fail('WRONG_PLACE', `Documents belong in ${DOCS}. ${f} is outside it.`); if (fs.existsSync(p.abs) && findSecrets(fs.readFileSync(p.abs, 'utf8')).length) fail('SECRETS', `${f} contains what looks like a secret. Remove it.`); }
+  for (const f of uniq([file(s.document), ...(result.documents ?? [])])) { const p = insideRoot(ctx.root, f); if (!p.rel.startsWith(`${DOCS}/`)) fail('WRONG_PLACE', `Documents belong in ${DOCS}. ${f} is outside it.`); if (fs.existsSync(p.abs) && !fs.statSync(p.abs).isFile()) fail('NOT_A_FILE', `${f} is a folder. Name the files in it.`); if (fs.existsSync(p.abs) && findSecrets(fs.readFileSync(p.abs, 'utf8')).length) fail('SECRETS', `${f} contains what looks like a secret. Remove it.`); }
   if (s.id === 'requirements' || s.mode === 'compact') {
     if (!fs.existsSync(path.join(ctx.root, file('PRD.md')))) fail('NO_DOCUMENT', `${file('PRD.md')} was not written.`);
     const r = importSource(ctx, d, emit, file('PRD.md'), 'requirements');
@@ -238,6 +248,21 @@ export function acceptPlan(ctx, d, emit, plan, notPlanned = [], { strict = true 
   d.meta.notPlanned = { ...d.meta.notPlanned, ...Object.fromEntries(skip) };
   emit('plan.applied', { summary: `Plan: ${leaves(d.items).length} tasks (${out.added.length} new items, ${out.changed.length} changed)` });
   return out;
+}
+
+/** The user said no to the plan. What they wrote goes to the planner, who changes the plan and asks again. */
+export function applyRejectedScope(ctx, d, emit, a) {
+  if (!a.note || !d.stages.plan || stageList(d).every((s) => s.status === 'skipped')) return;
+  replan(d, emit, ctx.config, { from: 'plan', compact: d.stages.plan.mode === 'compact', guidance: `The user did not accept the last plan. What they said: ${a.note}` });
+}
+/** Try a blocked stage again. For a review, the document it checks gets the last findings and the guidance, not the reviewer. */
+export function retryStage(ctx, d, emit, { accept = false, guidance = '' } = {}) {
+  const s = stageList(d).find((x) => x.status === 'blocked'); if (!s) fail('NO_STAGE', 'No preparation stage is blocked.');
+  if (accept && !s.reviews) fail('USAGE', 'Only the remaining findings of a review stage can be accepted.');
+  if (accept) Object.assign(s, { status: 'done', accepted: true });
+  else if (s.reviews) { Object.assign(d.stages[s.reviews], { status: 'pending', attempts: 0, guidance, findings: (s.results?.at(-1)?.findings ?? []).filter((f) => f.severity !== 'low') }); Object.assign(s, { status: 'pending', attempts: 0 }); } else Object.assign(s, { status: 'pending', attempts: 0, guidance });
+  for (const b of openBlockers(d)) if (b.source === 'stage') resolveBlocker(ctx, d, emit, b.id, { resolution: accept ? 'Remaining findings accepted' : 'Tried again' });
+  if (accept) afterPlanning(ctx, d, emit);
 }
 
 /** Once preparation is complete, ask for one approval that covers everything. */

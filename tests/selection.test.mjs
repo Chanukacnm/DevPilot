@@ -1,0 +1,84 @@
+// Test selection: which checks a change needs, and when a result can be trusted.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { tempDir, write } from './helpers.mjs';
+import { ImpactGraph } from '../src/lib/impact.mjs';
+import { countTests, execute, listUnits } from '../src/lib/testing.mjs';
+import { normaliseConfig } from '../src/lib/config.mjs';
+
+const T = "import test from 'node:test';\n";
+/** The closure of one test in a project made of `files`: [files, uncertain]. */
+function closure(t, files, unit = {}) {
+  const dir = tempDir(t); for (const [f, s] of Object.entries(files)) write(dir, f, s);
+  const file = unit.file ?? Object.keys(files).find((f) => /(\.test\.|\/test_)/.test(f));
+  const c = new ImpactGraph(dir, Object.keys(files), {}).closure({ id: file, file, command: ['node', '--test', file], ...unit });
+  return { files: [...c.files], uncertain: c.uncertain };
+}
+const uses = (t, files, want, unit) => { const c = closure(t, files, unit); for (const f of [].concat(want)) assert.ok(c.files.includes(f), `${f} belongs to the check (${c.uncertain ?? 'certain'})`); return c; };
+const doubts = (t, files, unit) => { const c = closure(t, files, unit); assert.ok(c.uncertain, 'the analysis says that it is not sure'); return c; };
+
+test('files named through path parts, templates and names with spaces belong to the check', (t) => {
+  uses(t, { 'tests/a.test.mjs': `${T}import path from 'node:path';\nfs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'a.json'));`, 'tests/fixtures/a.json': '{}' }, 'tests/fixtures/a.json');
+  uses(t, { 'tests/a.test.mjs': `${T}for (const n of ['a']) fs.readFileSync(\`tests/fixtures/\${n}.json\`);`, 'tests/fixtures/a.json': '{}', 'tests/fixtures/b.json': '{}' }, ['tests/fixtures/a.json', 'tests/fixtures/b.json']);
+  uses(t, { 'tests/a.test.mjs': `${T}fs.readFileSync('tests/fixtures/my file.json');`, 'tests/fixtures/my file.json': '{}' }, 'tests/fixtures/my file.json');
+  uses(t, { 'tests/test_a.py': "from pathlib import Path\nD = (Path(__file__).parent / 'fixtures' / 'a.json').read_text()", 'tests/fixtures/a.json': '{}' }, 'tests/fixtures/a.json', { command: ['python', '-m', 'pytest'] });
+  uses(t, { 'tests/a.test.mjs': `${T}fs.readdirSync('templates');`, 'templates/x.txt': '' }, 'templates/x.txt');
+  uses(t, { 'tests/a.test.mjs': `${T}fs.readFileSync('web/index.html');`, 'web/index.html': '<script src="app.js"></script>', 'web/app.js': '' }, 'web/app.js');
+});
+
+test('modules loaded by a computed name make the check depend on everything', (t) => {
+  doubts(t, { 'tests/a.test.mjs': `${T}import { load } from '../src/i.mjs';`, 'src/i.mjs': 'export const load = async (lang) => {\n  const m = await import(\n    lang + ".mjs"\n  );\n};\n' });
+  doubts(t, { 'tests/a.test.js': "require('../src/cfg');", 'src/cfg.js': "module.exports = require('./env' + (process.env.X ? '.prod' : '.dev'));", 'src/env.js': '' });
+  doubts(t, { 'tests/a.test.mjs': `${T}import { createRequire } from 'node:module'; const req = createRequire(import.meta.url); req('../src/c');`, 'src/c.js': '' });
+  doubts(t, { 'tests/a.test.mjs': `${T}import { l } from '../src/i.mjs';`, 'src/i.mjs': "const clean = (s) => s.replace(/\\/*$/, '');\nexport const l = (n) => import(clean(n));\n" });
+  doubts(t, { 'tests/test_a.py': "from importlib import import_module\nm = import_module('app.' + 'x')", 'app/x.py': '' }, { command: ['python'] });
+  // A template with fixed parts is a pattern: the files it can mean are known.
+  uses(t, { 'tests/a.test.mjs': `${T}const m = await import(\`../src/locales/\${lang}.mjs\`);`, 'src/locales/en.mjs': '' }, 'src/locales/en.mjs');
+  // An import written inside a string is text, for example a file that the test creates.
+  const c = closure(t, { 'tests/a.test.mjs': `${T}fs.writeFileSync('x.mjs', "import { a } from './missing.mjs';");` }); assert.equal(c.uncertain, null);
+});
+
+test('imports resolve through the nearest settings, the project before built-in names, and runner settings count', (t) => {
+  const two = { 'apps/a/tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}', 'apps/b/tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}', 'apps/a/src/util.ts': '', 'apps/b/src/util.ts': '', 'apps/b/src/x.test.ts': "import { u } from '@/util';" };
+  const c = uses(t, two, 'apps/b/src/util.ts'); assert.ok(!c.files.includes('apps/a/src/util.ts'));
+  uses(t, { 'tsconfig.json': '{"compilerOptions":{"baseUrl":"src"}}', 'src/constants/routes.ts': '', 'src/x.test.ts': "import { R } from 'constants/routes';" }, 'src/constants/routes.ts');
+  uses(t, { 'package.json': '{"name":"x","imports":{"#db":{"browser":"./src/db-b.js","default":"./src/db.js"}}}', 'tests/a.test.mjs': `${T}import '#db';`, 'src/db.js': '', 'src/db-b.js': '' }, ['src/db.js', 'src/db-b.js']);
+  uses(t, { 'tests/a.test.ts': "import { 'a b' as x } from '../src/s';", 'src/s.ts': '' }, 'src/s.ts');
+  uses(t, { 'vitest.config.ts': "export default { test: { setupFiles: ['./tests/setup.ts'] } }", 'tests/setup.ts': '', 'tests/a.test.ts': "import '../src/a';", 'src/a.ts': '' }, ['vitest.config.ts', 'tests/setup.ts']);
+  uses(t, { 'tests/setup.mjs': '', 'tests/a.test.mjs': T }, 'tests/setup.mjs', { command: ['node', '--import', './tests/setup.mjs', '--test', 'tests/a.test.mjs'] });
+  uses(t, { 'services/api/src/api/main.py': 'x = 1', 'services/api/src/api/__init__.py': '', 'services/api/tests/test_main.py': 'from api.main import x' }, 'services/api/src/api/main.py', { command: ['python'] });
+  doubts(t, { 'tests/test_a.py': 'import os; import app.y', 'app/z.py': '' }, { command: ['python'] });
+  doubts(t, { 'e2e/login.spec.ts': "test('a', async ({ page }) => { await page.goto('/login'); });", 'src/login.ts': '' }, { file: 'e2e/login.spec.ts', kind: 'e2e' });
+  // A whole-package check covers the project's own packages that it needs.
+  const dir = tempDir(t); const files = { 'packages/app/package.json': '{"name":"app","dependencies":{"lib":"1"}}', 'packages/app/i.js': '', 'packages/lib/package.json': '{"name":"lib"}', 'packages/lib/index.js': '' }; for (const [f, s] of Object.entries(files)) write(dir, f, s);
+  assert.ok(new ImpactGraph(dir, Object.keys(files), {}).closure({ id: 'app', cwd: 'packages/app', inputs: ['packages/app/**'], command: ['npm', 'test'] }).files.has('packages/lib/index.js'));
+});
+
+test('a result says what really ran', async (t) => {
+  assert.deepEqual(countTests('s    [100%]\n1 skipped in 0.01s'), { passed: 0, failed: 0, skipped: 1 });
+  assert.deepEqual(countTests('running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured'), { passed: 0, failed: 0, skipped: 0 });
+  assert.deepEqual(countTests('?   \texample.com/x\t[no test files]'), { passed: 0, failed: 0, skipped: 0 });
+  assert.deepEqual(countTests('No test is available in x.dll.'), { passed: 0, failed: 0, skipped: 0 });
+  assert.deepEqual(countTests('Passed!  - Failed:     0, Passed:     3, Skipped:     0, Total:     3\nPassed!  - Failed:     0, Passed:     2, Skipped:     1, Total:     3'), { passed: 5, failed: 0, skipped: 1 });
+  const dir = tempDir(t); write(dir, 'app/[id]/p.test.mjs', `${T}test('real', () => { throw new Error('x'); });\n`); write(dir, 'app/i/p.test.mjs', `${T}test('other', () => {});\n`); write(dir, 'tests/empty.test.mjs', '// later\n'); write(dir, 'tests/plain.test.mjs', "import assert from 'node:assert'; assert.equal(1, 1);\n");
+  const units = listUnits(normaliseConfig({ tests: { discover: [{ pattern: '**/*.test.mjs', command: ['node', '--test', '{file}'] }] } }), ['app/[id]/p.test.mjs', 'tests/empty.test.mjs', 'tests/plain.test.mjs']);
+  const status = {}; for (const u of units) status[u.file] = (await execute(u, dir)).status;
+  assert.deepEqual(status, { 'app/[id]/p.test.mjs': 'FAILED', 'tests/empty.test.mjs': 'NOT_RUN', 'tests/plain.test.mjs': 'PASSED' });
+});
+
+test('the time limit holds when a check leaves a process behind', async (t) => {
+  const dir = tempDir(t); write(dir, 't.mjs', "import { spawn } from 'node:child_process';\nspawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'inherit', detached: true }).unref(); setTimeout(() => process.exit(0), 200);\n");
+  const started = Date.now(); const r = await execute({ id: 't', command: ['node', 't.mjs'], cwd: '.', timeoutSeconds: 10 }, dir);
+  assert.ok(Date.now() - started < 9000, `returned after ${Date.now() - started} ms`); assert.equal(r.status, 'PASSED'); assert.match(r.note, /left a process running/);
+});
+
+test('a result is not kept for content that changed while the check ran', async (t) => {
+  const { makeProject } = await import('./helpers.mjs'); const { selectChecks, runChecks } = await import('../src/lib/testing.mjs');
+  const { root, ctx } = makeProject(t, { settings: { tests: { discover: [{ pattern: 'tests/**/*.test.mjs', command: ['node', '--test', '{file}'] }] } }, files: { 'tests/v.test.mjs': `${T}import assert from 'node:assert'; import { v } from '../src/v.mjs'; test('v', () => assert.equal(v, 1));\n`, 'src/v.mjs': 'export const v = 2;\n' } });
+  const selection = selectChecks(ctx, { dir: root, changed: ['src/v.mjs'] }); write(root, 'src/v.mjs', 'export const v = 1;\n'); // another task changes the shared folder
+  const [r] = await runChecks(ctx, { dir: root, selection }); assert.equal(r.status, 'CHANGED');
+  write(root, 'src/v.mjs', 'export const v = 2;\n'); const again = selectChecks(ctx, { dir: root, changed: ['src/v.mjs'] }); assert.equal(again.selected.find((s) => s.unit.id === 'tests/v.test.mjs').action, 'run');
+  assert.equal((await runChecks(ctx, { dir: root, selection: again })).find((x) => x.unit === 'tests/v.test.mjs').status, 'FAILED');
+});

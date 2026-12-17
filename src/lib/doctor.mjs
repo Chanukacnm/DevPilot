@@ -6,7 +6,7 @@ import { loadTerms } from './identity.mjs';
 import { openBlockers } from './blockers.mjs';
 import { runnerAlive } from './report.mjs';
 
-export async function doctor(ctx, { repair = false } = {}) {
+export async function doctor(ctx, { repair = false, restore = false } = {}) {
   const out = []; const add = (name, ok, text) => out.push({ name, ok, text });
   const [major, minor] = process.versions.node.split('.').map(Number);
   add('Node.js', major > 20 || (major === 20 && minor >= 11), `${process.version}${major < 20 ? '. Version 20.11 or later is needed' : ''}`);
@@ -15,10 +15,12 @@ export async function doctor(ctx, { repair = false } = {}) {
   add('Claude Code session', process.env.CLAUDE_CODE_SESSION_ID ? true : null, process.env.CLAUDE_CODE_SESSION_ID ? 'Commands run inside a session' : 'This command runs outside a Claude Code session');
   if (!ctx) { add('Project', null, 'This folder is not set up. Use /devpilot:start or /devpilot:init'); return out; }
   try { void ctx.config; add('Configuration', true, 'valid'); } catch (e) { add('Configuration', false, e.message); return out; }
+  if (restore) ctx.store.restoreFromSnapshot();
   let s; try { s = ctx.store.verify(); } catch (e) { s = { ok: false, problems: [e.message], entries: 0 }; }
   if (!s.ok && repair && s.problems.every((p) => /snapshot|cut off/.test(p))) { ctx.store.rebuildSnapshot(); ctx.store.transact((d, emit) => emit('state.repaired', { summary: 'The snapshot was rebuilt from the journal' })); s = ctx.store.verify(); }
   add('Saved state', s.ok, s.ok ? `${s.entries} entries, all intact` : `${s.problems.join('; ')}${s.problems.every((p) => /snapshot|cut off/.test(p)) ? '. Repair with: devpilot doctor --repair' : ''}`);
-  const d = ctx.state; add('Repository', ctx.git.isRepo() && !!ctx.git.head(), ctx.git.branch() ? `branch ${ctx.git.branch()}` : 'not on a branch');
+  let d; try { d = ctx.state; } catch { return out; }
+  add('Repository', ctx.git.isRepo() && !!ctx.git.head(), ctx.git.branch() ? `branch ${ctx.git.branch()}` : 'not on a branch');
   if (d.meta.branch && ctx.git.branch() !== d.meta.branch.name) add('Branch', false, `Work belongs to "${d.meta.branch.name}". Switch back, or commits wait`);
   const seen = d.meta.activation?.checkedAt; add('Activation', d.meta.activation?.status === 'ACTIVE' ? true : null, d.meta.activation?.status === 'ACTIVE' ? `${d.meta.activation.mode.toLowerCase().replaceAll('_', ' ')}, checked ${seen}` : 'not active. Use /devpilot:activate');
   const observed = Object.values(d.workers).some((w) => w.runtime); add('Hooks', observed ? true : null, observed ? 'Claude Code has reported finished agents' : 'No agent result has arrived through a hook yet. This is confirmed with the first agent');

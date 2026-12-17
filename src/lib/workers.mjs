@@ -3,13 +3,14 @@
 // A ticket is reserved before an agent starts and is the only thing that lets it start. Claude Code's own events then
 // tell the engine that the agent started and finished. Nothing is assumed from an agent's silence.
 import path from 'node:path';
-import { clip, fail, nowIso } from './util.mjs';
+import { clip, fail, nowIso, toPosix, uniq } from './util.mjs';
 import { loadSchema, validate } from './schema.mjs';
 import { PRIORITY, criticalPath, effectiveDeps, filesConflict, leaves } from './plan.mjs';
 import { isVerified, move, readiness, satisfiesDependents } from './lifecycle.mjs';
 import { approvalCheck } from './approvals.mjs';
 import { UNCHECKED, addFinding, findingsOf, isBlocking, readyToVerify, recordReview, reviewScope, setFinding } from './review.mjs';
-import { openWorkspace, takeSnapshot } from './workspace.mjs';
+import { openWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
+import { gitLock } from './commit.mjs';
 import { writePacket } from './packets.mjs';
 import { addBlocker } from './blockers.mjs';
 import { modelFor } from './config.mjs';
@@ -38,7 +39,7 @@ export function capacity(ctx, d) {
 }
 
 /** Tasks that hold files: from assignment until their commit exists. */
-const owners = (d) => leaves(d.items).filter((i) => i.delivery === 'none' && (isVerified(i) || ['assigned', 'in_progress', 'implemented'].includes(i.impl) || (i.impl === 'interrupted' && i.workspace) || i.verification !== 'none'));
+export const owners = (d) => leaves(d.items).filter((i) => i.delivery === 'none' && (isVerified(i) || ['assigned', 'in_progress', 'implemented'].includes(i.impl) || (['interrupted', 'failed'].includes(i.impl) && i.base) || i.verification !== 'none'));
 export function ownershipConflict(d, item) {
   return owners(d).find((o) => o.id !== item.id && isCapability(o) === isCapability(item) && filesConflict(o.files, item.files)) ?? null;
 }
@@ -55,7 +56,7 @@ export function candidates(ctx, d) {
   const rank = (i) => [PRIORITY[i.priority] ?? 2, -(path_.minutes.get(i.id) ?? 0), i.id];
   const sort = (list) => list.sort((a, b) => { const x = rank(a); const y = rank(b); for (let k = 0; k < 3; k++) if (x[k] !== y[k]) return x[k] < y[k] ? -1 : 1; return 0; });
   const open = all.filter((i) => !workerFor(d, i));
-  for (const i of sort(open.filter((x) => x.verification === 'fixing'))) if (!held(i)) out.push({ role: 'fixer', item: i });
+  if (!restricted(d, 'edits')) for (const i of sort(open.filter((x) => x.verification === 'fixing'))) if (!held(i)) out.push({ role: 'fixer', item: i });
   for (const i of sort(open.filter((x) => x.verification === 'review' && !readyToVerify(ctx, d, x)))) if (!held(i)) out.push({ role: 'reviewer', item: i });
   const build = sort(open.filter((x) => readiness(d, x, { approved, deps: effectiveDeps(d.items, x, all) }).ready)); const own = build.filter((x) => !isCapability(x)); const tools = build.filter(isCapability);
   // New tools are only worth making while project work is left, and they never push project work aside: second place at most.
@@ -90,6 +91,7 @@ export function reserve(ctx, d, emit, { role, item = null, stage = null, agent, 
 export function builderObstacle(ctx, d, item) {
   if (ctx.config.team.enabled && !isCapability(item)) {
     const claim = d.meta.team?.claims?.[item.id]; const live = claim && Date.parse(claim.expires) > ctx.now();
+    if (d.meta.team?.doneElsewhere?.[item.id]) return `${d.meta.team.doneElsewhere[item.id]} has finished it. Pull the newest commits`;
     if (live && claim.developer !== ctx.config.team.developer) return `${claim.developer} is working on it`;
     if (!live) return 'not claimed yet';
   }
@@ -103,25 +105,48 @@ export function builderObstacle(ctx, d, item) {
   return res ? `${res} is in use` : null;
 }
 
+/** Choose what starts. `open` prepares the place for a new task and `begin` hands out the ticket. */
+function fill(ctx, d, { open, begin, skip = () => {} }) {
+  let { free, reviewers } = capacity(ctx, d);
+  if (restricted(d, 'agents')) return;
+  for (const { item, role } of candidates(ctx, d)) {
+    if (free <= 0) { skip(item, 'all workers are busy'); continue; }
+    if (role === 'reviewer' && reviewers >= ctx.config.concurrency.reviewers) { skip(item, 'all reviewers are busy'); continue; }
+    if (role === 'builder') {
+      const why = builderObstacle(ctx, d, item) ?? open(item); if (why) { skip(item, why); continue; }
+      move(item, 'impl', 'assigned', '', ctx.now());
+    }
+    if (role === 'reviewer') reviewers++;
+    begin(item, role); free--;
+  }
+}
+
 /** Fill the free capacity. Returns the agents to start. */
 export function dispatch(ctx) {
+  // Making a working copy can take long in a large repository. It happens on a draft first, without holding the state lock.
+  const places = new Map(); const draft = ctx.state; let n = 0;
+  fill(ctx, draft, {
+    open(item) {
+      try { places.set(item.id, { fields: gitLock(ctx, () => openWorkspace(scoped({ ...ctx, state: draft }, item), item)) }); } catch (e) { if (e.name !== 'DevPilotError' || ['LOCKED', 'FENCED', 'NOT_COORDINATOR'].includes(e.code)) throw e; places.set(item.id, { error: e }); return e.message; }
+      Object.assign(item, places.get(item.id).fields); return null;
+    },
+    begin(item, role) { draft.workers[`draft-${++n}`] = { id: `draft-${n}`, role, item: item.id, workstream: item.workstream, status: 'reserved' }; },
+  });
   return ctx.store.transact((d, emit) => {
     ctx.assertCoordinator(d);
-    const started = []; const skipped = []; const cap = capacity(ctx, d); let { free, reviewers } = cap;
-    if (restricted(d, 'agents')) return { started, skipped, capacity: cap };
-    for (const { item, role } of candidates(ctx, d)) {
-      if (free <= 0) { skipped.push({ item: item.id, why: 'all workers are busy' }); continue; }
-      if (role === 'reviewer' && reviewers >= ctx.config.concurrency.reviewers) { skipped.push({ item: item.id, why: 'all reviewers are busy' }); continue; }
-      let scope = null;
-      if (role === 'builder') {
-        const why = builderObstacle(ctx, d, item);
-        if (why) { skipped.push({ item: item.id, why }); continue; }
-        try { Object.assign(item, openWorkspace(scoped({ ...ctx, state: d }, item), item)); } catch (e) { if (e.name !== 'DevPilotError') throw e; addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', title: e.message, source: 'workspace' }); continue; }
-        move(item, 'impl', 'assigned', '', ctx.now());
-      }
-      if (role === 'reviewer') { scope = reviewScope(scoped({ ...ctx, state: d }, item), d, item); reviewers++; }
-      started.push(reserve(ctx, d, emit, { role, item, agent: agentFor(item, role, scope ?? {}), cycle: scope?.cycle ?? null, scope })); free--;
-    }
+    const started = []; const skipped = [];
+    fill(ctx, d, {
+      skip: (item, why) => skipped.push({ item: item.id, why }),
+      open(item) {
+        const p = places.get(item.id); if (!p) return 'its working copy is prepared in the next step';
+        if (p.error) { const b = addBlocker(ctx, d, emit, { item: item.id, kind: p.error.code === 'DIRTY_FILES' ? 'external' : 'technical', title: p.error.message, source: 'workspace' }); if (p.error.details?.files) b.dirty = p.error.details.files; return p.error.message; }
+        Object.assign(item, p.fields); return null;
+      },
+      begin(item, role) {
+        const scope = role === 'reviewer' ? reviewScope(scoped({ ...ctx, state: d }, item), d, item) : null;
+        started.push(reserve(ctx, d, emit, { role, item, agent: agentFor(item, role, scope ?? {}), cycle: scope?.cycle ?? null, scope }));
+      },
+    });
     return { started, skipped, capacity: capacity(ctx, d) };
   });
 }
@@ -146,9 +171,48 @@ export function launchDecision(ctx, { prompt, agentType, toolUseId, parentAgentI
     const bare = String(agentType ?? '').replace(/^devpilot:/, '');
     if (bare !== w.agent) return { allow: false, reason: `${id} is for the agent devpilot:${w.agent}, not ${agentType || 'the default agent'}.` };
     if (w.fence !== (d.meta.coordinator?.fence ?? 0)) return { allow: false, reason: `${id} was issued by an earlier coordinator. Run "devpilot next".` };
+    const same = (t) => String(t ?? '').replace(/<\/?prompt>/g, '').replace(/\s+/g, ' ').trim();
+    if (same(prompt) !== same(w.prompt)) return { allow: false, reason: `The prompt for ${id} was changed. Start the agent with exactly this text:\n${w.prompt}` };
     w.toolUseId = toolUseId ?? 'unknown'; w.lastSeen = nowIso(ctx.now());
     return { allow: true, ticket: id };
   });
+}
+
+/**
+ * Tie an agent to its ticket. Start events carry no ticket, so agents of one type that start in another order than they
+ * were launched are mixed up at first. Claude Code's answer to the launch, the first file an agent touches and the ticket
+ * in its result each settle it.
+ */
+function bind(ctx, d, w, agentId, { exact = false } = {}) {
+  if (w.agentId === agentId) { w.bound = true; return true; }
+  const other = Object.values(d.workers).find((x) => x !== w && x.agentId === agentId && ACTIVE.has(x.status));
+  if (other ? other.agent !== w.agent || other.bound : w.agentId && !exact) return false;
+  const mine = { agentId: w.agentId ?? null, status: w.status, startedAt: w.startedAt ?? null, lastSeen: w.lastSeen };
+  Object.assign(w, other ? { agentId, status: other.status, startedAt: other.startedAt, lastSeen: other.lastSeen } : { agentId, status: 'running', startedAt: w.startedAt ?? nowIso(ctx.now()), lastSeen: nowIso(ctx.now()) }, { bound: true });
+  if (other) Object.assign(other, mine);
+  const item = d.items[w.item]; if (item && w.role === 'builder' && item.impl === 'assigned') move(item, 'impl', 'in_progress', '', ctx.now());
+  return true;
+}
+/** The launch was answered with the ID of the new agent, which is the exact connection. */
+export function agentLaunched(ctx, { toolUseId, agentId }) {
+  const known = (d) => Object.values(d.workers).find((x) => x.toolUseId === toolUseId && ACTIVE.has(x.status)); const now = toolUseId && agentId && known(ctx.state);
+  if (now && !(now.agentId === agentId && now.bound)) ctx.store.transact((d) => { const w = known(d); if (w) bind(ctx, d, w, agentId, { exact: true }); });
+}
+/** The launch itself failed or was refused, so the ticket can be used again at once. */
+export function launchFailed(ctx, toolUseId) {
+  return ctx.store.transact((d, emit) => {
+    const w = Object.values(d.workers).find((x) => x.toolUseId === toolUseId && x.status === 'reserved' && !x.agentId); if (!w) return null;
+    w.launches = (w.launches ?? 0) + 1; if (w.launches >= 3) { finish(ctx, w, 'expired'); release(ctx, d, emit, w, 'the agent could not be started'); } else w.toolUseId = null;
+    return w.id;
+  });
+}
+/** The first file or command of an agent names the working copy or packet of another ticket of the same type: then that one is its own. */
+export function settleAgent(ctx, agentId, text) {
+  const d0 = ctx.state; const w = Object.values(d0.workers).find((x) => x.agentId === agentId && x.status === 'running'); if (!w || w.bound || w.untracked) return w ?? null;
+  const t = String(text).replace(/\\+/g, '/').toLowerCase(); const named = (x) => t.includes(`/packets/${x.id}.`.toLowerCase()) || (x.item && d0.items[x.item]?.workspace && `${t}/`.includes(`/${d0.items[x.item].workspace}/`.toLowerCase()));
+  const hits = activeWorkers(d0).filter((x) => x.agent === w.agent && x.toolUseId && !(x.bound && x !== w) && named(x)); if (hits.length !== 1) return w;
+  ctx.store.transact((d) => { const x = d.workers[hits[0].id]; if (x && ACTIVE.has(x.status)) bind(ctx, d, x, agentId); });
+  return Object.values(ctx.state.workers).find((x) => x.agentId === agentId && x.status === 'running') ?? null;
 }
 
 /** An agent started. The event has no prompt, so it is matched to the oldest launched ticket of that type. */
@@ -200,7 +264,7 @@ function release(ctx, d, emit, w, why) {
     item.lostChecks = (item.lostChecks ?? 0) + 1;
     if (item.lostChecks >= 5) addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', title: `${item.lostChecks} ${w.role}s in a row returned no usable result for ${item.id}`, source: 'worker' });
   }
-  if (w.stage && d.stages[w.stage]?.status === 'running') { d.stages[w.stage].status = 'pending'; d.stages[w.stage].attempts = (d.stages[w.stage].attempts ?? 0) + 1; }
+  if (w.stage && d.stages[w.stage]?.status === 'running' && d.stages[w.stage].worker === w.id) { d.stages[w.stage].status = 'pending'; d.stages[w.stage].attempts = (d.stages[w.stage].attempts ?? 0) + 1; }
   emit('worker.interrupted', { item: w.item, summary: `${w.id}: ${why}` });
 }
 
@@ -208,7 +272,9 @@ export function reapWorkers(ctx, d, emit) {
   const now = ctx.now(); let n = 0;
   for (const w of activeWorkers(d)) {
     const quiet = (now - Date.parse(w.lastSeen)) / 60_000;
-    if (w.status === 'reserved' && quiet > RESERVED_MINUTES) { finish(ctx, w, 'expired'); release(ctx, d, emit, w, 'the agent was never started'); n++; }
+    // Launched, but no agent appeared: the launch was refused or cancelled. The ticket can be used again.
+    if (w.status === 'reserved' && w.toolUseId && quiet > 3 && (w.launches ?? 0) < 2) { Object.assign(w, { toolUseId: null, launches: (w.launches ?? 0) + 1, lastSeen: nowIso(now) }); n++; }
+    else if (w.status === 'reserved' && quiet > RESERVED_MINUTES) { finish(ctx, w, 'expired'); release(ctx, d, emit, w, 'the agent was never started'); n++; }
     else if (w.status === 'running' && quiet > ctx.config.concurrency.timeoutMinutes) { finish(ctx, w, 'interrupted'); w.failed = true; release(ctx, d, emit, w, `no sign of life for ${Math.round(quiet)} minutes`); n++; }
   }
   return n;
@@ -231,12 +297,7 @@ export function completeWorker(ctx, ticket, result, { runtime = false, agentId =
     if (!w) return { accepted: false, reason: `There is no ticket ${ticket}.` };
     if (w.status === 'finished') return { accepted: true, repeated: true, next: w.next };
     if (!ACTIVE.has(w.status)) return { accepted: false, final: true, reason: `${ticket} is ${w.status}. Its work has been handed on.` };
-    if (runtime && w.agentId && agentId && w.agentId !== agentId) {
-      // Agents of the same type can start in a different order than their tickets. The ticket in the result is what counts.
-      const other = Object.values(d.workers).find((x) => x.agentId === agentId && ACTIVE.has(x.status));
-      if (other && other.agent === w.agent) { other.agentId = w.agentId; w.agentId = agentId; } else return { accepted: false, reason: `${ticket} belongs to a different agent.` };
-    }
-    if (agentId) w.agentId = agentId;
+    if (agentId && !bind(ctx, d, w, agentId)) return { accepted: false, reason: `${ticket} belongs to a different agent.` };
     const c = scoped({ ...ctx, state: d }, d.items[w.item]);
     let next;
     try {
@@ -274,6 +335,12 @@ export function workerLost(ctx, agentId, why) {
   });
 }
 
+/** The files an agent says it changed, as paths inside its working folder. Only used to notice files that Git ignores. */
+function named(ctx, item, result) {
+  const dir = taskDir(ctx, item);
+  return (result.files ?? []).map((f) => toPosix(path.relative(dir, path.resolve(dir, String(f))))).filter((f) => f && !f.startsWith('..') && !path.isAbsolute(f)).slice(0, 300);
+}
+
 function recordWork(ctx, d, emit, item, w, result) {
   const errors = validate(loadSchema('work-result'), result);
   if (errors.length) fail('BAD_RESULT', `The result is not valid:\n- ${errors.join('\n- ')}`);
@@ -292,6 +359,7 @@ function recordWork(ctx, d, emit, item, w, result) {
       if (bad.length) fail('UNSAFE_CAPABILITY', `This cannot be accepted yet:\n- ${bad.join('\n- ')}`);
     }
     if (result.status === 'partial') fail('PARTIAL', 'The work is only partly done. Finish it, or report it as blocked with the reason.');
+    item.reported = named(ctx, item, result);
     const snap = takeSnapshot(ctx, d, item, `built by ${w.id}`);
     acceptOutside(ctx, d, emit, item, snap);
     if (item.impl === 'assigned') move(item, 'impl', 'in_progress', '', at);
@@ -305,6 +373,7 @@ function recordWork(ctx, d, emit, item, w, result) {
   const unknown = open.filter((f) => !reported.has(f.id));
   if (unknown.length) fail('INCOMPLETE_FIX', `Report on every open finding. Missing: ${unknown.map((f) => f.id).join(', ')}.`);
   const before = d.snapshots[item.snapshot];
+  item.reported = uniq([...(item.reported ?? []), ...named(ctx, item, result)]).slice(-300);
   const snap = takeSnapshot(ctx, d, item, `fixed by ${w.id}`);
   const changed = snap.tree !== before.tree;
   acceptOutside(ctx, d, emit, item, snap);
@@ -352,12 +421,13 @@ export function escalate(ctx, d, emit, item, { reason, findings = [] }) {
 /** Turn test results into the next step. Failures become findings with stable IDs, and passing runs close them. */
 export function recordTests(ctx, itemId, selection, results) {
   return ctx.store.transact((d, emit) => {
-    const item = d.items[itemId]; const at = nowIso(ctx.now());
+    ctx.assertCoordinator(d); const item = d.items[itemId]; const at = nowIso(ctx.now());
     if (item.verification !== 'testing') return { next: null };
     const bad = results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status));
     const problems = [
       ...bad.map((r) => ({ key: `test:${r.unit}`, severity: 'high', title: `${r.unit}: ${r.note ?? 'the check fails'}`, expected: 'The check passes', actual: r.note ?? `The check ended with status ${r.status}`, evidence: `${r.evidence}: .devpilot/evidence/${r.evidence}.log`, tests: [r.unit] })),
       ...selection.missing.map((m) => ({ key: `missing:${m}`, severity: 'high', title: `Required test ${m} does not exist`, expected: `${m} exists and passes`, actual: 'No such test was found', evidence: 'Test discovery' })),
+      ...(selection.ignored ?? []).map((f) => ({ key: `ignored:${f}`, severity: 'high', title: `${f} is left out by an ignore rule`, expected: 'Every file the task needs is part of the commit', actual: 'Git ignores it, so it would be missing for everybody else', correction: 'Move it to a place that is not ignored, or add an exception to .gitignore. Delete it if it is not needed', evidence: 'git ls-files --ignored' })),
       ...(!selection.selected.length && item.role !== 'documentation' && d.snapshots[item.snapshot].files.length ? [{ key: 'uncovered', severity: 'high', title: 'No test or check covers this change', expected: 'At least one automated check exercises the change', actual: 'Impact analysis found none', evidence: 'Test selection' }] : []),
     ];
     const mine = findingsOf(d, item).filter((f) => f.source === 'test');

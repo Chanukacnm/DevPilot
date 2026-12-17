@@ -53,7 +53,7 @@ export function saveConfig(root, raw) {
 /** The settings a user approves together with the scope. A change here makes the approval out of date. */
 export function policyFingerprint(c) {
   const { pollSeconds, backoffSeconds, retries, simulatedStore, ...delivery } = c.delivery;
-  return hashOf({ mode: c.mode, review: c.review, workspace: c.workspace.strategy, maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests: c.tests, team: c.team.enabled, capabilities: c.capabilities });
+  return hashOf({ mode: c.mode, review: c.review, workspace: c.workspace.strategy, maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests: c.tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities });
 }
 
 export const modelFor = (config, role) => config.models[role] ?? null;

@@ -4,11 +4,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Git } from './git.mjs';
+import { fileURLToPath } from 'node:url';
 import { policyFingerprint } from './config.mjs';
 
 export const CAPABILITY_DIR = '.devpilot/capabilities';
 const IDENTITY = { name: 'DevPilot Flow', email: 'capabilities@devpilot.invalid' };
-const TESTS = { discover: [{ pattern: '**/*.test.mjs', command: ['node', '--test', '{file}'], kind: 'test', timeoutSeconds: 120, resources: [], deterministic: true }], units: [], mappings: [], environment: [], deliveryScope: 'affected' };
+// Tests of generated capabilities run before anybody has reviewed them, so they run in the sandbox as well.
+const SANDBOX = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sandbox.mjs');
+const TESTS = { discover: [{ pattern: '**/*.test.mjs', command: ['node', SANDBOX, '{file}'], kind: 'test', timeoutSeconds: 120, resources: [], deterministic: true }], units: [], mappings: [], environment: [], deliveryScope: 'affected' };
 
 export const isCapability = (item) => item?.space === 'capabilities';
 /** Tasks that count as project work. Capability tasks are tools for the work, not part of the scope. */

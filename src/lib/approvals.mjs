@@ -8,7 +8,7 @@ import { isCapability, projectWork } from './spaces.mjs';
 const ID = 'A-\\d{1,6}';
 
 export function requestApproval(ctx, d, emit, { kind, title, details = [], binding, items = null, decision = null, item = null }) {
-  const same = Object.values(d.approvals).find((a) => a.status === 'pending' && a.kind === kind && a.item === item && a.decision === decision && (kind !== 'gate' || a.title === title));
+  const same = Object.values(d.approvals).find((a) => a.status === 'pending' && a.kind === kind && a.item === item && a.decision === decision && (!['gate', 'plugin'].includes(kind) || a.title === title));
   if (same && same.binding === binding) return same;
   if (same) { same.status = 'superseded'; same.closedAt = nowIso(ctx.now()); }
   const n = (d.meta.approvalSeq ?? 0) + 1;
@@ -26,7 +26,9 @@ export function requestScopeApproval(ctx, d, emit) {
   const c = ctx.config; const work = projectWork(leaves(d.items));
   const items = Object.fromEntries(all.map((i) => [i.id, i.scope]));
   const documents = Object.fromEntries(Object.values(d.stages).filter((s) => s.document && s.hash).map((s) => [s.document, s.hash]));
-  const policy = policyFingerprint(c);
+  const policy = policyFingerprint(c); const binding = hashOf({ items, policy, documents });
+  // What the user turned down is not asked again. It is asked when the plan or the policies are different.
+  const no = Object.values(d.approvals).filter((a) => a.kind === 'scope').at(-1); if (no?.status === 'rejected' && no.binding === binding) return null;
   const details = [
     `Scope: ${work.length} task(s) in ${all.filter((i) => i.kind === 'epic').length} epic(s)${work.some((w) => w.deferred) ? `, ${work.filter((w) => w.deferred).length} deferred` : ''}`,
     ...(c.deferred.length ? [`Left for later: ${c.deferred.join(', ')}`] : []),
@@ -39,7 +41,7 @@ export function requestScopeApproval(ctx, d, emit) {
     `Own skills and agents: ${c.capabilities.enabled ? `created, reviewed and tested automatically for repeated work, at most ${c.capabilities.maxActive}. They stay in this project` : 'off'}`,
     `Pull requests: ${c.delivery.authorized && c.delivery.provider !== 'none' ? `created automatically (${c.delivery.provider}) for ${c.delivery.routes.map((r) => `${r.source || 'the working branch'} → ${r.target}`).join(', ')}. People approve and merge them` : 'off. Verified commits stay local'}`,
   ];
-  return requestApproval(ctx, d, emit, { kind: 'scope', title: 'Approve the project scope and execution policies', details, binding: hashOf({ items, policy, documents }), items: { scope: items, policy, documents } });
+  return requestApproval(ctx, d, emit, { kind: 'scope', title: 'Approve the project scope and execution policies', details, binding, items: { scope: items, policy, documents } });
 }
 
 export function resolveApproval(ctx, d, emit, id, answer, { source, session = null, text = '', note = '' }) {
@@ -49,20 +51,35 @@ export function resolveApproval(ctx, d, emit, id, answer, { source, session = nu
   if (!['user-prompt', 'user-question'].includes(source)) fail('NOT_USER_INPUT', 'Only the user can answer an approval request. Type "approve <id>" in the chat.');
   a.status = answer;
   a.closedAt = nowIso(ctx.now());
-  a.evidence = { source, session, text: clip(text, 300), hash: sha256(text) };
+  a.note = clip(note, 1000); a.evidence = { source, session, text: clip(text, 300), hash: sha256(text) };
   emit(`approval.${answer}`, { summary: `${a.id} ${answer}: ${a.title}` });
   if (a.kind === 'decision' && a.decision && d.decisions[a.decision]) {
     const q = d.decisions[a.decision];
-    q.status = answer === 'approved' ? 'approved' : 'rejected';
+    q.status = answer === 'approved' || note ? 'approved' : 'rejected'; // "reject A-1 use our own server" is an answer too
     q.answer = answer === 'approved' ? note || q.recommended || 'approved' : note || null;
     q.approval = a.id; q.answeredAt = a.closedAt;
   }
   return { changed: true, approval: a };
 }
 
+/** Words after the ID are the answer to a question. For anything else they could be a condition or a doubt, so nothing is recorded. */
+export function unclear(a, note) {
+  const rest = String(note ?? '').replace(/^[\s.!,]*(?:please|thanks|thank you|ok(?:ay)?)?[\s.!]*$/i, ''); if (!rest) return null;
+  if (a?.kind !== 'decision') return `${a?.id ?? 'It'} can only be approved or rejected as it is. The message says more ("${clip(rest, 80)}"), so nothing was recorded`;
+  return /\?\s*$|^\?|\b(?:not yet|wait|have not decided|haven't decided|not sure)\b/i.test(rest) ? `The answer to ${a.id} is not clear ("${clip(rest, 80)}"), so nothing was recorded` : null;
+}
+
+/**
+ * What the user typed. The VS Code extension can put the open file or the selection in front of it. Everything up to the
+ * last closing mark is left out, so text inside a file can never pass as typed text.
+ */
+export const typed = (prompt) => { let t = String(prompt ?? '').trim(); for (let m; (m = /^<(ide_[a-z_]+)>[\s\S]*<\/\1>\s*/.exec(t));) t = t.slice(m[0].length); return t.trim(); };
+/** Does this text contain an answer to a request? Used to keep Claude from sending one as if the user had typed it. */
+export const looksLikeAnswer = (text) => /\b(?:approve|reject)\s+A-\d/i.test(String(text ?? ''));
+
 /** Read an answer out of something the user typed. Only a message that starts with the answer counts. */
 export function parseAnswer(prompt) {
-  const text = String(prompt ?? '').trim();
+  const text = typed(prompt);
   const m = new RegExp(`^(?:/devpilot:)?(approve|reject)\\s+(${ID}(?:(?:\\s*,\\s*|\\s+and\\s+|\\s+)${ID})*)\\b[\\s:,.-]*([\\s\\S]{0,1000})$`, 'i').exec(text);
   return m ? { answer: m[1].toLowerCase() === 'approve' ? 'approved' : 'rejected', ids: m[2].toUpperCase().match(/A-\d+/g), note: m[3].trim() } : null;
 }

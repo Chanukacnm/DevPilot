@@ -33,7 +33,7 @@ function publish(ctx, tip, mine) {
     return ctx.git.text(['write-tree'], { env });
   });
   const commit = ctx.git.commitTree(tree, tip ? [tip] : [], `Update ${mine.developer}\n`, ID);
-  return ctx.git.run(['push', '--quiet', ctx.config.team.remote, `${commit}:refs/heads/${ctx.config.team.branch}`], { ok: true, timeout: 60_000 }).code === 0;
+  return ctx.git.run(['push', '--quiet', '--no-follow-tags', ctx.config.team.remote, `${commit}:refs/heads/${ctx.config.team.branch}`], { ok: true, timeout: 60_000 }).code === 0;
 }
 
 /** Read what others hold, claim what this session wants next, and publish it. Tasks are started only after this succeeds. */
@@ -46,7 +46,8 @@ export async function syncTeam(ctx, { release = false } = {}) {
     const used = others.reduce((s, p) => s + p.workers, 0); const shared = ctx.config.team.sharedLimit;
     const busy = projectWork(leaves(d.items)).filter((x) => !isVerified(x) && ['assigned', 'in_progress', 'implemented', 'interrupted'].includes(x.impl)).map((x) => x.id);
     const room = Math.max(0, Math.min(ctx.config.concurrency.maxWorkers, shared ? shared - used : Infinity) - activeWorkers(d).length); // never hold more than can start
-    const want = release ? [] : candidates(ctx, d).filter((c) => c.role === 'builder' && !isCapability(c.item) && !claims[c.item.id]).map((c) => c.item.id).slice(0, room);
+    const elsewhere = new Set(people.filter((p) => p.developer !== me).flatMap((p) => Object.keys(p.done))); // finished by somebody else: pulled, never built again
+    const want = release ? [] : candidates(ctx, d).filter((c) => c.role === 'builder' && !isCapability(c.item) && !claims[c.item.id] && !elsewhere.has(c.item.id)).map((c) => c.item.id).slice(0, room);
     const lost = busy.filter((id) => claims[id]);
     const expires = nowIso(release ? now : now + lease); const items = Object.fromEntries((release ? [] : [...busy.filter((id) => !claims[id]), ...want]).map((id) => [id, nowIso(now)]));
     const done = Object.fromEntries(projectWork(leaves(d.items)).filter((x) => isVerified(x) && x.commit).map((x) => [x.id, x.commit]));

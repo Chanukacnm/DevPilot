@@ -2,22 +2,23 @@
 // committing, delivering and choosing what starts next. advance() is quick and runs in the coordinator's turn.
 // run() does the slow parts in one background process and ends as soon as the coordinator has something to start.
 import fs from 'node:fs';
-import { DevPilotError, fail, hashOf, nowIso } from './util.mjs';
+import path from 'node:path';
+import { DevPilotError, fail, hashOf, nowIso, readJson } from './util.mjs';
 import { leaves } from './plan.mjs';
-import { isVerified, move } from './lifecycle.mjs';
-import { addFinding, readyToVerify, verificationProblems } from './review.mjs';
+import { heldBy, isVerified, move, openGates } from './lifecycle.mjs';
+import { UNCHECKED, addFinding, findingsOf, openBlocking, readyToVerify, verificationProblems } from './review.mjs';
 import { runChecks, taskSelection } from './testing.mjs';
-import { commitTask, findUnexpectedCommits, rebaseOntoHead } from './commit.mjs';
-import { takeSnapshot, taskDir } from './workspace.mjs';
-import { addBlocker, applyDecision, clearGate, openBlockers, pruneBlockers } from './blockers.mjs';
-import { approvalCheck, requestApproval } from './approvals.mjs';
-import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, dispatch, reapWorkers, recordTests } from './workers.mjs';
+import { commitTask, findUnexpectedCommits, gitLock, rebaseOntoHead } from './commit.mjs';
+import { restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
+import { addBlocker, applyDecision, askAboutGates, clearGate, openBlockers, openDecidedGates, pruneBlockers } from './blockers.mjs';
+import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
+import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator } from './context.mjs';
-import { afterPlanning, dispatchStage, importConfigured, nextStage } from './bootstrap.mjs';
+import { afterPlanning, applyRejectedScope, applyStage, dispatchStage, importConfigured, nextStage } from './bootstrap.mjs';
 import { restricted } from './activation.mjs';
 import { isCapability, scoped } from './spaces.mjs';
-import { deliveryDue, deliverOnce } from './delivery.mjs';
-import { syncTeam } from './team.mjs';
+import { checkCombined, deliveryDue, deliverOnce } from './delivery.mjs';
+import { adoptFinished, syncTeam } from './team.mjs';
 import { reconcileCapabilities } from './capabilities.mjs';
 import { writeDocuments } from './documents.mjs';
 import { runnerAlive } from './report.mjs';
@@ -32,6 +33,8 @@ function applyAnswers(ctx, d, emit) {
     a.applied = nowIso(ctx.now());
     if (a.kind === 'decision') applyDecision(ctx, d, emit, a.decision);
     if (a.kind === 'gate' && a.status === 'approved') { try { clearGate(ctx, d, emit, a.gate, { approval: a.id, evidence: `Approved by the user in ${a.id}` }); } catch (e) { a.problem = e.message; } }
+    if (a.kind === 'scope' && a.status === 'rejected') applyRejectedScope(ctx, d, emit, a);
+    if (a.kind === 'commit-task' && d.items[a.item]) d.items[a.item].commitAnswer = { status: a.status, snapshot: a.binding };
     if (a.kind === 'commit' && d.commits[a.decision]) d.commits[a.decision].status = a.status === 'approved' ? 'accepted' : 'excluded';
     if (a.kind === 'amend' && a.status === 'approved' && d.prs[a.item]) d.prs[a.item].amend = a.items;
   }
@@ -46,19 +49,73 @@ function askAboutCommits(ctx, d, emit) {
   }
 }
 
+/** When commits are not made automatically, each verified task asks for its commit. A commit the user made is recognized. */
+function askToCommit(ctx, d, emit) {
+  if (ctx.config.commits.auto || ctx.config.mode === 'advisory') return;
+  for (const i of leaves(d.items)) {
+    if (!isVerified(i) || i.delivery !== 'none' || isCapability(i) || i.commitAnswer?.snapshot === i.snapshot) continue;
+    const snap = d.snapshots[i.snapshot]; if (!snap) continue;
+    const sha = snap.files.length && snap.base !== ctx.git.head() && !ctx.git.changedBetween(snap.commit, ctx.git.head(), snap.files).length ? ctx.git.text(['log', '-n', '1', '--format=%H', 'HEAD', '--', snap.files[0]]) : null;
+    if (sha) { move(i, 'delivery', 'committed', `by the user: ${sha.slice(0, 10)}`, ctx.now()); i.commit = sha; d.commits[sha] = { ...d.commits[sha], sha, item: i.id, snapshot: snap.id, files: snap.files, status: 'verified', at: nowIso(ctx.now()), n: d.commits[sha]?.n ?? Object.keys(d.commits).length + 1 }; emit('commit.adopted', { item: i.id, summary: `${i.id} was committed by the user as ${sha.slice(0, 10)}` }); continue; }
+    requestApproval(ctx, d, emit, { kind: 'commit-task', title: `Commit ${i.id}: ${i.title}`, item: i.id, binding: i.snapshot, details: [`Reviewed ${i.cycle} times. Files: ${snap.files.slice(0, 12).join(', ')}${snap.files.length > 12 ? ` and ${snap.files.length - 12} more` : ''}`, 'Tasks that build on it wait for this commit'] });
+  }
+}
+
+/** Small repairs, so that no task stays in a state that nobody works on. */
+function heal(ctx, d, emit) {
+  for (const b of openBlockers(d)) if (b.dirty) { const now = new Set(ctx.git.dirty().map((x) => x.file)); if (!b.dirty.some((f) => now.has(f))) resolveQuietly(ctx, d, emit, b, 'The files have no uncommitted changes any more'); }
+  // Sent back for fixing, but there is nothing to fix: look again instead of starting one fixer after another.
+  for (const i of leaves(d.items)) if (i.verification === 'fixing' && !openBlocking(ctx, d, i).length && !activeWorkers(d).some((w) => w.item === i.id)) move(i, 'verification', findingsOf(d, i).some((f) => UNCHECKED.has(f.status)) ? 'review' : 'testing', 'no open finding is left', ctx.now());
+}
+function resolveQuietly(ctx, d, emit, b, why) {
+  Object.assign(b, { status: 'resolved', resolution: why, closedAt: nowIso(ctx.now()) }); const i = d.items[b.item]; if (i?.hold?.blocker === b.id) i.hold = null;
+  emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` });
+}
+
+/**
+ * Results that a hook could not hand over, because the state was locked too long or something failed. They were kept in a
+ * file, so that the work of the agent is not lost and its ticket does not stay open.
+ */
+export function applyInbox(ctx) {
+  const dir = path.join(ctx.root, '.devpilot', 'inbox'); let n = 0; let files = []; try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return 0; }
+  for (const f of files) {
+    const file = path.join(dir, f); let e = null; try { e = readJson(file, null); } catch { /* damaged */ }
+    if (e && alive(e.pid)) continue; // its hook is still working on it
+    if (e?.agentId) {
+      const result = parseResult(e.text); let why = 'its result could not be read';
+      try { const r = result ? completeWorker(ctx, result.ticket, result, { runtime: true, agentId: e.agentId, applyStage }) : null; why = r?.accepted || r?.final ? null : r?.reason ?? why; } catch (x) { if (x.code === 'LOCKED') return n; why = x.message; }
+      if (why) workerLost(ctx, e.agentId, why);
+    }
+    fs.rmSync(file, { force: true }); n++;
+  }
+  return n;
+}
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+/** One task's problem stops that task. Only losing the project, the lease or the state lock stops everything. */
+function contained(ctx, id, source, e) {
+  if (!(e instanceof DevPilotError) || ['FENCED', 'NOT_COORDINATOR', 'LOCKED', 'JOURNAL_CORRUPT', 'BAD_CONFIG', 'NOT_INITIALISED'].includes(e.code)) throw e;
+  ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, { item: id, kind: 'technical', title: e.message, source }));
+}
+/** A deleted working copy is made again from the last recorded content. */
+function ensureWorkspace(ctx, item) {
+  if (restoreWorkspace(ctx, item)) ctx.store.transact((d, emit) => emit('workspace.restored', { item: item.id, summary: `The working copy of ${item.id} was missing. It was made again from ${item.snapshot}` }));
+}
+
 /** Bring the state in line with reality. Cheap, idempotent and safe to run at any time. */
 export function reconcile(ctx) {
   return ctx.store.transact((d, emit) => {
     ctx.assertCoordinator(d);
     d.meta.branch ??= { name: ctx.git.branch(), baseline: ctx.git.head(), lastSeen: ctx.git.head(), hold: null };
     d.meta.branch.name ??= ctx.git.branch();
-    reapWorkers(ctx, d, emit); applyAnswers(ctx, d, emit); pruneBlockers(ctx, d, emit);
+    reapWorkers(ctx, d, emit); applyAnswers(ctx, d, emit); openDecidedGates(ctx, d); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
     importConfigured(ctx, d, emit);
-    findUnexpectedCommits(ctx, d, emit); askAboutCommits(ctx, d, emit);
+    findUnexpectedCommits(ctx, d, emit); askAboutCommits(ctx, d, emit); askToCommit(ctx, d, emit);
+    if (ctx.config.mode !== 'advisory') askAboutGates(ctx, d, emit);
     reconcileCapabilities({ ...ctx, state: d }, d, emit);
     if (ctx.config.mode === 'strict') {
       const ok = approvalCheck(ctx, d); const asked = Object.values(d.approvals).filter((a) => a.kind === 'task' && a.status === 'pending').length;
-      for (const i of leaves(d.items).filter((x) => x.impl === 'proposed' && !isCapability(x) && !ok(x)).slice(0, Math.max(0, 10 - asked))) if (!Object.values(d.approvals).some((a) => a.kind === 'task' && a.item === i.id && a.binding === i.scope)) requestApproval(ctx, d, emit, { kind: 'task', title: `Implement ${i.id}: ${i.title}`, item: i.id, binding: i.scope, details: i.acceptance.map((x) => `${x.id}: ${x.text}`) });
+      for (const i of leaves(d.items).filter((x) => !isVerified(x) && x.hold?.kind !== 'deferred' && !isCapability(x) && !ok(x)).slice(0, Math.max(0, 10 - asked))) if (!Object.values(d.approvals).some((a) => a.kind === 'task' && a.item === i.id && a.binding === i.scope)) requestApproval(ctx, d, emit, { kind: 'task', title: `Implement ${i.id}: ${i.title}`, item: i.id, binding: i.scope, details: i.acceptance.map((x) => `${x.id}: ${x.text}`) });
     }
     const mark = progressMark(d); if (d.meta.progressMark !== mark) { d.meta.progressMark = mark; d.meta.lastProgress = nowIso(ctx.now()); }
   });
@@ -74,8 +131,9 @@ export const progressMark = (d) => hashOf([
 export function settle(ctx) {
   let n = 0;
   for (const it of leaves(ctx.state.items)) {
-    if (it.hold || !readyToVerify(ctx, ctx.state, it)) continue;
-    const s = scoped(ctx, it); const problems = verificationProblems(s, ctx.state, it); const codes = new Set(problems.map((p) => p.code));
+    if (heldBy(ctx.state, it) || !readyToVerify(ctx, ctx.state, it)) continue;
+    let s; let problems; try { s = scoped(ctx, it); ensureWorkspace(s, it); problems = verificationProblems(s, ctx.state, it); } catch (e) { contained(ctx, it.id, 'verification', e); continue; }
+    const codes = new Set(problems.map((p) => p.code));
     if (codes.has('APPROVAL') && codes.size === 1) continue; // continues when the changed scope is approved
     ctx.store.transact((d, emit) => {
       ctx.assertCoordinator(d); const item = d.items[it.id];
@@ -83,7 +141,7 @@ export function settle(ctx) {
       if (!problems.length) { move(item, 'verification', 'verified', '', ctx.now()); emit('task.verified', { item: item.id, summary: `${item.id} is verified after ${item.cycle} reviews` }); n++; return; }
       if (codes.has('CHANGED')) { takeSnapshot(scoped({ ...ctx, state: d }, item), d, item, 'changed after review'); move(item, 'verification', 'testing', 'the files changed after the last review', ctx.now()); return; }
       if (codes.size === 1 && codes.has('TESTS') && (item.retests ?? 0) < 3) { item.retests = (item.retests ?? 0) + 1; move(item, 'verification', 'testing', 'a check needs a current result', ctx.now()); return; }
-      addBlocker(ctx, d, emit, { item: item.id, kind: codes.has('SECRETS') ? 'security' : 'technical', title: `${item.id} cannot be verified: ${problems[0].text}`, evidence: problems.map((p) => p.text).join('\n'), source: 'verification' });
+      addBlocker(ctx, d, emit, { item: item.id, kind: codes.has('SECRETS') ? 'security' : 'technical', title: `${item.id} cannot be verified: ${problems[0].text}`, evidence: problems.map((p) => p.text).join('\n'), source: 'verification', codes: [...codes] });
     });
   }
   return n;
@@ -91,38 +149,72 @@ export function settle(ctx) {
 
 /** Commit every verified task. A task that conflicts with newer commits goes back to a fixer with the conflict marked. */
 export function commitVerified(ctx) {
-  const made = [];
-  if (!ctx.config.commits.auto || restricted(ctx.state, 'commits')) return made;
-  for (const it of leaves(ctx.state.items).filter((i) => isVerified(i) && i.delivery === 'none').sort((a, b) => (a.history.at(-1).at < b.history.at(-1).at ? -1 : 1))) {
-    const s = scoped(ctx, it);
+  const made = []; if (restricted(ctx.state, 'commits')) return made;
+  for (const it of leaves(ctx.state.items).filter((i) => i.moving)) { try { moveOntoHead(ctx, it.id); } catch (e) { contained(ctx, it.id, 'commit', e); } } // an earlier run was interrupted here
+  const may = (i) => ctx.config.commits.auto || isCapability(i) || (i.commitAnswer?.status === 'approved' && i.commitAnswer.snapshot === i.snapshot);
+  for (const it of leaves(ctx.state.items).filter((i) => isVerified(i) && i.delivery === 'none' && may(i) && !heldBy(ctx.state, i)).sort((a, b) => (a.history.at(-1).at < b.history.at(-1).at ? -1 : 1))) {
     try {
-      const sha = commitTask(s, it.id); if (sha) made.push({ item: it.id, sha });
-      ctx.store.transact((d, emit) => { for (const b of openBlockers(d)) if (b.source === 'commit' && b.item === it.id) { b.status = 'resolved'; b.resolution = 'Committed'; b.closedAt = nowIso(ctx.now()); emit('blocker.resolved', { item: it.id, summary: `${b.id} no longer applies` }); } });
+      const sha = commitTask(scoped(ctx, it), it.id); if (sha) made.push({ item: it.id, sha });
+      if (openBlockers(ctx.state).some((b) => b.source === 'commit' && b.item === it.id)) ctx.store.transact((d, emit) => { for (const b of openBlockers(d)) if (b.source === 'commit' && b.item === it.id) resolveQuietly(ctx, d, emit, b, 'Committed'); });
     } catch (e) {
       if (!(e instanceof DevPilotError)) throw e;
-      if (['FENCED', 'NOT_COORDINATOR'].includes(e.code)) throw e;
-      if (e.code === 'CONFLICT') {
-        const moved = rebaseOntoHead(s, it, e.details);
-        ctx.store.transact((d, emit) => {
-          const item = d.items[it.id]; item.base = moved.base; item.conflictPatch = moved.patch; move(item, 'verification', 'testing', 'conflict with newer commits', ctx.now());
-          takeSnapshot(scoped({ ...ctx, state: d }, item), d, item, 'moved onto newer commits, with conflicts');
-          addFinding(ctx, d, emit, item, { severity: 'high', source: 'engine', category: 'conflict', title: `Conflict with newer commits in ${moved.files.join(', ')}`, expected: 'Both changes work together and no conflict markers remain', actual: 'The same lines were changed by another task', evidence: `Earlier version: ${moved.patch}`, file: moved.files[0] });
-          move(item, 'verification', 'fixing', 'conflict', ctx.now());
-        });
+      if (e.code === 'CONFLICT') { try { moveOntoHead(ctx, it.id, e.details); } catch (x) { contained(ctx, it.id, 'commit', x); } continue; }
+      // A commit hook that formats files is normal. What it made is reviewed like any other change, and then committed.
+      if (e.code === 'NOT_VERIFIED' || (e.code === 'COMMIT_MISMATCH' && (it.hookRounds ?? 0) < 2)) {
+        const why = e.code === 'NOT_VERIFIED' ? 'changed before commit' : 'changed by a commit hook';
+        ctx.store.transact((d) => { const item = d.items[it.id]; if (!isVerified(item)) return; takeSnapshot(scoped({ ...ctx, state: d }, item), d, item, why); if (e.code === 'COMMIT_MISMATCH') item.hookRounds = (item.hookRounds ?? 0) + 1; move(item, 'verification', 'testing', why, ctx.now()); });
         continue;
       }
-      if (e.code === 'NOT_VERIFIED') { ctx.store.transact((d) => { const item = d.items[it.id]; if (isVerified(item)) { const t = takeSnapshot(scoped({ ...ctx, state: d }, item), d, item, 'changed before commit'); move(item, 'verification', 'testing', t.id, ctx.now()); } }); continue; }
-      ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, { item: it.id, kind: ['SECRETS', 'IDENTITY'].includes(e.code) ? 'security' : 'technical', title: e.message, source: 'commit' }));
+      if (['SECRETS', 'IDENTITY'].includes(e.code)) ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, { item: it.id, kind: 'security', title: e.message, source: 'commit' })); else contained(ctx, it.id, 'commit', e);
     }
   }
   return made;
 }
 
-export const pendingTests = (d) => leaves(d.items).filter((i) => i.verification === 'testing' && !i.hold);
+/** Move a task onto the newest commit. The intention is saved first, so an interruption is finished and not repeated. */
+function moveOntoHead(ctx, id, to = null) {
+  gitLock(ctx, () => {
+    const it = ctx.state.items[id]; const s = scoped(ctx, it);
+    if (!it.moving) {
+      if (!to || !isVerified(it) || it.delivery !== 'none' || s.git.head() !== to.head) return; // somebody else was faster: look again in the next pass
+      ctx.store.transact((d) => { ctx.assertCoordinator(d); d.items[id].moving = to; });
+    }
+    const moved = rebaseOntoHead(s, it, it.moving ?? to);
+    ctx.store.transact((d, emit) => {
+      ctx.assertCoordinator(d); const item = d.items[id]; item.base = moved.base; item.conflictPatch = moved.patch; item.moving = null; if (!isVerified(item)) return;
+      move(item, 'verification', 'testing', 'conflict with newer commits', ctx.now());
+      takeSnapshot(scoped({ ...ctx, state: d }, item), d, item, 'moved onto newer commits, with conflicts');
+      addFinding(ctx, d, emit, item, { severity: 'high', source: 'engine', category: 'conflict', title: `Conflict with newer commits in ${moved.files.join(', ')}`, expected: 'Both changes work together and no conflict markers remain', actual: 'The same lines were changed by another task', evidence: `Earlier version: ${moved.patch}`, file: moved.files[0] });
+      move(item, 'verification', 'fixing', 'conflict', ctx.now());
+    });
+  });
+}
+
+/** Commits that were combined with newer ones: each task was right alone, so the branch is checked once with both. */
+const toCombine = (d) => leaves(d.items).filter((i) => i.combined && i.commit && !isCapability(i));
+const brokenBranch = (ctx, d) => openBlockers(d).filter((b) => b.source === 'combined' && b.head !== ctx.git.head());
+export async function checkBranch(ctx) {
+  const d0 = ctx.state; const list = toCombine(d0); const open = brokenBranch(ctx, d0); if (!list.length && !open.length) return false;
+  const head = ctx.git.head(); const from = [...list.map((i) => d0.snapshots[i.snapshot].base), ...open.map((b) => b.base)].reduce((a, b) => (ctx.git.isAncestor(a, b) ? a : b));
+  let r; try { r = await checkCombined(ctx, { base: from, head, purpose: 'branch', scope: 'affected' }); } catch (e) { contained(ctx, (list.at(-1) ?? { id: open[0].item }).id, 'combined', e); r = null; }
+  ctx.store.transact((d, emit) => {
+    ctx.assertCoordinator(d); for (const i of list) d.items[i.id].combined = null; if (!r) { for (const b of open) d.blockers[b.id].head = head; return; }
+    if (!r.failed.length) { for (const b of open) resolveQuietly(ctx, d, emit, d.blockers[b.id], 'The checks pass on the branch now'); return; }
+    const names = r.failed.map((f) => f.unit).slice(0, 5).join(', '); const b = open.length ? d.blockers[open[0].id] : addBlocker(ctx, d, emit, { item: list.at(-1).id, kind: 'technical', title: `The tasks work alone, but together these checks fail on the branch: ${names}`, evidence: r.failed.map((f) => `${f.unit}: .devpilot/evidence/${f.evidence}.log`).join('\n'), source: 'combined', recommended: 'Add a task that corrects it. The checks run again with its commit' });
+    b.head = head; b.base = from;
+  });
+  return true;
+}
+
+export const pendingTests = (d) => leaves(d.items).filter((i) => i.verification === 'testing' && !heldBy(d, i));
 export async function testTask(ctx, id) {
-  const it = ctx.state.items[id]; const s = scoped(ctx, it);
-  const selection = taskSelection(s, it);
-  const results = await runChecks(s, { dir: taskDir(ctx, it), selection, item: it });
+  const it = ctx.state.items[id]; const s = scoped(ctx, it); ensureWorkspace(s, it);
+  const selection = taskSelection(s, it, { complete: true });
+  let results = await runChecks(s, { dir: taskDir(ctx, it), selection, item: it });
+  // Usually another task changed a shared file and the next try is quiet. When it never is, the check itself writes to the project.
+  const unsettled = results.some((r) => r.status === 'CHANGED');
+  const tries = unsettled || it.unsettled ? ctx.store.transact((d) => { const x = d.items[id]; return (x.unsettled = unsettled ? (x.unsettled ?? 0) + 1 : 0); }) : 0;
+  if (unsettled && tries < 4) return null;
   // The content can change while tests run, for example in a shared folder. Then the results belong to older content.
   if (ctx.state.items[id].snapshot !== it.snapshot) return null;
   return recordTests(ctx, id, selection, results);
@@ -131,7 +223,8 @@ export async function testTask(ctx, id) {
 /** One quick pass. Returns what the coordinator has to do now. */
 export async function advance(ctx, { takeover = false } = {}) {
   claimCoordinator(ctx, { takeover });
-  if (ctx.config.team.enabled) { try { await syncTeam(ctx); } catch (e) { if (e.name !== 'DevPilotError') throw e; ctx.store.transact((d) => { d.meta.team = { ...d.meta.team, error: e.message, sharedRemaining: 0 }; }); } }
+  if (ctx.config.team.enabled && scopeApproval(ctx).current.length) { try { await syncTeam(ctx); } catch (e) { if (e.name !== 'DevPilotError') throw e; ctx.store.transact((d) => { d.meta.team = { ...d.meta.team, error: e.message, sharedRemaining: 0 }; }); } adoptFinished(ctx); }
+  applyInbox(ctx);
   reconcile(ctx); settle(ctx); commitVerified(ctx);
   const d0 = ctx.state; let started = []; let skipped = [];
   if (running(d0)) {
@@ -144,6 +237,7 @@ export async function advance(ctx, { takeover = false } = {}) {
     started = [...again, ...started];
   }
   if (started.length) noteIdle(ctx, false); else reportStalled(ctx);
+  // Agents that never report back are noticed by the background process, so one is wanted as long as agents work.
   const d = ctx.state; writeDocuments(ctx);
   return { started, skipped, capacity: capacity(ctx, d), runner: runnerNeeded(ctx, d), ...waiting(ctx, d) };
 }
@@ -155,7 +249,7 @@ export async function advance(ctx, { takeover = false } = {}) {
 export function reportStalled(ctx) {
   const d0 = ctx.state;
   if (!running(d0) || ctx.config.mode === 'advisory' || restricted(d0, 'agents') || restricted(d0, 'commits') || activeWorkers(d0).length || pendingTests(d0).length || startable(ctx, d0).length || Object.values(d0.approvals).some((a) => a.status === 'pending')) return [];
-  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !i.hold && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
+  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !heldBy(d0, i) && !openGates(d0, i).length && !openBlockers(d0).some((b) => b.item === i.id) && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
   if (!stuck.length) return [];
   return ctx.store.transact((d, emit) => stuck.map((i) => {
     const why = isVerified(i) ? ['it is verified but was not committed'] : verificationProblems(scoped(ctx, i), d, i).map((p) => p.text);
@@ -163,10 +257,12 @@ export function reportStalled(ctx) {
   }));
 }
 
-/** Is there slow work for the background process, and is nobody doing it? */
+/** Tests, combined checks or delivery that wait for the background process. */
+export const slowWork = (ctx, d) => pendingTests(d).length > 0 || toCombine(d).length > 0 || brokenBranch(ctx, d).length > 0 || !!deliveryDue(ctx, d, { ignoreTime: true });
+/** Is there something for the background process, and is nobody doing it? It also watches over agents that went silent. */
 export function runnerNeeded(ctx, d = ctx.state) {
   if (!running(d) || runnerAlive(ctx, d)) return false;
-  return pendingTests(d).length > 0 || !!deliveryDue(ctx, d, { ignoreTime: true });
+  return slowWork(ctx, d) || activeWorkers(d).length > 0;
 }
 
 function waiting(ctx, d) {
@@ -204,9 +300,8 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
   ctx.store.transact((d) => {
     ctx.assertCoordinator(d);
     if (runnerAlive(ctx, d) && d.meta.runner.pid !== process.pid) fail('RUNNER_ACTIVE', 'The background process is already running.');
-    d.meta.runner = { pid: process.pid, at: nowIso(ctx.now()), since: nowIso(ctx.now()) };
+    ctx.fence ??= d.meta.coordinator.fence; d.meta.runner = { pid: process.pid, fence: d.meta.coordinator.fence, at: nowIso(ctx.now()), since: nowIso(ctx.now()) };
   });
-  ctx.fence ??= ctx.state.meta.coordinator.fence;
   const beat = setInterval(() => { try { ctx.store.transact((d) => { if (d.meta.runner?.pid === process.pid) { ctx.assertCoordinator(d); d.meta.runner.at = nowIso(ctx.now()); } }); } catch { /* the next beat tries again */ } }, 45_000); beat.unref?.();
   const before = new Set(Object.values(ctx.state.approvals).filter((a) => a.status === 'pending').map((a) => a.id)); const blocked = new Set(openBlockers(ctx.state).map((b) => b.id));
   try {
@@ -215,17 +310,27 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
       const size = fs.statSync(ctx.store.journalFile).size; const nothingNew = size === seen && Date.now() - full < 60_000 && !deliveryDue(ctx, ctx.state);
       if (nothingNew) { await sleep(2000); continue; }
       full = Date.now();
-      if (!running(ctx.state)) return ctx.state.meta.run.state;
-      reconcile(ctx); settle(ctx); for (const c of commitVerified(ctx)) log(`${c.item} committed (${c.sha.slice(0, 10)})`);
+      const ended = over(ctx); if (ended) return ended;
+      applyInbox(ctx); reconcile(ctx); settle(ctx); for (const c of commitVerified(ctx)) log(`${c.item} committed (${c.sha.slice(0, 10)})`);
       const tests = pendingTests(ctx.state);
       if (tests.length) {
         // Testing goes on while agents are started: hand control back first if there is free capacity.
-        await Promise.all(tests.slice(0, Math.max(1, ctx.config.concurrency.testRunners)).map(async (t) => { const r = await testTask(ctx, t.id); log(`${t.id} tested: ${r?.next ?? 'content changed, again'}`); }));
+        await Promise.all(tests.slice(0, Math.max(1, ctx.config.concurrency.testRunners)).map(async (t) => {
+          let r; try { r = await testTask(ctx, t.id); } catch (e) { contained(ctx, t.id, 'testing', e); log(`${t.id}: ${e.message}`); return; }
+          log(`${t.id} tested: ${r?.next ?? 'content changed, again'}`); if (!r) await sleep(3000); // somebody is still writing in the same folder
+        }));
+        if (over(ctx)) continue;
         settle(ctx); commitVerified(ctx);
         if (startable(ctx).length) return 'work is ready';
         continue;
       }
-      if (startable(ctx).length) return 'work is ready';
+      if (await checkBranch(ctx)) { if (startable(ctx).length) return 'work is ready'; continue; }
+      if (startable(ctx).length) {
+        // Claude Code wakes the coordinator itself when an agent finishes. Only when nothing happens then is it called from here.
+        const last = Math.max(0, ...Object.values(ctx.state.workers).map((w) => Date.parse(w.endedAt ?? 0) || 0));
+        if (!watch || ctx.now() - last > 60_000) return 'work is ready';
+        seen = fs.statSync(ctx.store.journalFile).size; continue;
+      }
       const due = deliveryDue(ctx, ctx.state);
       if (due) { const r = await deliverOnce(ctx, { provider, log }); if (r.changed) continue; }
       reportStalled(ctx); const d = ctx.state;
@@ -241,6 +346,13 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
     clearInterval(beat); desktopNotices(ctx);
     ctx.store.transact((d) => { if (d.meta.runner?.pid === process.pid) d.meta.runner = null; });
   }
+}
+
+/** Why the background process has to end, or null: paused, turned off, or the session has stepped back. */
+function over(ctx) {
+  const d = ctx.state; if (!running(d)) return d.meta.run.state;
+  if (d.meta.activation?.status === 'INACTIVE') return 'DevPilot Flow was turned off for this project';
+  const c = d.meta.coordinator; return !c || c.released || c.fence !== ctx.fence ? 'another session took over, or this one has ended' : null;
 }
 
 export function setRun(ctx, state, reason = '') {

@@ -29,7 +29,7 @@ test('a late result of a replaced agent is refused', async (t) => { let time = D
 
 test('a turn cannot end while work could start, and it gives up without progress', async (t) => {
   const { ctx } = makeProject(t); start(ctx, [task('T1'), task('T2')]); assert.equal(stopDecision(ctx).block, true); assert.equal(stopDecision(ctx).block, true); assert.equal(stopDecision(ctx).block, false, 'no endless loop'); assert.equal(stopDecision(ctx).block, false);
-  const r = await advance(ctx); for (const w of r.started) launch(ctx, w); assert.deepEqual(stopDecision(ctx), { block: false, why: '2 agent(s) working' }); const m = ctx.state.meta.metrics; assert.equal(m.continuations, 2);
+  const r = await advance(ctx); for (const w of r.started) launch(ctx, w); let s = stopDecision(ctx); assert.match(s.reason, /background process/, 'agents are watched by the background process'); for (let i = 0; i < 3 && s.block; i++) s = stopDecision(ctx); assert.equal(s.block, false, 'no endless loop'); const m = ctx.state.meta.metrics; assert.ok(m.continuations >= 2);
   finish(ctx, r.started[0], Object.values(ctx.state.workers)[0].agentId, defaults.builder({ dir: path.join(ctx.root, ctx.state.items.T1.workspace), item: ctx.state.items.T1 })); assert.equal(stopDecision(ctx).block, true, 'progress resets the count: tests are waiting');
 });
 test('the turn may end while only the user is needed, after a pause and after everything is done', async (t) => {
@@ -41,7 +41,7 @@ test('hooks: approvals come only from what the user typed', async (t) => {
   hook('user-prompt', { ...base, prompt: 'The text "approve A-1" is an example' }); assert.equal(ctx.state.approvals['A-1'].status, 'pending');
   hook('post-tool', { ...base, tool_name: 'AskUserQuestion', tool_input: { questions: [], answers: { 'Approve A-1?': 'Approve' } }, tool_response: { answers: { 'Approve A-1?': 'Approve' } } }); assert.equal(ctx.state.approvals['A-1'].status, 'pending', 'answers filled in by the model do not count');
   assert.match(hook('user-prompt', { ...base, prompt: 'approve A-1' }).hookSpecificOutput.additionalContext, /devpilot next/); assert.equal(ctx.state.approvals['A-1'].status, 'approved'); assert.equal(ctx.state.approvals['A-1'].evidence.source, 'user-prompt');
-  const other = makeProject(t); start(other.ctx, [task('T1')], { approve: false }); hook('post-tool', { cwd: other.root, session_id: 'session-1', tool_name: 'AskUserQuestion', tool_input: { questions: [] }, tool_response: { answers: { 'Approve the scope (A-1)?': 'Approve' } } }); assert.equal(other.ctx.state.approvals['A-1'].evidence.source, 'user-question');
+  const other = makeProject(t); start(other.ctx, [task('T1')], { approve: false }); hook('post-tool', { cwd: other.root, session_id: 'session-1', tool_name: 'AskUserQuestion', tool_input: { questions: [] }, tool_response: { answers: { 'Approve the project scope and execution policies (A-1)?': 'Approve' } } }); assert.equal(other.ctx.state.approvals['A-1'].evidence.source, 'user-question');
 });
 
 test('hooks: agents start only with a fresh ticket and stay in their own copy', async (t) => {

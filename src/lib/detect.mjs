@@ -16,12 +16,20 @@ function listFiles(git, root) {
   walk(root); return out;
 }
 
+/** The folders of the project's own packages that a package needs, also indirectly. */
+function localPackages(packages, dir, seen = new Set()) {
+  const needs = Object.keys({ ...packages.get(dir)?.dependencies, ...packages.get(dir)?.devDependencies, ...packages.get(dir)?.peerDependencies });
+  for (const [d, p] of packages) if (d !== dir && needs.includes(p.name) && !seen.has(d)) { seen.add(d); localPackages(packages, d, seen); }
+  return seen;
+}
+
 const FRAMEWORKS = { react: 'React', next: 'Next.js', vue: 'Vue', nuxt: 'Nuxt', svelte: 'Svelte', '@angular/core': 'Angular', express: 'Express', fastify: 'Fastify', '@nestjs/core': 'NestJS', typescript: 'TypeScript', vite: 'Vite', tailwindcss: 'Tailwind CSS', prisma: 'Prisma', '@prisma/client': 'Prisma', typeorm: 'TypeORM', sequelize: 'Sequelize', mongoose: 'MongoDB', pg: 'PostgreSQL', mssql: 'SQL Server', mysql2: 'MySQL', electron: 'Electron', vitest: 'Vitest', jest: 'Jest', '@playwright/test': 'Playwright', cypress: 'Cypress' };
 
 export function detectProject(root, git = null) {
   const files = listFiles(git, root); const has = (re) => files.filter((f) => re.test(f));
   const code = files.filter((f) => CODE.test(f)); const stack = []; const tests = { discover: [], units: [] }; const notes = [];
   const JS_TESTS = '**/*.{test,spec}.{js,mjs,cjs,jsx,ts,mts,tsx}';
+  const packages = new Map(); const inputsOf = (cwd) => [cwd, ...localPackages(packages, cwd)].map((d) => (d === '.' ? '**' : `${d}/**`));
   const runner = (cwd, pkg) => {
     const deps = { ...pkg.dependencies, ...pkg.devDependencies }; const at = cwd === '.' ? '' : `${cwd}/`; const scripts = pkg.scripts ?? {};
     stack.push('Node.js', ...Object.keys(FRAMEWORKS).filter((k) => deps[k]).map((k) => FRAMEWORKS[k]));
@@ -29,14 +37,15 @@ export function detectProject(root, git = null) {
       const pattern = JS_TESTS;
       if (deps.vitest) tests.discover.push({ pattern, command: ['npx', '--no-install', 'vitest', 'run', '{file}'] });
       else if (deps.jest) tests.discover.push({ pattern, command: ['npx', '--no-install', 'jest', '--runTestsByPath', '{file}'] });
-      else if (/node (?:.* )?--test/.test(scripts.test ?? '') || has(/(^|\/)[^/]+\.(test|spec)\.(mjs|js|cjs)$/).length || !scripts.test || /no test specified/.test(scripts.test)) tests.discover.push({ pattern: '**/*.{test,spec}.{js,mjs,cjs}', command: ['node', '--test', '{file}'] });
-    } else if (scripts.test && !/no test specified/.test(scripts.test)) tests.units.push({ id: `${at}test`, command: ['npm', 'test', '--silent'], cwd, inputs: [`${at}**`] });
+      else if (/node (?:.* )?--test/.test(scripts.test ?? '') || !scripts.test || /no test specified/.test(scripts.test)) tests.discover.push({ pattern: '**/*.{test,spec}.{js,mjs,cjs}', command: ['node', '--test', '{file}'] });
+    } else if (scripts.test && !/no test specified/.test(scripts.test)) tests.units.push({ id: `${at}test`, command: ['npm', 'test', '--silent'], cwd, inputs: inputsOf(cwd) });
     for (const [name, kind] of [['lint', 'lint'], ['typecheck', 'types'], ['type-check', 'types'], ['build', 'build']]) {
-      if (scripts[name]) tests.units.push({ id: `${at}${name}`, command: ['npm', 'run', '--silent', name], kind, ...(cwd === '.' ? {} : { cwd, inputs: [`${at}**`] }), ...(kind === 'build' ? { scope: 'delivery' } : {}) });
+      if (scripts[name]) tests.units.push({ id: `${at}${name}`, command: ['npm', 'run', '--silent', name], kind, ...(cwd === '.' ? {} : { cwd, inputs: inputsOf(cwd) }), ...(kind === 'build' ? { scope: 'delivery' } : {}) });
     }
     if (cwd === '.' && scripts.test && !tests.discover.length && !/no test specified/.test(scripts.test)) tests.units.push({ id: 'test', command: ['npm', 'test', '--silent'] });
   };
-  for (const f of has(/(^|\/)package\.json$/).slice(0, 12)) { try { runner(path.posix.dirname(f), readJson(path.join(root, f), {})); } catch { notes.push(`${f} could not be read`); } }
+  for (const f of has(/(^|\/)package\.json$/)) { try { packages.set(path.posix.dirname(f), readJson(path.join(root, f), {})); } catch { notes.push(`${f} could not be read`); } }
+  for (const [cwd, pkg] of [...packages].slice(0, 12)) runner(cwd, pkg);
   if (has(/(^|\/)(pyproject\.toml|requirements[\w-]*\.txt|setup\.py|Pipfile)$/).length || has(/\.py$/).length > 2) { stack.push('Python'); if (has(/(^|\/)(test_[^/]+|[^/]+_test)\.py$/).length) tests.discover.push({ pattern: '**/{test_*,*_test}.py', command: ['python', '-m', 'pytest', '-q', '{file}'] }); }
   if (has(/\.(sln|slnx|csproj)$/).length) { stack.push('.NET'); if (has(/tests?[^/]*\.csproj$/i).length) tests.units.push({ id: 'dotnet-test', command: ['dotnet', 'test', '--nologo'], timeoutSeconds: 1800 }); }
   if (has(/(^|\/)go\.mod$/).length) { stack.push('Go'); tests.units.push({ id: 'go-test', command: ['go', 'test', './...'] }); }

@@ -57,13 +57,18 @@ export function importSource(ctx, d, emit, file, sourceKind = 'requirements', { 
   const left = new Map(mine.map((r) => [r.id, r])); const added = []; const changed = []; const seen = [];
   const list = statements(text).map((s) => { const m = EXPLICIT_ID.exec(s.text); return { ...s, own: m?.[1] ?? null, text: clip(m ? s.text.slice(m[0].length) : s.text, 2000) }; }).filter((s) => !findSecrets(s.text).length);
   const take = (s, r) => { left.delete(r.id); s.match = r; };
-  for (const s of list) { const r = [...left.values()].find((x) => normal(x.text) === normal(s.text)); if (r) take(s, r); }
-  for (const s of list) if (!s.match) { const r = [...left.values()].find((x) => (s.own ? x.own === s.own : x.heading === s.heading && similar(x.text, s.text) > 0.6)); if (r) take(s, r); }
+  // The ID in the document comes first. Otherwise a new entry in the middle of a numbered list would give every later
+  // entry the number of its neighbour, and people and agents would talk about different things.
+  for (const s of list) if (s.own) { const r = [...left.values()].find((x) => x.own === s.own); if (r) take(s, r); }
+  for (const s of list) if (!s.match) { const r = [...left.values()].find((x) => !(s.own && x.own) && normal(x.text) === normal(s.text)); if (r) take(s, r); }
+  for (const s of list) if (!s.match && !s.own) { const r = [...left.values()].find((x) => (!x.own && x.heading === s.heading && similar(x.text, s.text) > 0.6)); if (r) take(s, r); }
+  /** Copies of this statement in other documents count from now on, because the one they pointed to says something else or is gone. */
+  const passOn = (r) => { const copies = Object.values(d.instructions).filter((x) => x.status === 'duplicate' && x.duplicateOf === r.id); copies.forEach((x, i) => { if (i) x.duplicateOf = copies[0].id; else { x.status = 'active'; delete x.duplicateOf; } }); };
   const prefix = sourceKind === 'instructions' ? 'RULE' : 'REQ';
   for (const s of list) {
     if (s.match) {
       const r = s.match; Object.assign(r, { line: s.line, heading: s.heading });
-      if (normal(r.text) !== normal(s.text)) { r.history = [...(r.history ?? []), { at, text: r.text }].slice(-20); r.text = s.text; r.confirmed = false; changed.push(r.id); }
+      if (normal(r.text) !== normal(s.text)) { r.history = [...(r.history ?? []), { at, text: r.text }].slice(-20); r.text = s.text; r.confirmed = false; changed.push(r.id); if (r.status === 'duplicate') { r.status = 'active'; delete r.duplicateOf; } else passOn(r); }
       continue;
     }
     const type = kindOf(s, sourceKind);
@@ -73,7 +78,7 @@ export function importSource(ctx, d, emit, file, sourceKind = 'requirements', { 
     d.instructions[key] = { id: key, own: s.own, source: id, line: s.line, heading: s.heading, text: s.text, type, prohibits: NEVER.test(s.text), applies: [], confirmed: false, status: twin ? 'duplicate' : 'active', ...(twin ? { duplicateOf: twin.id } : {}), at };
     added.push(key); seen.push(key);
   }
-  const removed = [...left.values()].map((r) => { r.status = 'removed'; r.removedAt = at; return r.id; });
+  const removed = [...left.values()].map((r) => { const was = r.status; r.status = 'removed'; r.removedAt = at; if (was === 'active') passOn(r); return r.id; });
   d.sources[id] = { id, path: rel, kind: sourceKind, hash, bytes: buf.length, statements: list.length, at, versions: [...(old?.versions ?? []), { hash, at }].slice(-50) };
   emit('source.imported', { summary: `${rel}: ${added.length} new, ${changed.length} changed, ${removed.length} removed` });
   return { id, unchanged: false, added, changed, removed, affected: affectedItems(d, [...changed, ...removed]) };

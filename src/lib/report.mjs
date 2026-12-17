@@ -13,7 +13,7 @@ const pct = (a, b) => (b ? Math.floor((a / b) * 1000) / 10 : 0); // rounded down
 const ago = (ctx, iso) => { const m = Math.max(0, Math.round((ctx.now() - Date.parse(iso)) / 60_000)); return m < 1 ? 'now' : m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`; };
 
 export function runnerAlive(ctx, d) {
-  const r = d.meta.runner; if (!r || ctx.now() - Date.parse(r.at) > 180_000) return false;
+  const r = d.meta.runner; if (!r || (r.fence !== undefined && r.fence !== d.meta.coordinator?.fence) || ctx.now() - Date.parse(r.at) > 180_000) return false;
   try { process.kill(r.pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
 }
 
@@ -30,8 +30,9 @@ export function progress(ctx, d = ctx.state) {
     delivery: deliver ? { delivered: in_('completed').length, queued: scope.filter((r) => ['committed', 'queued', 'held'].includes(r.item.delivery)).length, inReview: scope.filter((r) => r.item.delivery === 'pr_open').length, percent: pct(in_('completed').length, scope.length) } : null,
     acceptance: { met: crit.filter((a) => a.result === 'MET').length, total: crit.length },
     gatedForProduction: scope.filter((r) => ['gated'].includes(r.item.activation)).map((r) => r.item.id),
-    // All work verified and delivered as configured, nothing blocked, and no gate left for production.
-    finished: scope.length > 0 && done.length === scope.length && (!deliver || in_('completed').length === scope.length),
+    // All work verified, committed and delivered as configured, nothing blocked, no new plan in the making. Gates for production are listed above.
+    finished: scope.length > 0 && done.length === scope.length && scope.every((r) => r.item.delivery !== 'none' || r.item.commitAnswer?.status === 'rejected') && (!deliver || in_('completed').length === scope.length)
+      && !openBlockers(d).length && Object.values(d.stages).every((s) => ['done', 'skipped'].includes(s.status)),
     rows: all,
   };
 }

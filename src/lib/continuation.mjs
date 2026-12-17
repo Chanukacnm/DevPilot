@@ -2,9 +2,11 @@
 // process, Claude is asked to go on. It never blocks while only people or running agents are awaited, and it gives up
 // after a few blocks without real progress, so it cannot loop.
 import { nowIso } from './util.mjs';
-import { progressMark, runnerNeeded, running, startable } from './engine.mjs';
+import { progressMark, runnerNeeded, running, slowWork, startable } from './engine.mjs';
 import { activeWorkers } from './workers.mjs';
 import { openBlockers } from './blockers.mjs';
+import { leaves } from './plan.mjs';
+import { heldBy, isVerified, openGates } from './lifecycle.mjs';
 import { progress, runnerAlive } from './report.mjs';
 
 export function stopDecision(ctx) {
@@ -24,17 +26,21 @@ export function stopDecision(ctx) {
       return allow('no progress');
     }
     x.meta.continuation = { mark, blocks: count, at }; m.continuations = (m.continuations ?? 0) + 1; x.meta.metrics = m;
-    emit('continuation.continued', { summary: `Continued automatically: ${todo.length ? todo.map((t) => t.id).slice(0, 6).join(', ') : 'tests or delivery'} could start` });
-    return { block: true, reason: `DevPilot Flow: work can continue without the user. ${todo.length ? `Ready to start: ${todo.map((t) => `${t.id} (${t.role})`).slice(0, 8).join(', ')}. ` : ''}${slow ? 'Tests or delivery steps are waiting. ' : ''}Run "devpilot next" and follow its output. If something prevents that, record it with "devpilot blocker add" so that the rest can go on.` };
+    emit('continuation.continued', { summary: `Continued automatically: ${todo.length ? todo.map((t) => t.id).slice(0, 6).join(', ') : 'the background process'} could start` });
+    return { block: true, reason: `DevPilot Flow: work can continue without the user. ${todo.length ? `Ready to start: ${todo.map((t) => `${t.id} (${t.role})`).slice(0, 8).join(', ')}. ` : ''}${slow ? slowWork(ctx, d) ? 'Tests or delivery steps are waiting. ' : 'The background process that watches over the agents is not running. ' : ''}Run "devpilot next" and follow its output. If something prevents that, record it with "devpilot blocker add" so that the rest can go on.` };
   });
 }
 
 export function waitingFor(ctx, d = ctx.state) {
   const w = activeWorkers(d).length; const a = Object.values(d.approvals).filter((x) => x.status === 'pending'); const p = progress(ctx, d); const out = [];
   if (w) out.push(`${w} agent(s) working`);
-  if (runnerAlive(ctx, d)) out.push('tests or delivery in the background');
+  if (runnerAlive(ctx, d) && slowWork(ctx, d)) out.push('tests or delivery in the background');
   if (a.length) out.push(`your answer to ${a.map((x) => x.id).join(', ')}`);
   if (openBlockers(d).length) out.push(`${openBlockers(d).length} blocker(s)`);
+  const list = leaves(d.items); const no = Object.values(d.approvals).filter((x) => x.kind === 'scope').at(-1);
+  if (no?.status === 'rejected') out.push(`a changed plan, because the user rejected ${no.id}${no.note ? ` ("${no.note}")` : ''}. Ask what should be different`);
+  const gates = [...new Set(list.filter((i) => !isVerified(i) && !heldBy(d, i)).flatMap((i) => openGates(d, i)).map((g) => `${g.id} (${g.title})`))]; if (gates.length && !a.length && !w) out.push(`gates: ${gates.slice(0, 5).join(', ')}`);
+  const own = list.filter((i) => isVerified(i) && i.delivery === 'none' && i.commitAnswer?.status === 'rejected').map((i) => i.id); if (own.length && !p.finished) out.push(`a commit of ${own.join(', ')}, which the user declined`);
   if (!out.length) out.push(p.finished ? 'nothing: all approved work is finished' : p.total ? 'nothing can start yet' : 'a goal or a plan');
   return out.join(', ');
 }

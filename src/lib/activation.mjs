@@ -11,7 +11,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { asArray, fail, nowIso, readJson, uniq, writeJson } from './util.mjs';
+import { asArray, fail, hashOf, insideRoot, nowIso, readJson, uniq, writeJson } from './util.mjs';
+import { requestApproval } from './approvals.mjs';
+import { unpublishAll } from './capabilities.mjs';
 
 export const OPERATIONS = ['agents', 'edits', 'commits', 'push', 'pull-requests'];
 const SELF = /^devpilot(?:-flow)?@/;
@@ -37,10 +39,12 @@ export function claudeDirs(root, env = process.env) {
 }
 
 function profile(ctx, env) {
-  const file = ctx.config.compatibility.file || env.DEVPILOT_COMPATIBILITY || (env.CLAUDE_PLUGIN_DATA ? path.join(env.CLAUDE_PLUGIN_DATA, 'compatibility.json') : '');
-  if (!file) return [];
-  const v = readJson(path.resolve(ctx.root, file), null);
-  return asArray(v?.plugins);
+  // What kind of plugin it is may come from a file named in the settings. That the user allows it to be turned off may not:
+  // settings can be changed by an agent or come with the repository. It counts from the user's own file, or by approval.
+  const own = env.DEVPILOT_COMPATIBILITY || (env.CLAUDE_PLUGIN_DATA ? path.join(env.CLAUDE_PLUGIN_DATA, 'compatibility.json') : ''); const named = ctx.config.compatibility.file;
+  const read = (file) => (file ? asArray(readJson(path.resolve(ctx.root, file), null)?.plugins) : []);
+  const inside = own && !path.relative(ctx.root, path.resolve(ctx.root, own)).startsWith('..') && !path.isAbsolute(path.relative(ctx.root, path.resolve(ctx.root, own)));
+  return [...read(own).map((p) => (inside ? { ...p, authorizedToDisable: false } : p)), ...read(named).map((p) => ({ ...p, authorizedToDisable: false }))];
 }
 
 /** What a plugin would do in a session, read from its own files. Nothing in them is executed. */
@@ -79,21 +83,21 @@ export function inspectPlugins(ctx, { env = process.env } = {}) {
 
 /** Turn an optional plugin off for this project, in the project's private settings file. Remembers exactly what was there. */
 function disableLocally(ctx, id) {
-  const file = path.join(ctx.root, '.claude', 'settings.local.json');
+  const file = insideRoot(ctx.root, path.join('.claude', 'settings.local.json')).abs; const created = !fs.existsSync(file);
   const raw = readJson(file, {});
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('BAD_SETTINGS', `${file} is not a settings object, so it was not changed.`);
   const had = Object.hasOwn(raw.enabledPlugins ?? {}, id); const previous = had ? raw.enabledPlugins[id] : null;
   raw.enabledPlugins = { ...raw.enabledPlugins, [id]: false };
   writeJson(file, raw);
   if (readJson(file, {}).enabledPlugins?.[id] !== false) fail('BAD_SETTINGS', 'The settings file could not be changed.');
-  return { plugin: id, file, had, previous, at: nowIso(ctx.now()) };
+  return { plugin: id, file, created, had, previous, at: nowIso(ctx.now()) };
 }
 
 const setStatus = (d, emit, status, summary) => { d.meta.activation = { ...d.meta.activation, status }; emit('activation.changed', { summary: summary ?? status.toLowerCase().replaceAll('_', ' ') }); };
 
 /**
  * Activate, or check an activation again. Safe to repeat: it runs at every start, resume, compaction and settings change.
- * `disable` lists plugins the user has just agreed to turn off. Nothing here can stop DevPilot Flow from working.
+ * `disable` lists plugins to ask the user about. Each is turned off only after they approved it. Nothing here can stop DevPilot Flow from working.
  */
 export function activate(ctx, { env = process.env, disable = [], sessionStarted = false } = {}) {
   const found = inspectPlugins(ctx, { env });
@@ -103,8 +107,10 @@ export function activate(ctx, { env = process.env, disable = [], sessionStarted 
     const changes = [...(before.changes ?? [])]; const notes = [];
     for (const p of found.competitors.filter((x) => x.enabled)) {
       if (p.managed) { notes.push({ plugin: p.id, text: `${p.id} is turned on by your organization, so it stays on. DevPilot Flow works beside it` }); continue; }
-      if (!p.authorized && !disable.includes(p.id)) { notes.push({ plugin: p.id, text: `${p.id} also runs a development workflow. To turn it off for this project only: /devpilot:activate disable ${p.id}` }); continue; }
-      if (changes.filter((c) => c.plugin === p.id).length >= 2) { notes.push({ plugin: p.id, text: `${p.id} was turned on again after DevPilot Flow turned it off, so it is now left alone` }); continue; }
+      const title = `Turn off the plugin ${p.id}, for this project only`; const agreed = p.authorized || Object.values(d.approvals).some((a) => a.kind === 'plugin' && a.title === title && a.status === 'approved');
+      if (!agreed && disable.includes(p.id)) { const a = requestApproval(ctx, d, emit, { kind: 'plugin', title, details: ['Changes only .claude/settings.local.json in this project', '/devpilot:deactivate puts it back'], binding: hashOf(title) }); notes.push({ plugin: p.id, text: `${p.id} is turned off after you confirm: approve ${a.id}` }); continue; }
+      if (!agreed) { notes.push({ plugin: p.id, text: `${p.id} also runs a development workflow. To turn it off for this project only: /devpilot:activate disable ${p.id}` }); continue; }
+      if (changes.filter((c) => c.plugin === p.id && !c.restored).length >= 2) { notes.push({ plugin: p.id, text: `${p.id} was turned on again after DevPilot Flow turned it off, so it is now left alone` }); continue; }
       if (before.status !== 'ACTIVE') setStatus(d, emit, 'DISABLING_CONFLICTS', `Turning off ${p.id} for this project`);
       try { changes.push(disableLocally(ctx, p.id)); p.enabled = false; p.scope = 'local'; } catch (e) { notes.push({ plugin: p.id, text: `${p.id} could not be turned off: ${e.message}` }); }
     }
@@ -151,9 +157,11 @@ export function deactivate(ctx, { restore = true } = {}) {
         if (raw.enabledPlugins?.[c.plugin] !== false) { kept.push(c.plugin); c.restored = 'changed by someone else'; continue; }
         if (c.had) raw.enabledPlugins[c.plugin] = c.previous; else delete raw.enabledPlugins[c.plugin];
         if (!Object.keys(raw.enabledPlugins).length) delete raw.enabledPlugins;
-        writeJson(c.file, raw); c.restored = nowIso(ctx.now()); restored.push(c.plugin);
+        if (c.created && !Object.keys(raw).length) fs.rmSync(c.file, { force: true }); else writeJson(c.file, raw);
+        c.restored = nowIso(ctx.now()); restored.push(c.plugin);
       }
     }
+    unpublishAll(ctx, d);
     d.meta.activation = { ...a, status: 'INACTIVE', mode: null, checkedAt: nowIso(ctx.now()) };
     if (d.meta.coordinator?.session === ctx.session) d.meta.coordinator.released = true;
     emit('activation.changed', { summary: 'DevPilot Flow is not active in this project' });

@@ -212,7 +212,7 @@ export function createAzureDevOps(config, { git, env, fetch, sleep, now, baseUrl
 
     async createPullRequest({ source, target, title, body = '', draft = false }) {
       requireText({ source, target, title });
-      const { data } = await client.post(`${root}/pullrequests`, V, { sourceRefName: refOf(source), targetRefName: refOf(target), title, description: body, isDraft: Boolean(draft) });
+      const { data } = await client.post(`${root}/pullrequests`, V, { sourceRefName: refOf(source), targetRefName: refOf(target), title: title.slice(0, 400), description: body.length > 4000 ? `${body.slice(0, 3940)}\n\nThe rest was left out because of the size limit.` : body, isDraft: Boolean(draft) });
       if (!data?.pullRequestId || !data.sourceRefName) throw new ProviderError('uncertain', 'Azure DevOps accepted the request but the answer was incomplete. Look for the pull request before trying again.');
       // No further reads here: a failed read must not look like a failed create.
       return toPr(data);

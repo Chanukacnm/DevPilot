@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fail, nowIso, readJson, sha256 } from './util.mjs';
+import { fail, nowIso, readJson, sha256, shortId } from './util.mjs';
 import { configFile, normaliseConfig } from './config.mjs';
 import { Git } from './git.mjs';
 import { Store } from './store.mjs';
@@ -32,13 +32,23 @@ export function createContext(root, { session = process.env.CLAUDE_CODE_SESSION_
     },
     assertCoordinator(d) {
       const c = d.meta.coordinator;
-      if (!c || c.session !== session) fail('NOT_COORDINATOR', c ? `Another session coordinates this project (last active ${c.renewedAt}).` : 'No session coordinates this project yet. Run "devpilot next".');
+      if (!c || !holds(c, session)) fail('NOT_COORDINATOR', c ? `Another session coordinates this project (last active ${c.renewedAt}).` : 'No session coordinates this project yet. Run "devpilot next".');
+      if (c.released) fail('NOT_COORDINATOR', 'The session that coordinated this project has stepped back. Run "devpilot next".');
       if (ctx.fence !== null && c.fence !== ctx.fence) fail('FENCED', 'This process belongs to an earlier coordinator, so its changes are not accepted.');
       Object.assign(c, claudeProcess()); c.renewedAt = nowIso(now()); c.expires = nowIso(now() + ctx.config.continuation.leaseMinutes * 60_000);
     },
   };
   return ctx;
 }
+
+const cloneFile = (ctx) => { const dir = path.join(ctx.root, '.git'); return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? path.join(dir, 'devpilot-id') : path.resolve(ctx.root, ctx.git.text(['rev-parse', '--git-path', 'devpilot-id'])); };
+/** Ties the saved state to this copy of the repository. The ID lies in the Git folder, which is never cloned or committed. */
+export function markOwnState(ctx, d) { d.meta.copy = shortId(16); const f = cloneFile(ctx); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, `${d.meta.copy}\n`); }
+export function foreignState(ctx) {
+  const own = ctx.state.meta.copy; let here = null; try { here = fs.readFileSync(cloneFile(ctx), 'utf8').trim(); } catch { /* none */ }
+  return !own || own !== here;
+}
+export const FOREIGN = 'The saved state in .devpilot did not come from this copy of the project, so its approvals and settings do not count here. Look at it, delete .devpilot/state and set the project up again with /devpilot:start.';
 
 /** The Claude Code process this command belongs to, when it says so. The computer is stored as a hash, not by name. */
 function claudeProcess() { const pid = Number(process.env.CLAUDE_PID); return Number.isInteger(pid) && pid > 0 ? { pid, host: sha256(os.hostname()).slice(0, 12) } : {}; }
@@ -49,8 +59,22 @@ function processGone(c) {
 }
 export const leaseHeld = (ctx, d) => { const c = d.meta.coordinator; return !!c && !c.released && Date.parse(c.expires) > ctx.now() && !processGone(c); };
 
+const holds = (c, session) => c.session === session || (c.earlier ?? []).includes(session);
+export const isCoordinator = (ctx, d = ctx.state) => { const c = d.meta.coordinator; return !!c && c.session === ctx.session && !c.released; };
+/** After "/clear" the same Claude Code process goes on under a new session ID. It keeps its lease, its agents and its runner. */
+export function continueSession(ctx) {
+  const me = claudeProcess(); const same = (c) => c && !c.released && c.session !== ctx.session && c.pid && c.pid === me.pid && c.host === me.host;
+  if (!same(ctx.state.meta.coordinator)) return false;
+  return ctx.store.transact((d, emit) => {
+    const c = d.meta.coordinator; if (!same(c)) return false;
+    c.earlier = [...(c.earlier ?? []), c.session].slice(-20); for (const w of Object.values(d.workers)) if (w.session === c.session) w.session = ctx.session;
+    c.session = ctx.session; emit('coordinator.continued', { summary: 'The conversation was cleared. The same session goes on coordinating' }); return true;
+  });
+}
+
 /** Become the coordinator, or renew. Taking over a live lease needs the user's explicit choice. */
 export function claimCoordinator(ctx, { takeover = false } = {}) {
+  continueSession(ctx);
   return ctx.store.transact((d, emit) => {
     const c = d.meta.coordinator;
     if (c && c.session === ctx.session && !c.released) { ctx.fence ??= c.fence; ctx.assertCoordinator(d); return c; }

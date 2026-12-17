@@ -4,46 +4,103 @@
 // shared:   tasks use the project folder, and file ownership decides which changes belong to which task.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fail, matchesAny, nowIso, uniq } from './util.mjs';
-import { homeDir } from './spaces.mjs';
+import { fail, matchesAny, nowIso, sha256, uniq } from './util.mjs';
+import { homeDir, isCapability } from './spaces.mjs';
+import { isVerified } from './lifecycle.mjs';
+import { ACTIVE, owners } from './workers.mjs';
 
 const AUTHOR = { GIT_AUTHOR_NAME: 'DevPilot Flow', GIT_AUTHOR_EMAIL: 'snapshots@devpilot.invalid', GIT_COMMITTER_NAME: 'DevPilot Flow', GIT_COMMITTER_EMAIL: 'snapshots@devpilot.invalid' };
 
 export const taskDir = (ctx, item) => (item.workspace ? path.join(ctx.root, item.workspace) : ctx.root);
 
-function linkShared(ctx, dir) {
-  for (const name of ctx.config.workspace.link) {
-    const from = path.join(homeDir(ctx), name); const to = path.join(dir, name);
-    if (!fs.existsSync(from) || fs.existsSync(to)) continue;
-    fs.mkdirSync(path.dirname(to), { recursive: true });
-    fs.symlinkSync(from, to, 'junction');
+const slash = (p) => p.split(path.sep).join('/');
+const isLink = (p) => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
+const MADE = '.devpilot-links'; // marks a folder that was put together here and can be taken apart again
+
+/** Where an entry of an installed-packages folder leads when it is one of the project's own packages, or null. */
+function ownPackage(home, p) {
+  if (!isLink(p)) return null;
+  let to; try { to = fs.realpathSync.native(p); } catch { return null; }
+  const rel = slash(path.relative(fs.realpathSync.native(home), to));
+  return rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.split('/').includes('node_modules') ? rel : null;
+}
+/**
+ * Share an installed folder with a working copy. When some of its entries are the project's own packages, they have to
+ * lead to the packages in the working copy. Otherwise its tests would run against the code in the project folder.
+ */
+function linkFolder(home, dir, from, to) {
+  const entries = fs.readdirSync(from, { withFileTypes: true }); const mine = (p) => ownPackage(home, p);
+  const scoped_ = entries.filter((e) => e.isDirectory() && e.name.startsWith('@') && fs.readdirSync(path.join(from, e.name)).some((n) => mine(path.join(from, e.name, n)))).map((e) => e.name);
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  if (!scoped_.length && !entries.some((e) => mine(path.join(from, e.name)))) { fs.symlinkSync(from, to, 'junction'); return; }
+  fs.mkdirSync(to); fs.writeFileSync(path.join(to, MADE), '');
+  const put = (src, dst) => { const rel = mine(src); if (rel) fs.symlinkSync(path.join(dir, rel), dst, 'junction'); else if (fs.statSync(src, { throwIfNoEntry: false })?.isDirectory()) fs.symlinkSync(fs.realpathSync.native(src), dst, 'junction'); else if (fs.existsSync(src)) fs.copyFileSync(src, dst); };
+  for (const e of entries) {
+    if (!scoped_.includes(e.name)) { put(path.join(from, e.name), path.join(to, e.name)); continue; }
+    fs.mkdirSync(path.join(to, e.name)); for (const n of fs.readdirSync(path.join(from, e.name))) put(path.join(from, e.name, n), path.join(to, e.name, n));
   }
 }
-/** Remove links before deleting a working copy. Deleting through a junction would empty the original folder. */
-function unlinkShared(ctx, dir) {
-  for (const name of ctx.config.workspace.link) {
-    const p = path.join(dir, name);
-    let st; try { st = fs.lstatSync(p); } catch { continue; }
-    if (st.isSymbolicLink()) { try { fs.unlinkSync(p); } catch { fs.rmdirSync(p); } }
+/** The configured folders at the top, and the same folders inside the project's packages. */
+function sharedFolders(ctx, dir) {
+  const inside = ctx.git.at(dir).zlist(['ls-files', '-z', '--', 'package.json', ':(glob)**/package.json']).map((f) => path.posix.dirname(f)).filter((d) => d !== '.');
+  return ctx.config.workspace.link.flatMap((name) => [name, ...(name.includes('/') ? [] : inside.map((d) => `${d}/${name}`))]);
+}
+export function linkShared(ctx, dir) {
+  const home = homeDir(ctx);
+  for (const name of sharedFolders(ctx, dir)) {
+    const from = path.join(home, name); const to = path.join(dir, name);
+    if (!fs.statSync(from, { throwIfNoEntry: false })?.isDirectory() || fs.existsSync(to) || isLink(to)) continue;
+    linkFolder(home, dir, from, to);
+  }
+}
+/** Remove links before deleting a working copy. Deleting through a link would empty the original folder. */
+export function unlinkShared(ctx, dir) {
+  const drop = (p) => { if (isLink(p)) { try { fs.unlinkSync(p); } catch { fs.rmdirSync(p); } } };
+  for (const name of sharedFolders(ctx, dir)) {
+    const p = path.join(dir, name); drop(p);
+    if (!fs.existsSync(path.join(p, MADE))) continue;
+    for (const e of fs.readdirSync(p, { withFileTypes: true })) { const q = path.join(p, e.name); drop(q); if (e.isDirectory() && !e.isSymbolicLink() && e.name.startsWith('@')) { for (const n of fs.readdirSync(q)) drop(path.join(q, n)); } }
+    fs.rmSync(p, { recursive: true, force: true });
   }
 }
 
+const contentOf = (dir, f) => { try { const p = path.join(dir, f); return fs.lstatSync(p).isFile() ? sha256(fs.readFileSync(p)).slice(0, 24) : 'other'; } catch { return 'gone'; } };
+const outsideState = (f) => !f.startsWith('.devpilot/');
+
 /** Prepare the place a task is built in. Returns the fields to store on the task. */
 export function openWorkspace(ctx, item) {
-  const base = ctx.git.head();
+  const base = ctx.git.head(); const opened = nowIso(ctx.now());
   if (!base) fail('NO_COMMITS', 'The repository needs at least one commit before implementation can start.');
-  if (ctx.config.workspace.strategy === 'shared') return { workspace: '', base: item.base ?? base };
+  if (ctx.config.workspace.strategy === 'shared') {
+    if (item.base) return { workspace: '', base: item.base, opened: item.opened ?? opened, before: item.before ?? {} };
+    const dirty = ctx.git.dirty().map((d) => d.file).filter(outsideState); const mine = dirty.filter((f) => matchesAny(f, item.files));
+    if (mine.length) fail('DIRTY_FILES', `${item.id} needs files that have uncommitted changes: ${mine.slice(0, 5).join(', ')}. Commit or stash them, so that your changes and the task do not mix. Work continues by itself then.`, { files: mine });
+    return { workspace: '', base, opened, before: Object.fromEntries(dirty.slice(0, 2000).map((f) => [f, contentOf(ctx.root, f)])) };
+  }
   const rel = path.posix.join('.devpilot', 'worktrees', item.id);
   const dir = path.join(ctx.root, rel);
-  if (item.workspace && item.base && fs.existsSync(path.join(dir, '.git'))) return { workspace: rel, base: item.base };
+  if (item.workspace && item.base && fs.existsSync(path.join(dir, '.git'))) return { workspace: rel, base: item.base, opened: item.opened ?? opened };
+  if (item.workspace && item.snapshot && restoreWorkspace(ctx, item)) return { workspace: rel, base: item.base, opened: item.opened ?? opened };
   if (fs.existsSync(dir)) {
-    if (fs.existsSync(path.join(dir, '.git')) && !changedFiles(ctx, { ...item, workspace: rel, base: ctx.git.at(dir).head() }).length) removeDir(ctx, dir);
-    else fail('WORKSPACE_IN_USE', `${rel} already exists and holds work that is not recorded. Move it away, then try again.`);
+    const at = fs.existsSync(path.join(dir, '.git')) ? ctx.git.at(dir).head() : null;
+    if (!at || changedFiles(ctx, { ...item, workspace: rel, base: at, snapshot: null }).length) fail('WORKSPACE_IN_USE', `${rel} already exists and holds work that is not recorded. Move it away, then try again.`);
+    if (at === base) { linkShared(ctx, dir); return { workspace: rel, base, opened }; } // prepared a moment ago
+    removeDir(ctx, dir);
   }
   ctx.git.run(['worktree', 'prune']);
   ctx.git.run(['worktree', 'add', '--detach', '--quiet', dir, base]);
   linkShared(ctx, dir);
-  return { workspace: rel, base };
+  return { workspace: rel, base, opened };
+}
+
+/** A working copy that was deleted by hand is made again from the last snapshot. Returns false when nothing was missing. */
+export function restoreWorkspace(ctx, item) {
+  const dir = item.workspace && path.join(ctx.root, item.workspace); const snap = item.snapshot && ctx.state.snapshots[item.snapshot];
+  if (!dir || fs.existsSync(path.join(dir, '.git')) || !snap || isVerified(item)) return false;
+  if (fs.existsSync(dir) && fs.readdirSync(dir).length) fail('WORKSPACE_IN_USE', `${item.workspace} is damaged and still holds files. Move it away, then try again. The last recorded content is safe.`);
+  ctx.git.run(['worktree', 'prune']); ctx.git.run(['worktree', 'add', '--detach', '--quiet', dir, item.base]); ctx.git.at(dir).run(['read-tree', '-u', '--reset', snap.tree]);
+  linkShared(ctx, dir);
+  return true;
 }
 
 function removeDir(ctx, dir) {
@@ -55,6 +112,20 @@ function removeDir(ctx, dir) {
 function ignoredFiles(ctx, dir) {
   const git = ctx.git.at(dir); const skip = [...ctx.config.workspace.link, ...ctx.config.workspace.disposable];
   return git.zlist(['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory']).map((f) => f.replace(/\/$/, '')).filter((f) => !skip.some((s) => f === s || f.startsWith(`${s}/`) || f.split('/').includes(s) || matchesAny(f, s)));
+}
+
+/**
+ * Files a task needs that Git leaves out because of an ignore rule: ones its agent named, ones on its own list that are not
+ * build output, and ones its code imports. Without this they would be missing in the commit and nobody would notice.
+ */
+export function leftOut(ctx, item, imported = []) {
+  const dir = taskDir(ctx, item); const git = ctx.git.at(dir); const waste = ctx.config.workspace.disposable; const links = ctx.config.workspace.link;
+  const built = (f) => waste.some((s) => f.split('/').includes(s) || matchesAny(path.posix.basename(f), s));
+  const wanted = uniq([...(item.reported ?? []), ...imported]).filter((f) => fs.statSync(path.join(dir, f), { throwIfNoEntry: false })?.isFile());
+  const list = (...more) => git.zlist(['ls-files', '-z', '--others', '--ignored', '--exclude-standard', ...more], { env: { GIT_LITERAL_PATHSPECS: '1' } }); const linked = (f) => links.some((l) => f.split('/').includes(l));
+  const top = list('--directory').filter((f) => outsideState(f) && !linked(f) && !built(f.replace(/\/$/, ''))); const folders = top.filter((f) => f.endsWith('/'));
+  const listed = [...top.filter((f) => !f.endsWith('/')), ...(folders.length ? list('--', ...folders.slice(0, 200)) : [])].filter((f) => !built(f) && matchesAny(f, item.files));
+  return uniq([...listed, ...(wanted.length ? list('--', ...wanted) : [])]).filter((f) => outsideState(f) && !linked(f) && item.before?.[f] === undefined).sort();
 }
 
 /** Remove a working copy, but only when its content is exactly what was committed. Otherwise it is kept. */
@@ -74,11 +145,21 @@ export function changedFiles(ctx, item) {
   const git = ctx.git.at(taskDir(ctx, item));
   const dirty = git.dirty().map((d) => d.file);
   if (item.workspace) {
-    const committed = git.head() === item.base ? [] : git.changedBetween(item.base, 'HEAD');
-    return uniq([...dirty, ...committed]).filter((f) => !ctx.config.workspace.link.some((l) => f === l || f.startsWith(`${l}/`))).sort();
+    const committed = git.head() === item.base ? [] : git.changedBetween(item.base, 'HEAD'); const links = ctx.config.workspace.link;
+    return uniq([...dirty, ...committed]).filter((f) => !links.some((l) => f === l || f.startsWith(`${l}/`) || (!l.includes('/') && f.split('/').includes(l)))).sort();
   }
   const known = item.snapshot ? ctx.state.snapshots[item.snapshot]?.files ?? [] : [];
-  return uniq([...dirty.filter((f) => !f.startsWith('.devpilot/') && matchesAny(f, item.files)), ...known]).sort();
+  return uniq([...dirty.filter((f) => outsideState(f) && (matchesAny(f, item.files) || strayed(ctx, item, f))), ...known]).sort();
+}
+
+/**
+ * In the shared folder: did this task change a file that is not on its list? The user's own edits from before the start
+ * do not count, and neither do files of a task that was being worked on at the same time.
+ */
+function strayed(ctx, item, f) {
+  if (!item.opened || item.before?.[f] === contentOf(ctx.root, f)) return false;
+  const d = ctx.state; const busy = (o) => Object.values(d.workers).some((w) => w.item === o.id && ['builder', 'fixer'].includes(w.role) && (ACTIVE.has(w.status) || w.endedAt >= item.opened));
+  return !owners(d).some((o) => o.id !== item.id && isCapability(o) === isCapability(item) && matchesAny(f, o.files) && busy(o));
 }
 
 export function currentTree(ctx, item) {
@@ -88,14 +169,14 @@ export function currentTree(ctx, item) {
 
 /** Record the task's exact content. The private ref keeps it from being cleaned up and is never pushed. */
 export function takeSnapshot(ctx, draft, item, label) {
-  const { files, tree } = currentTree(ctx, item);
+  const { tree } = currentTree(ctx, item);
   const last = item.snapshot && draft.snapshots[item.snapshot];
   if (last && last.tree === tree) return last;
   const n = Object.values(draft.snapshots).filter((s) => s.item === item.id).length + 1;
   const id = `${item.id}-S${n}`;
   const commit = ctx.git.commitTree(tree, [item.base], `Snapshot ${id}: ${label}\n`, AUTHOR);
   ctx.git.run(['update-ref', `refs/devpilot/snapshots/${item.id}/${n}`, commit]);
-  const real = files.filter((f) => ctx.git.changedBetween(item.base, commit, [f]).length);
+  const real = ctx.git.changedBetween(item.base, commit).sort();
   const snap = { id, item: item.id, n, base: item.base, commit, tree, files: real, outside: real.filter((f) => !matchesAny(f, item.files)), label, at: nowIso(ctx.now()) };
   draft.snapshots[id] = snap;
   item.snapshot = id;

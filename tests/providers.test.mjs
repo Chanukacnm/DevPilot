@@ -168,6 +168,8 @@ test('each kind of remote leads to the right API address and token', async () =>
   r = await ask(gh, 'https://tea.ghe.com/paper-lantern-demo/teapot', { GITHUB_TOKEN: token });
   assert.equal(r.first.to, `https://api.tea.ghe.com${REPO}`);
   r = await ask(gh, 'https://git.example.test/paper-lantern-demo/teapot', { GITHUB_TOKEN: token, GH_ENTERPRISE_TOKEN: enterprise });
+  assert.equal(r.first, undefined, 'no token goes to a server that only the remote names');
+  r = await ask(gh, 'https://git.example.test/paper-lantern-demo/teapot', { GITHUB_TOKEN: token, GH_ENTERPRISE_TOKEN: enterprise, GH_HOST: 'git.example.test' });
   assert.deepEqual(r.first, { to: `https://git.example.test/api/v3${REPO}`, auth: `Bearer ${enterprise}` });
   r = await ask(gh, 'https://git.example.test/paper-lantern-demo/teapot', { GITHUB_TOKEN: token, GH_HOST: 'git.example.test' });
   assert.equal(r.first.auth, `Bearer ${token}`);

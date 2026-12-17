@@ -6,7 +6,7 @@ import { effective, satisfiesDependents } from './lifecycle.mjs';
 import { approvalCheck } from './approvals.mjs';
 import { coverage } from './registry.mjs';
 import { progress, statusText } from './report.mjs';
-import { writeFileAtomic } from './util.mjs';
+import { redact, writeFileAtomic } from './util.mjs';
 import { projectWork } from './spaces.mjs';
 
 const list = (a, empty = 'None') => (a.length ? a.map((x) => `- ${x}`).join('\n') : empty);
@@ -16,7 +16,7 @@ const table = (head, rows) => `| ${head.join(' | ')} |\n|${head.map(() => '---')
 export function writeDocuments(ctx) {
   const d = ctx.state; const c = ctx.config; const dir = path.join(ctx.root, '.devpilot', 'docs'); const name = c.project.name;
   const work = projectWork(leaves(d.items)); const approved = approvalCheck(ctx, d); const order = { epic: 0, story: 1, task: 2, micro: 3 }; const written = [];
-  const put = (f, body) => { const p = path.join(dir, f); const text = `${body.trim()}\n`; if (fs.existsSync(p) && fs.readFileSync(p, 'utf8') === text) return; writeFileAtomic(p, text); written.push(f); };
+  const put = (f, body) => { const p = path.join(dir, f); const text = redact(`${body.trim()}\n`); if (fs.existsSync(p) && fs.readFileSync(p, 'utf8') === text) return; writeFileAtomic(p, text); written.push(f); };
   const tree = projectWork(Object.values(d.items)).sort((a, b) => (ancestors(d.items, a).reverse().map((x) => x.id).join('/') < ancestors(d.items, b).reverse().map((x) => x.id).join('/') ? -1 : 1));
   const cp = criticalPath(d.items, satisfiesDependents); let at = [...cp.minutes].sort((a, b) => b[1] - a[1])[0]?.[0]; const chain = [];
   while (at && !chain.includes(at)) { chain.push(at); at = (cp.dependants.get(at) ?? []).sort((a, b) => cp.minutes.get(b) - cp.minutes.get(a))[0]; }

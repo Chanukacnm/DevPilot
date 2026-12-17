@@ -100,4 +100,31 @@ test('an open pull request is extended only after the user approves exactly that
   const { requestApproval } = await import('../src/lib/approvals.mjs'); ctx.store.transact((d, emit) => { requestApproval(ctx, d, emit, { kind: 'amend', title: 'x', item: 'main-1', binding: 'b' }).items = ['T2']; }); approveAll(ctx); later(); await drive(ctx);
   const pr = prs(ctx)[0]; assert.deepEqual(pr.items, ['T1', 'T2']); assert.notEqual(pr.head, before); assert.equal(git(root, 'merge-base', before, pr.head), before, 'only added, nothing rewritten'); assert.equal(people.list().length, 1);
 });
+
+test('closed and left-out work holds back what depends on it, also on a route without extra branches', async (t) => {
+  const a = setup(t, { delivery: { maxCommitsPerPr: 1 } }); start(a.ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await drive(a.ctx); a.people.close('1'); a.later(); await drive(a.ctx); a.later(); await drive(a.ctx);
+  assert.deepEqual(prs(a.ctx).map((p) => [p.items, p.state]), [[['T1'], 'closed']], 'T2 needs T1, which came back');
+  const b = setup(t, { delivery: { routes: [{ id: 'dev', source: 'work', target: 'main', strategy: 'frozen-source' }] } }); git(b.root, 'checkout', '-q', '-b', 'work'); b.ctx.store.transact((d) => { d.meta.branch.name = 'work'; }); start(b.ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await drive(b.ctx);
+  b.people.close('1'); b.later(); await drive(b.ctx); b.later(); await drive(b.ctx); assert.equal(prs(b.ctx).length, 1, 'the closed commits are not sent again without a request');
+});
+
+test('only content that the target really has counts as delivered', async (t) => {
+  const { root, ctx } = setup(t); const { compose } = await import('../src/lib/delivery.mjs'); const base = git(root, 'rev-parse', 'HEAD'); const c = [];
+  for (const v of ['2', '1', '2']) { write(root, 'src/base.mjs', `export const base = ${v};\n`); git(root, 'commit', '-qam', `v${v}`); c.push(git(root, 'rev-parse', 'HEAD')); }
+  const r = compose(ctx, { items: {}, commits: {} }, [{ sha: c[0] }, { sha: c[2] }], base); assert.deepEqual(r.present, []); assert.deepEqual(r.taken, [c[0], c[2]]);
+});
+
+test('commits from before the start are not pushed along without a question, and private tags stay here', async (t) => {
+  const { root, ctx } = setup(t, { delivery: { routes: [{ id: 'dev', source: 'work', target: 'main', strategy: 'frozen-source' }] } }); git(root, 'checkout', '-q', '-b', 'work'); write(root, 'draft.txt', 'not for others yet\n'); git(root, 'add', 'draft.txt'); git(root, 'commit', '-qm', 'My draft');
+  git(root, 'config', 'push.followTags', 'true'); git(root, 'tag', '-a', 'private-note', '-m', 'internal', 'HEAD');
+  ctx.store.transact((d) => { const h = git(root, 'rev-parse', 'HEAD'); Object.assign(d.meta.branch, { name: 'work', baseline: h, lastSeen: h }); }); start(ctx, [task('T1')]); await drive(ctx);
+  assert.equal(prs(ctx).length, 0, 'nothing is pushed before the user decides about the draft'); assert.ok(Object.values(ctx.state.approvals).some((a) => a.kind === 'commit' && a.status === 'pending'));
+  assert.doesNotMatch(git(root, 'ls-remote', 'origin'), /private-note/);
+});
+
+test('a pull request is extended only with checked, existing work', async (t) => {
+  const { ctx } = setup(t); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await drive(ctx); const { checkAmend } = await import('../src/lib/delivery.mjs');
+  assert.throws(() => checkAmend(ctx, 'main-1', ['T2', 'T9']), /T9 has no verified commit/);
+});
+
 void defaults;

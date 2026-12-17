@@ -16,6 +16,8 @@ import { addBlocker, openBlockers } from './blockers.mjs';
 import { runChecks, selectChecks } from './testing.mjs';
 import { findSecrets } from './util.mjs';
 import { scanText } from './identity.mjs';
+import { linkShared, unlinkShared } from './workspace.mjs';
+import { registerForeign } from './commit.mjs';
 
 export const deliveryEnabled = (ctx, d) => ctx.config.mode !== 'advisory' && ctx.config.delivery.authorized && ctx.config.delivery.provider !== 'none' && ctx.config.delivery.routes.length > 0 && scopeApproval(ctx, d).current.length > 0;
 const DELIVERABLE = new Set(['verified', 'accepted']);
@@ -51,9 +53,11 @@ const author = (ctx, sha) => { const [n, e, t] = ctx.git.text(['show', '-s', '--
 
 function fetchBranch(ctx, branch) {
   return gitLock(ctx, () => {
-    const r = ctx.git.run(['fetch', '--quiet', '--no-tags', ctx.config.delivery.remote, `refs/heads/${branch}`], { ok: true, timeout: 180_000 });
+    // FETCH_HEAD is shared with every other fetch in this repository, for example by an editor. A reference of its own is not.
+    const mine = `refs/devpilot/fetched/${branch}`;
+    const r = ctx.git.run(['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', ctx.config.delivery.remote, `+refs/heads/${branch}:${mine}`], { ok: true, timeout: 180_000, allow: [`+refs/heads/${branch}:${mine}`] });
     if (r.code !== 0) fail(/couldn't find remote ref/i.test(r.err) ? 'NO_TARGET' : 'FETCH_FAILED', /couldn't find remote ref/i.test(r.err) ? `The branch "${branch}" does not exist on ${ctx.config.delivery.remote}.` : `Could not read "${branch}" from ${ctx.config.delivery.remote}: ${clip(r.err, 300)}`);
-    return ctx.git.resolve('FETCH_HEAD');
+    return ctx.git.resolve(mine);
   });
 }
 
@@ -67,14 +71,17 @@ export function containsContent(git, base, head, tip) {
  * Build the delivery commits on top of the target, one by one. A commit that does not apply cleanly stays in the queue,
  * together with the tasks that depend on it, and the rest go ahead.
  */
-export function compose(ctx, d, queue, target) {
-  const deps = dependencyMap(d.items); let tip = target; const taken = []; const present = []; const held = []; const heldItems = new Set();
+export function compose(ctx, d, queue, target, route = null) {
+  const deps = dependencyMap(d.items); let tip = target; const taken = []; const present = []; const held = [];
+  // Work that came back with a closed pull request, or was left out, is missing in the target. What builds on it has to wait too.
+  const heldItems = new Set(Object.values(d.commits).filter((c) => c.item && (on(c, route) === 'returned' || c.status === 'excluded')).map((c) => c.item));
   for (const c of queue) {
     if (taken.length >= ctx.config.delivery.maxCommitsPerPr) break;
-    if (c.item && (deps.get(c.item) ?? []).some((x) => heldItems.has(x))) { held.push({ sha: c.sha, why: 'it depends on a task that is held back' }); heldItems.add(c.item); continue; }
+    if (c.item && (heldItems.has(c.item) || (deps.get(c.item) ?? []).some((x) => heldItems.has(x)))) { held.push({ sha: c.sha, why: 'it depends on a task that is held back' }); heldItems.add(c.item); continue; }
     const parent = ctx.git.resolve(`${c.sha}^1`); const m = ctx.git.mergeTrees(parent, tip, c.sha);
     if (!m.clean) { held.push({ sha: c.sha, why: `it conflicts with the target in ${m.conflicts.slice(0, 5).join(', ')}`, conflict: true }); if (c.item) heldItems.add(c.item); continue; }
-    if (m.tree === ctx.git.tree(tip)) { present.push(c.sha); continue; }
+    // Nothing new: either the target has it already, or the commits before it in this pull request bring the same content.
+    if (m.tree === ctx.git.tree(tip)) { (tip === target || containsContent(ctx.git, parent, c.sha, target) ? present : taken).push(c.sha); continue; }
     tip = parent === tip ? c.sha : ctx.git.commitTree(m.tree, [tip], message(ctx, c.sha), author(ctx, c.sha));
     taken.push(c.sha);
   }
@@ -82,14 +89,14 @@ export function compose(ctx, d, queue, target) {
 }
 
 /** Run the checks for the combined result in a temporary working copy, so uncommitted files cannot influence them. */
-export async function checkCombined(ctx, { base, head, purpose = 'delivery' }) {
+export async function checkCombined(ctx, { base, head, purpose = 'delivery', scope = 'delivery' }) {
   const dir = path.join(ctx.root, '.devpilot', 'worktrees', `_delivery-${head.slice(0, 10)}`);
-  const clean = () => { if (!fs.existsSync(dir)) return; for (const l of ctx.config.workspace.link) { const p = path.join(dir, l); try { if (fs.lstatSync(p).isSymbolicLink()) { try { fs.unlinkSync(p); } catch { fs.rmdirSync(p); } } } catch { /* not linked */ } } ctx.git.run(['worktree', 'remove', '--force', dir], { allow: ['--force'], ok: true }); };
+  const clean = () => { if (!fs.existsSync(dir)) return; if (fs.existsSync(path.join(dir, '.git'))) unlinkShared(ctx, dir); ctx.git.run(['worktree', 'remove', '--force', dir], { allow: ['--force'], ok: true }); };
   clean(); ctx.git.run(['worktree', 'prune']);
   ctx.git.run(['worktree', 'add', '--detach', '--quiet', dir, head]);
   try {
-    for (const l of ctx.config.workspace.link) { const from = path.join(ctx.root, l); if (fs.existsSync(from) && !fs.existsSync(path.join(dir, l))) fs.symlinkSync(from, path.join(dir, l), 'junction'); }
-    const selection = selectChecks(ctx, { dir, changed: ctx.git.changedBetween(base, head), scope: 'delivery' });
+    linkShared(ctx, dir);
+    const selection = selectChecks(ctx, { dir, changed: ctx.git.changedBetween(base, head), scope, tree: ctx.git.tree(head) });
     const results = await runChecks(ctx, { dir, selection, purpose, commit: head });
     return { results, failed: results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status)), executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length };
   } finally { clean(); }
@@ -191,10 +198,18 @@ function push(ctx, sha, branch) {
   ctx.assertCoordinator(ctx.state); const { remote } = ctx.config.delivery; const there = ctx.git.remoteHead(remote, branch);
   if (!there.ok) fail('PUSH_FAILED', `Could not reach ${remote}: ${clip(there.error, 300)}`);
   if (there.sha === sha) return;
-  const r = ctx.git.run(['push', '--quiet', remote, `${sha}:refs/heads/${branch}`], { ok: true, timeout: 300_000 });
+  const r = ctx.git.run(['push', '--quiet', '--no-follow-tags', remote, `${sha}:refs/heads/${branch}`], { ok: true, timeout: 300_000 });
   if (r.code === 0) return;
   const now = ctx.git.remoteHead(remote, branch); if (now.ok && now.sha === sha) return;
   fail('PUSH_FAILED', `Pushing ${branch} was refused: ${clip(r.err, 400)}`);
+}
+
+/** The last look at what leaves this computer: every added line, the file names and the commit messages. */
+function safeToPush(ctx, from, plan) {
+  const added = ctx.git.added(from, plan.tip); const text = [...added.values()].join('\n');
+  if (findSecrets(text).length) fail('SECRETS', 'The change contains what looks like a secret, so it was not pushed.');
+  const messages = ctx.git.text(['log', '--format=%B', `${from}..${plan.tip}`]);
+  if (scanText(ctx, `${[...added.keys()].join('\n')}\n${text}\n${messages}`)) fail('IDENTITY', 'The change contains a name from the protected terms list, so it was not pushed.');
 }
 
 async function open(ctx, provider, route) {
@@ -211,14 +226,12 @@ async function open(ctx, provider, route) {
     const tip = fetchBranch(ctx, route.source); const base = ctx.git.mergeBase(target, tip) ?? target;
     if (containsContent(ctx.git, base, tip, target)) plan = { tip, taken: [], present: queue.map((c) => c.sha), held: [] }; else plan = { tip, taken: queue.map((c) => c.sha), present: [], held: [] };
     branch = route.source; pushes = false;
-  } else if (route.strategy === 'frozen-source') { plan = frozen(ctx, d, queue, target); branch = route.source || ctx.git.branch(); } else { plan = compose(ctx, d, queue, target); }
+  } else if (route.strategy === 'frozen-source') { plan = frozen(ctx, route, queue, target); branch = route.source || ctx.git.branch(); } else { plan = compose(ctx, d, queue, target, route.id); }
   if (plan.present.length) delivered(ctx, route, plan.present, 'already in the target branch');
   if (plan.held.some((h) => h.conflict)) ctx.store.transact((x, emit) => { for (const h of plan.held.filter((y) => y.conflict)) { const b = addBlocker(ctx, x, emit, { item: x.commits[h.sha].item, kind: 'technical', title: `${x.commits[h.sha].item ?? h.sha.slice(0, 10)} is not delivered yet: ${h.why}`, source: 'delivery', recommended: `Bring the newest ${route.target} into the working branch, then run: devpilot delivery retry ${route.id}` }); b.route = route.id; } });
   if (!plan.taken.length) { ctx.store.transact((x) => { routeState(x, route.id).stuck = plan.held.length ? queueMark(queueOf(ctx, x, route)) : null; }); return { changed: plan.present.length > 0, what: plan.held.length ? 'the waiting commits cannot be delivered yet' : 'already delivered' }; }
   // Safety checks on exactly what leaves this machine.
-  const diff = ctx.git.diff(target, plan.tip); const added = diff.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++')).join('\n');
-  if (!relay && findSecrets(added).length) fail('SECRETS', 'The change contains what looks like a secret, so it was not pushed.');
-  if (!relay && scanText(ctx, `${diff}\n${plan.taken.map((c) => message(ctx, c)).join('\n')}`)) fail('IDENTITY', 'The change contains a name from the protected terms list, so it was not pushed.');
+  if (!relay) safeToPush(ctx, target, plan);
   const tree = ctx.git.tree(plan.tip);
   if (s.failedTree === tree) return { changed: false, what: 'the combined checks failed on this content' };
   const checks = ctx.config.tests.units.length || ctx.config.tests.discover.length ? await checkCombined(ctx, { base: target, head: plan.tip }) : null;
@@ -227,11 +240,11 @@ async function open(ctx, provider, route) {
     return { changed: false, what: 'combined checks failed' };
   }
   const text = describe(ctx, d, plan.taken, checks);
+  // The server is asked before the state is locked, so a slow network does not stop other work.
+  let seq = (s.seq ?? 0) + 1; if (!branch) while (ctx.git.remoteHead(ctx.config.delivery.remote, `devpilot/${route.id}/${seq}`).sha) seq += 1;
   const key = ctx.store.transact((x, emit) => {
     ctx.assertCoordinator(x); const t = routeState(x, route.id); if (t.active) return null;
-    t.seq += 1; t.stuck = null; const k = `${route.id}-${t.seq}`; let name = branch ?? `devpilot/${route.id}/${t.seq}`;
-    if (!branch) while (ctx.git.remoteHead(ctx.config.delivery.remote, name).sha) { t.seq += 1; name = `devpilot/${route.id}/${t.seq}`; }
-    const id = branch ? k : `${route.id}-${t.seq}`;
+    t.seq = Math.max(t.seq + 1, seq); t.stuck = null; const name = branch ?? `devpilot/${route.id}/${t.seq}`; const id = `${route.id}-${t.seq}`;
     x.prs[id] = { key: id, route: route.id, branch: name, target: route.target, base: target, head: plan.tip, commits: plan.taken, items: plan.taken.map((c) => x.commits[c]?.item).filter(Boolean), pushes, ...text, state: 'creating', review: 'none', checks: 'none', tests: checks ? { executed: checks.executed, reused: checks.reused } : null, createdAt: nowIso(ctx.now()) };
     emit('delivery.prepared', { summary: `${plan.taken.length} verified commit(s) are ready for ${route.target}` });
     return id;
@@ -244,12 +257,14 @@ async function open(ctx, provider, route) {
 }
 
 /** For projects that allow no extra branches: push the working branch itself, only up to the last commit that may go. */
-function frozen(ctx, d, queue, target) {
-  const head = ctx.git.head(); const ok = new Set(queue.map((c) => c.sha)); let tip = null; const taken = [];
+function frozen(ctx, route, queue, target) {
+  const head = ctx.git.head(); const old = ctx.git.lines(['rev-list', '--reverse', '--topo-order', `${target}..${ctx.state.meta.branch?.baseline ?? target}`]).filter((x) => !ctx.state.commits[x]);
+  // Commits from before DevPilot Flow was started would be pushed along with the rest. That is for the user to decide.
+  if (old.length) ctx.store.transact((x, emit) => registerForeign(ctx, x, emit, old));
+  const d = ctx.state; const ok = new Set(queue.map((c) => c.sha)); let tip = null; const taken = [];
   for (const sha of ctx.git.lines(['rev-list', '--reverse', '--topo-order', `${target}..${head}`])) {
     const c = d.commits[sha];
-    if (c && on(c, '') && !ok.has(sha) && !DELIVERABLE.has(c.status)) break;
-    if (!c && d.meta.branch && !ctx.git.isAncestor(sha, d.meta.branch.baseline)) break;
+    if (!c || on(c, route.id) === 'returned' || (!ok.has(sha) && !DELIVERABLE.has(c.status))) break;
     tip = sha; if (ok.has(sha)) { taken.push(sha); if (taken.length >= ctx.config.delivery.maxCommitsPerPr) break; }
   }
   const present = tip ? [] : queue.filter((c) => ctx.git.isAncestor(c.sha, target)).map((c) => c.sha);
@@ -273,7 +288,7 @@ async function follow(ctx, provider, route, key) {
     if (pr.mergeable === false) notes.push(['conflict', `The pull request conflicts with ${route.target}. A person has to decide how to combine them`]);
     if (pr.checks === 'failed') notes.push(['checks', 'A required check of the pull request fails. Read its log, then add a task to correct it']);
     if (notes.length) ctx.store.transact((d, emit) => { const r = d.prs[key]; for (const [k, text] of notes) if (!r.notified?.[k]) { (r.notified ??= {})[k] = nowIso(ctx.now()); const b = addBlocker(ctx, d, emit, { kind: 'external', title: `${rec.title}: ${text}`, source: 'delivery', evidence: pr.url, recommended: text }); b.route = route.id; b.pr = key; } });
-    const amend = ctx.state.prs[key].amend; if (amend?.length) { amendNow(ctx, key, amend); return { changed: true, what: 'the pull request was extended as approved' }; }
+    const amend = ctx.state.prs[key].amend; if (amend?.length) { await amendNow(ctx, key, amend); return { changed: true, what: 'the pull request was extended as approved' }; }
     return { changed, what: `review ${pr.review}, checks ${pr.checks}` };
   }
   if (pr.state === 'closed') {
@@ -306,11 +321,27 @@ export function finishMerge(ctx, route, key, pr = {}, tip = null) {
   delivered(ctx, route, rec.commits, `merged in ${rec.url || rec.id}`);
 }
 
+const addable = (d, rec, items) => {
+  const list = commitsInOrder(d).filter((c) => items.includes(c.item) && DELIVERABLE.has(c.status) && on(c, rec.route) === 'waiting'); const none = items.filter((i) => !list.some((c) => c.item === i));
+  if (none.length) fail('NOTHING_TO_ADD', `${none.join(', ')} ${none.length === 1 ? 'has' : 'have'} no verified commit that is waiting, so nothing can be added.`);
+  return list;
+};
+/** Refuse a request to extend a pull request before the user is asked about something that cannot be done. */
+export function checkAmend(ctx, key, items) {
+  const rec = ctx.state.prs[key]; if (rec?.state !== 'open') fail('NOT_OPEN', `Pull request ${key} is not open.`);
+  addable(ctx.state, rec, items);
+}
+
 /** Extend an open pull request, only after the user approved exactly these tasks. Adds commits and never rewrites any. */
-export function amendNow(ctx, key, items) {
-  const d = ctx.state; const rec = d.prs[key]; const add = commitsInOrder(d).filter((c) => items.includes(c.item) && DELIVERABLE.has(c.status) && on(c, rec.route) === 'waiting');
-  const plan = compose(ctx, d, add, rec.head); if (!plan.taken.length) fail('NOTHING_TO_ADD', 'Those tasks have no commit that can be added.');
-  if (plan.held.length) fail('CONFLICT', `Cannot extend the pull request: ${plan.held[0].why}.`);
+export async function amendNow(ctx, key, items) {
+  const d = ctx.state; const rec = d.prs[key]; const add = addable(d, rec, items);
+  // Problems are for the user to look at. Asking again with every check of the pull request would not change them.
+  const stop = (code, text) => { ctx.store.transact((x) => { x.prs[key].amend = null; }); fail(code, text); };
+  const plan = compose(ctx, d, add, rec.head, rec.route); if (!plan.taken.length) stop('NOTHING_TO_ADD', 'Those tasks have no commit that can be added.');
+  if (plan.held.length) stop('CONFLICT', `Cannot extend the pull request: ${plan.held[0].why}.`);
+  try { safeToPush(ctx, rec.head, plan); } catch (e) { stop(e.code, e.message); }
+  const checks = ctx.config.tests.units.length || ctx.config.tests.discover.length ? await checkCombined(ctx, { base: rec.base, head: plan.tip }) : null;
+  if (checks?.failed.length) stop('CHECKS_FAILED', `The pull request was not extended, because these checks fail with the added tasks: ${checks.failed.map((f) => f.unit).slice(0, 5).join(', ')}. Correct them, then ask again.`);
   push(ctx, plan.tip, rec.branch);
-  ctx.store.transact((x, emit) => { const r = x.prs[key]; r.head = plan.tip; r.commits = [...r.commits, ...plan.taken]; r.items = [...new Set([...r.items, ...items])]; r.amend = null; r.notified = {}; for (const c of plan.taken) (x.commits[c].routes ??= {})[r.route] = { status: 'pr_open', pr: key }; setItems(x, plan.taken, 'pr_open', 'added to the open pull request', ctx.now()); for (const b of openBlockers(x)) if (b.pr === key) Object.assign(b, { status: 'resolved', resolution: 'The requested changes were added', closedAt: nowIso(ctx.now()) }); emit('pr.amended', { summary: `${items.join(', ')} added to pull request ${r.id}, as approved` }); });
+  ctx.store.transact((x, emit) => { const r = x.prs[key]; r.head = plan.tip; r.commits = [...r.commits, ...plan.taken]; r.items = [...new Set([...r.items, ...plan.taken.map((c) => x.commits[c].item)])]; r.amend = null; r.notified = {}; for (const c of plan.taken) (x.commits[c].routes ??= {})[r.route] = { status: 'pr_open', pr: key }; setItems(x, plan.taken, 'pr_open', 'added to the open pull request', ctx.now()); for (const b of openBlockers(x)) if (b.pr === key) Object.assign(b, { status: 'resolved', resolution: 'The requested changes were added', closedAt: nowIso(ctx.now()) }); emit('pr.amended', { summary: `${items.join(', ')} added to pull request ${r.id}, as approved` }); });
 }

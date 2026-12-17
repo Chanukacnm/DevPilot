@@ -109,11 +109,12 @@ export function checkPlan(plan, existing = {}) {
   return { errors, warnings, items };
 }
 
-/** What was agreed for an item. A change here after approval needs a new approval. */
-export const scopeHash = (it) => hashOf({
+const contract = (it) => ({
   kind: it.kind, title: it.title, objective: it.objective ?? '', requirements: asArray(it.requirements), acceptance: asArray(it.acceptance).map((a) => a.text ?? a),
   gates: asArray(it.gates).map((g) => [g.kind, g.title, g.decision ?? '']), deferred: !!it.deferred, risk: it.risk ?? 'normal',
 });
+/** What was agreed for an item, including what its builder is told and may change. A change here needs a new approval. */
+export const scopeHash = (it) => hashOf({ ...contract(it), description: it.description ?? '', files: asArray(it.planned ?? it.files), tests: asArray(it.tests) });
 export const planHash = (items) => hashOf(Object.values(items).map((i) => [i.id, scopeHash(i)]).sort((a, b) => (a[0] < b[0] ? -1 : 1)));
 
 export function applyPlan(state, plan, { now = Date.now(), source = 'plan' } = {}) {
@@ -122,7 +123,7 @@ export function applyPlan(state, plan, { now = Date.now(), source = 'plan' } = {
   const added = []; const changed = []; const reopened = [];
   for (const raw of plan.items) {
     const old = state.items[raw.id];
-    const acceptance = raw.acceptance ? raw.acceptance.map((t, i) => ({ id: `AC-${i + 1}`, text: t })) : old?.acceptance ?? [];
+    const acceptance = raw.acceptance ? raw.acceptance.map((t, i) => (old?.acceptance?.[i]?.text === t ? old.acceptance[i] : { id: `AC-${i + 1}`, text: t })) : old?.acceptance ?? [];
     const next = {
       parent: null, dependsOn: [], requirements: [], files: [], resources: [], tests: [], gates: [], priority: 'normal', risk: 'normal', workstream: 'default', role: 'builder', objective: '', description: '',
       impl: 'proposed', verification: 'none', delivery: 'none', activation: 'not_applicable', hold: null, cycle: 0, history: [], createdAt: nowIso(now), source,
@@ -135,17 +136,25 @@ export function applyPlan(state, plan, { now = Date.now(), source = 'plan' } = {
     if (next.gates.some((g) => g.kind === 'production') && next.activation === 'not_applicable') next.activation = 'gated';
     if (next.deferred) next.hold = { kind: 'deferred', reason: next.hold?.reason ?? 'Deferred in the plan', at: nowIso(now) };
     else if (next.hold?.kind === 'deferred') next.hold = null;
+    // "files" grows while the task is worked on. The agreement is about the files that were planned.
+    next.planned = raw.files ?? old?.planned ?? old?.files ?? [];
+    if (old && raw.files && hashOf(raw.files) === hashOf(old.planned ?? old.files)) next.files = old.files;
+    // Finished work stays finished when only its instructions are worded differently.
+    if (old?.verification === 'verified' && hashOf(contract(old)) === hashOf(contract(next))) Object.assign(next, { description: old.description, files: old.files, planned: old.planned ?? old.files, tests: old.tests });
     next.scope = scopeHash(next);
     if (!old) added.push(raw.id);
     else if (old.scope !== next.scope) {
       changed.push(raw.id);
+      // A yes to a risk was given for the task as it was. The user is asked again for the new one.
+      for (const g of next.gates) if (['security-approval', 'production'].includes(g.kind) && g.status === 'cleared') Object.assign(g, { status: 'open', evidence: '' });
+      if (next.activation !== 'not_applicable') next.activation = 'gated';
       next.history = [...old.history, { at: nowIso(now), event: 'scope changed', note: clip(source, 120) }];
       // Work that has begun gets a new round of reviews for the new scope. Committed work starts from the newest commit,
       // and unfinished work keeps its working copy. A running agent still has the old assignment, so its result no longer counts.
       if (old.verification === 'verified' && old.delivery !== 'none') Object.assign(next, { impl: 'proposed', verification: 'none', delivery: 'none', cycle: 0, round: (old.round ?? 0) + 1, snapshot: null, base: null, workspace: '', commit: null, retests: 0, earlierCommits: [...(old.earlierCommits ?? []), ...(old.commit ? [old.commit] : [])] });
       else if (!['proposed', 'ready'].includes(old.impl)) Object.assign(next, { impl: 'interrupted', verification: 'none', cycle: 0, round: (old.round ?? 0) + 1, retests: 0 });
       if (!['proposed', 'ready'].includes(old.impl)) {
-        reopened.push(raw.id);
+        reopened.push(raw.id); next.acceptance = acceptance.map(({ id, text }) => ({ id, text }));
         for (const w of Object.values(state.workers)) if (w.item === raw.id && ['reserved', 'running'].includes(w.status)) Object.assign(w, { status: 'discarded', endedAt: nowIso(now), note: 'The scope of the task changed' });
       }
     }

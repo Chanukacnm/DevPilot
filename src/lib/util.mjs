@@ -66,8 +66,9 @@ export function insideRoot(root, candidate) {
   const base = fs.realpathSync.native(root);
   const abs = path.resolve(base, candidate);
   let probe = abs; const rest = [];
-  while (!fs.existsSync(probe)) { rest.unshift(path.basename(probe)); const up = path.dirname(probe); if (up === probe) break; probe = up; }
-  const real = path.join(fs.realpathSync.native(probe), ...rest);
+  while (!fs.lstatSync(probe, { throwIfNoEntry: false })) { rest.unshift(path.basename(probe)); const up = path.dirname(probe); if (up === probe) break; probe = up; }
+  let at; try { at = fs.realpathSync.native(probe); } catch { fail('PATH_OUTSIDE', `Path leads through a link without a target: ${candidate}`); }
+  const real = path.join(at, ...rest);
   const rel = path.relative(base, real);
   if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) fail('PATH_OUTSIDE', `Path is outside the project: ${candidate}`);
   return { abs: real, rel: toPosix(rel) };
@@ -80,6 +81,7 @@ export function globToRegExp(glob) {
   if (globCache.has(key)) return globCache.get(key);
   let g = toPosix(key).replace(/^\.\//, '');
   if (g.endsWith('/')) g += '**';
+  if ((g.match(/\{/g) ?? []).length !== (g.match(/\}/g) ?? []).length) g = g.replace(/[{}]/g, '?'); // a brace that belongs to the name
   let out = ''; let depth = 0;
   for (let i = 0; i < g.length; i++) {
     const c = g[i];
@@ -108,24 +110,31 @@ export function globsOverlap(a, b) {
   return p.startsWith(q) || q.startsWith(p);
 }
 
+const NAME = '(?<![A-Za-z0-9])[A-Za-z0-9_.-]{0,40}?(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|account[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|connection[_-]?string|credential)s?(?:[_-][A-Za-z0-9_-]{0,30})?';
 const SECRET_PATTERNS = [
   ['private key', /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g],
   ['cloud access key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
   ['source-host token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{20,})\b/g],
-  ['API key', /\bsk-[A-Za-z0-9_-]{20,}\b/g],
+  ['API key', /\bsk-[A-Za-z0-9_-]{20,}\b|\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}\b|\bAIza[A-Za-z0-9_-]{35}|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g],
+  ['package token', /\bnpm_[A-Za-z0-9]{30,}\b|\bpypi-[A-Za-z0-9_-]{30,}/g],
+  ['storage or bus key', /\b(?:AccountKey|SharedAccessKey|SharedAccessSignature)\s*=\s*[A-Za-z0-9+/%=]{20,}/gi],
+  ['source-host token', /(?<![A-Za-z0-9])(?:[A-Za-z0-9]{76}AZDO[A-Za-z0-9]{4})(?![A-Za-z0-9])/g],
   ['chat token', /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g],
   ['signed token', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
   ['credentials in a URL', /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@'"]+:[^\s/@'"]{3,}@/gi],
-  ['assigned secret', /\b(?:password|passwd|secret|api[_-]?key|access[_-]?token|client[_-]?secret|connection[_-]?string)\b["']?\s*[:=]\s*["'][^"'\s]{8,}["']/gi],
+  ['assigned secret', new RegExp(`${NAME}["'\`]?\\s*(?::=|=>|[:=])\\s*["'\`](?<value>[^"'\`\\s]{8,})["'\`]`, 'gi')],
+  // Without quotes, as in .env and YAML files: only a whole line counts, and the value has to look like one.
+  ['assigned secret', new RegExp(`^[ \\t]*(?:export[ \\t]+|-[ \\t]+)?${NAME}[ \\t]*[:=][ \\t]*(?<value>(?=[^\\s]*[0-9])(?=[^\\s]*[A-Za-z])[A-Za-z0-9+/_=.~!@#$%^&*-]{12,})[ \\t]*$`, 'gim')],
 ];
-const PLACEHOLDER = /(example|placeholder|changeme|change-me|your[-_]|dummy|fake|test|sample|redacted|xxxx|<[^>]+>|\$\{|process\.env)/i;
+/** The value itself is a stand-in, not a secret that happens to contain such a word. */
+const PLACEHOLDER = /^(?:<.*>|\$\{?.*|%.*%|\{\{.*\}\}|process\.env.*|.*(?:\.env|getenv|config|settings|secrets?)[.([].*|[x*.]{4,}|(?:your|my|the|an?)[-_ ].*|(?:example|placeholder|change[-_]?me|dummy|fake|test|sample|redacted|secret|password|not[-_]a[-_]real)(?:[-_ ]?(?:example|placeholder|value|secret|password|passwd|token|key|only|here|data|please|\d{1,4}))*)$/i;
 
 /** Secrets found in text, by kind only. The value itself is never returned. */
 export function findSecrets(text) {
   const hits = [];
   for (const [kind, re] of SECRET_PATTERNS) {
     for (const m of String(text).matchAll(re)) {
-      if (kind === 'assigned secret' && PLACEHOLDER.test(m[0])) continue;
+      if (m.groups?.value !== undefined && PLACEHOLDER.test(m.groups.value)) continue;
       hits.push({ kind, line: String(text).slice(0, m.index).split('\n').length });
     }
   }
@@ -133,8 +142,16 @@ export function findSecrets(text) {
 }
 export function redact(text) {
   let out = String(text ?? '');
-  for (const [kind, re] of SECRET_PATTERNS) out = out.replace(re, `[redacted ${kind}]`);
+  for (const [kind, re] of SECRET_PATTERNS) out = out.replace(re, (...a) => { const g = a.at(-1); const v = typeof g === 'object' && g ? g.value : undefined; return v === undefined ? `[redacted ${kind}]` : PLACEHOLDER.test(v) ? a[0] : a[0].replace(v, `[redacted ${kind}]`); });
+  // A token can also be the user name in an address. The plain "git@" of SSH addresses is not a secret.
+  out = out.replace(/\b([a-z][a-z0-9+.-]*:\/\/)(?!git@)[^\s/@'"]+@/gi, '$1[redacted]@');
   return out.replace(/\b(authorization\s*:\s*(?:bearer|basic)\s+)\S+/gi, '$1[redacted]');
+}
+/** The same for every text inside a value, so that structured data stays readable for programs. */
+export function redactDeep(v) {
+  if (typeof v === 'string') return redact(v);
+  if (Array.isArray(v)) return v.map(redactDeep);
+  return v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, redactDeep(x)])) : v;
 }
 export const clip = (text, max = 400) => { const s = String(text ?? ''); return s.length > max ? `${s.slice(0, max - 1)}…` : s; };
 

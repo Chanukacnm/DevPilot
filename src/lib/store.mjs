@@ -6,17 +6,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { clone, fail, nowIso, readJson, sha256, shortId, sleepSync, writeFileAtomic } from './util.mjs';
+import { clone, fail, nowIso, readJson, redactDeep, sha256, shortId, sleepSync, writeFileAtomic } from './util.mjs';
 
 export const SCHEMA_VERSION = 1;
 const COLLECTIONS = ['items', 'findings', 'reviews', 'snapshots', 'workers', 'evidence', 'runs', 'decisions', 'blockers', 'approvals', 'commits', 'prs', 'routes', 'sources', 'instructions', 'notifications', 'stages', 'sessions', 'capabilities', 'patterns'];
-const LOCK_STALE_MS = 30_000;
+const LOCK_STALE_MS = 30_000; // for owners that cannot be checked, for example on another computer
+const LOCK_REUSED_MS = 3_600_000; // after this the process number must belong to another program
 
 export const emptyState = () => ({ schema: SCHEMA_VERSION, meta: {}, ...Object.fromEntries(COLLECTIONS.map((c) => [c, {}])) });
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
-/** Cross-process lock. A lock is taken over only when its owner is gone, or it is too old to belong to live work. */
+/** Cross-process lock. It is never taken from a process that still runs here, however long that one needs. */
 export function withLock(file, fn, { timeoutMs = 15_000, staleMs = LOCK_STALE_MS } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const token = `${process.pid}-${shortId(6)}`;
@@ -31,8 +32,8 @@ export function withLock(file, fn, { timeoutMs = 15_000, staleMs = LOCK_STALE_MS
       if (!['EEXIST', 'EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
       let owner = null; let age = 0;
       try { age = Date.now() - fs.statSync(file).mtimeMs; owner = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* being created or removed */ }
-      const dead = owner ? owner.host === os.hostname() && !alive(owner.pid) : age > 2_000;
-      if (dead || age > staleMs) {
+      const here = owner?.host === os.hostname();
+      if (!owner ? age > 2_000 : here ? !alive(owner.pid) || age > Math.max(staleMs, LOCK_REUSED_MS) : age > staleMs) {
         // Rename first: only one waiter can win the rename, so two waiters never both remove a lock.
         const grave = `${file}.${token}.stale`;
         try {
@@ -58,7 +59,7 @@ function diffState(before, after) {
     const a = before[c] ?? {}; const b = after[c] ?? {};
     for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
       if (!(k in b)) patch[`${c}/${k}`] = null;
-      else if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) patch[`${c}/${k}`] = b[k];
+      else if (JSON.stringify(a[k]) !== JSON.stringify(b[k])) { b[k] = redactDeep(b[k]); patch[`${c}/${k}`] = b[k]; } // what looks like a secret is never stored
     }
   }
   return patch;
@@ -83,6 +84,7 @@ export class Store {
     this.snapshotFile = path.join(this.stateDir, 'snapshot.json');
     this.lockFile = path.join(this.stateDir, 'state.lock');
     this.clock = clock;
+    this.lockWaitMs = 15_000;
   }
 
   get exists() { return fs.existsSync(this.journalFile) || fs.existsSync(this.snapshotFile); }
@@ -110,7 +112,7 @@ export class Store {
     try { snap = readJson(this.snapshotFile, null); } catch { snap = null; } // rebuilt from the journal below
     if (snap && snap.schema > SCHEMA_VERSION) fail('SCHEMA_NEWER', `This project was written by a newer version of DevPilot Flow (schema ${snap.schema}). Update the plugin.`);
     const size = fs.existsSync(this.journalFile) ? fs.statSync(this.journalFile).size : 0;
-    if (snap && snap.offset > size) snap = null;
+    if (snap && snap.offset > size) fail('JOURNAL_CORRUPT', 'The state journal is missing or shorter than it was, so nothing was changed. Put the file back from a backup, or continue from the last snapshot with: devpilot doctor --restore-snapshot');
     const base = snap ?? { seq: 0, hash: '', offset: 0, state: emptyState() };
     const { entries, end, torn } = this.readJournal(base.offset);
     const state = { ...emptyState(), ...base.state };
@@ -146,7 +148,7 @@ export class Store {
       if (!events.length) events.push({ type: 'state.updated' });
       let { seq, hash } = cur; let out = '';
       events.forEach((ev, i) => {
-        const body = { seq: ++seq, ts: nowIso(this.clock()), actor, ...ev, patch: i === events.length - 1 ? patch : {} };
+        const body = { seq: ++seq, ts: nowIso(this.clock()), actor, ...redactDeep(ev), patch: i === events.length - 1 ? patch : {} };
         hash = chain(hash, body);
         out += `${JSON.stringify({ ...body, hash })}\n`;
       });
@@ -156,6 +158,18 @@ export class Store {
       const offset = fs.statSync(this.journalFile).size;
       writeFileAtomic(this.snapshotFile, JSON.stringify({ schema: SCHEMA_VERSION, seq, hash, offset, state: draft }));
       return result;
+    }, { timeoutMs: this.lockWaitMs });
+  }
+
+  /** The journal was lost, but the snapshot is readable. The person decides to go on from it. The damaged journal is kept. */
+  restoreFromSnapshot() {
+    return withLock(this.lockFile, () => {
+      const snap = readJson(this.snapshotFile, null); if (!snap?.state) fail('NO_SNAPSHOT', 'There is no readable snapshot.');
+      if (fs.existsSync(this.journalFile)) fs.renameSync(this.journalFile, `${this.journalFile}.damaged-${Date.now()}`);
+      fs.renameSync(this.snapshotFile, `${this.snapshotFile}.used-${Date.now()}`);
+      const body = { seq: 1, ts: nowIso(this.clock()), actor: 'user', type: 'state.restored', summary: 'The journal was lost. Work continues from the last snapshot', patch: diffState(emptyState(), snap.state) }; const hash = chain('', body);
+      fs.writeFileSync(this.journalFile, `${JSON.stringify({ ...body, hash })}\n`); const l = this.load();
+      writeFileAtomic(this.snapshotFile, JSON.stringify({ schema: SCHEMA_VERSION, seq: l.seq, hash: l.hash, offset: l.offset, state: l.state })); return l.seq;
     });
   }
 
@@ -171,7 +185,7 @@ export class Store {
       hash = recorded; expected = e.seq + 1; applyPatch(state, e.patch ?? {});
     }
     if (torn) problems.push('The last entry was cut off by an interruption (recovered automatically on the next change)');
-    const live = this.load();
+    let live; try { live = this.load(); } catch (e) { problems.push(e.message); return { ok: false, entries: entries.length, problems }; }
     if (!problems.length && JSON.stringify(sortTop(live.state)) !== JSON.stringify(sortTop({ ...emptyState(), ...state }))) problems.push('The snapshot does not match the journal');
     return { ok: problems.length === 0, entries: entries.length, problems };
   }

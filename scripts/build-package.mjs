@@ -34,7 +34,7 @@ export function unzip(buf) {
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const open = git.dirty(); if (open.length && !process.argv.includes('--allow-changes')) { console.error(`Commit first. ${open.length} file(s) are not committed: ${open.slice(0, 5).map((d) => d.file).join(', ')}`); process.exit(1); }
-  const check = spawnSync(process.execPath, [path.join(root, 'scripts/check.mjs')], { encoding: 'utf8' }); process.stdout.write(check.stdout); if (check.status) process.exit(1);
+  const check = spawnSync(process.execPath, [path.join(root, 'scripts/check.mjs')], { encoding: 'utf8' }); process.stdout.write(check.stdout); if (check.status !== 0) process.exit(1); // null: it was stopped or never started
   const { version } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')); const commit = git.head();
   const rows = git.zlist(['ls-tree', '-r', '-z', commit]).map((r) => { const t = r.indexOf('\t'); return { name: r.slice(t + 1), mode: r.startsWith('100755') ? 0o755 : 0o644 }; }).filter((f) => PACKED.test(f.name));
   const files = rows.map((f) => ({ ...f, data: git.run(['show', `${commit}:${f.name}`], { raw: true }).out })).sort((a, b) => (a.name < b.name ? -1 : 1));

@@ -6,11 +6,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { clip, nowIso, redact, toPosix } from '../src/lib/util.mjs';
-import { createContext, findRoot, releaseCoordinator } from '../src/lib/context.mjs';
+import { continueSession, createContext, findRoot, foreignState, isCoordinator, releaseCoordinator } from '../src/lib/context.mjs';
 import { activate } from '../src/lib/activation.mjs';
-import { parseAnswer, resolveApproval } from '../src/lib/approvals.mjs';
-import { agentStarted, completeWorker, interruptSession, launchDecision, parseResult, touchWorker, workerLost } from '../src/lib/workers.mjs';
+import { looksLikeAnswer, parseAnswer, resolveApproval, typed, unclear } from '../src/lib/approvals.mjs';
+import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
 import { applyStage } from '../src/lib/bootstrap.mjs';
+import { applyInbox } from '../src/lib/engine.mjs';
 import { desktopNotices, takeNotices } from '../src/lib/notify.mjs';
 import { briefing, isContinuePrompt, stopDecision } from '../src/lib/continuation.mjs';
 
@@ -18,17 +19,37 @@ const out = (v) => { process.stdout.write(JSON.stringify(v)); };
 const context = (event, text) => { if (text) out({ hookSpecificOutput: { hookEventName: event, additionalContext: text } }); };
 const deny = (reason) => out({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
 
+const plain = (s) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const active = (ctx) => ctx.state.meta.activation?.status === 'ACTIVE';
-const isCoordinator = (ctx) => { const c = ctx.state.meta.coordinator; return !!c && c.session === ctx.session && !c.released; };
 const bump = (ctx, key) => ctx.store.transact((d) => { d.meta.metrics = { ...d.meta.metrics, [key]: (d.meta.metrics?.[key] ?? 0) + 1 }; });
 
 // Git commands that would bypass the engine. Agents work in their own copy and only the engine commits.
-const GIT_CHANGE = /\bgit\b(?:\s+(?:-[cC]\s+\S+|--[\w-]+(?:=\S+)?))*\s+(commit|push|reset|rebase|stash|checkout|switch|merge|cherry-pick|revert|clean|worktree|branch\s+-[dDmM]|tag|update-ref|am|apply\s+--index)\b/;
-const STATE = /(^|\/)\.devpilot\/(?!docs\/)/;
+const VALUE = String.raw`(?:"[^"]*"|'[^']*'|\S+)`;
+const GIT_CHANGE = new RegExp(String.raw`(?:^|[\s;&|("'\`/\\])git(?:\.exe)?["']?(?:\s+(?:-[cC]\s+${VALUE}|--(?:git-dir|work-tree|namespace|exec-path)(?:=|\s+)${VALUE}|--?[\w-]+(?:=${VALUE})?))*\s+["']?(?:commit|push|pull|reset|restore|rebase|stash|checkout|switch|merge|cherry-pick|revert|clean|rm|mv|worktree|branch\s+-[dDmMf]|tag|update-ref|symbolic-ref|reflog|am|apply\s+--index|config\s+(?!--(?:get|list)|-l\b))\b`, 'i');
+const STATE = /(^|\/)\.devpilot\/(?!docs\/)/i;
+// Saved state is changed by the engine only, and hooks are started by Claude Code only. This stops mistakes and plain
+// attempts. It cannot stop a program that hides what it does, because agents run with the rights of the user.
+const FORGED = /\bhook\.mjs\b[^|;&\n]*\b(?:session-start|user-prompt|pre-tool|post-tool|agent-start|agent-stop|pre-compact|stop|config-change|session-end)\b|\.devpilot[\\/]+(?:state|inbox)\b|devpilot-id\b/i;
+
+const last = (ctx, agent) => Object.values(ctx.state.workers).filter((x) => x.agentId === agent).at(-1) ?? null;
+const WITHDRAWN = (w) => `Your assignment ${w.id} is over (${w.status}${w.note ? `: ${clip(w.note, 200)}` : ''}). Its work may have been handed to another agent, so change nothing more. Stop and say so in one sentence.`;
+
+/** Hand over what an agent returned, or ask it to correct its answer. */
+function finished(ctx, e) {
+  const text = e.last_assistant_message ?? ''; const result = parseResult(text); const w = Object.values(ctx.state.workers).find((x) => x.agentId === e.agent_id && ['running', 'reserved'].includes(x.status));
+  if (!result && (!w || w.untracked)) { if (w) workerLost(ctx, e.agent_id, 'finished'); return; }
+  const own = result && (result.ticket === w?.id || !w || ctx.state.workers[result.ticket]?.agent === w.agent);
+  const r = own ? completeWorker(ctx, result.ticket, result, { runtime: true, agentId: e.agent_id, applyStage }) : { accepted: false, reason: `Your final message must contain the JSON result for ${w?.id}.` };
+  if (r.accepted || r.final) return;
+  const tries = ctx.store.transact((d) => { const x = d.workers[result?.ticket] ?? d.workers[w?.id]; if (!x) return 99; x.corrections = (x.corrections ?? 0) + 1; x.note = clip(r.reason, 600); return x.corrections; });
+  if (tries <= 3) return out({ decision: 'block', reason: `DevPilot Flow could not accept the result. ${r.reason}\n\nCorrect it and send the complete JSON block again.` });
+  workerLost(ctx, e.agent_id, `no usable result after ${tries - 1} corrections: ${clip(r.reason, 300)}`);
+}
 
 const handlers = {
   'session-start'(ctx, e) {
     if (ctx.state.meta.activation?.status !== 'ACTIVE') return;
+    continueSession(ctx); // after "/clear" the same process goes on with a new session ID
     // Plugins, hooks and agents are loaded when a session starts, so this is the moment to confirm what really runs.
     activate(ctx, { sessionStarted: e.source !== 'compact' });
     if (['startup', 'resume', 'clear'].includes(e.source) && isCoordinator(ctx) && e.source !== 'clear') ctx.store.transact((d, emit) => interruptSession(ctx, d, emit));
@@ -36,10 +57,11 @@ const handlers = {
   },
 
   'user-prompt'(ctx, e) {
-    const text = String(e.prompt ?? ''); const a = parseAnswer(text);
+    const text = typed(e.prompt); const a = parseAnswer(text);
     if (a) {
       const done = []; const bad = [];
-      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
+      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
+      if (a.answer === 'approved' && a.ids.some((id) => ctx.state.approvals[id]?.kind === 'plugin' && ctx.state.approvals[id].status === 'approved')) activate(ctx);
       return context('UserPromptSubmit', `${done.length ? `The user ${a.answer} ${done.join(', ')}. This is recorded. Now run "devpilot next" and continue.` : ''}${bad.length ? ` Not recorded: ${bad.join('; ')}` : ''}`.trim());
     }
     if (active(ctx) && isCoordinator(ctx) && isContinuePrompt(text)) { bump(ctx, 'manualContinues'); context('UserPromptSubmit', 'Run "devpilot next" to continue from the saved state.'); }
@@ -50,15 +72,18 @@ const handlers = {
     if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
       const file = input.file_path ?? input.notebook_path; if (!file) return;
       const rel = toPosix(path.relative(ctx.root, path.resolve(e.cwd ?? ctx.root, file)));
-      if (STATE.test(`/${rel}`) && !/^\.devpilot\/(worktrees|config\.json)/.test(rel)) return deny('DevPilot Flow keeps its records here and changes them only itself. Use the "devpilot" command.');
-      const w = agent ? Object.values(ctx.state.workers).find((x) => x.agentId === agent && x.status === 'running') : null;
-      if (!w) return;
+      if (STATE.test(`/${rel}`) && !/^\.devpilot\/(worktrees\/|config\.json$)/i.test(rel)) return deny('DevPilot Flow keeps its records here and changes them only itself. Use the "devpilot" command.');
+      const w = agent ? settleAgent(ctx, agent, path.resolve(e.cwd ?? ctx.root, file)) ?? last(ctx, agent) : null;
+      if (!w || w.untracked) return;
+      if (w.status !== 'running') return deny(WITHDRAWN(w));
       if (w.role === 'reviewer') return deny('A reviewer does not change files. Report a finding instead.');
       const item = ctx.state.items[w.item];
-      if (item?.workspace && !rel.startsWith(`${item.workspace}/`)) return deny(`Work on ${item.id} belongs in ${path.join(ctx.root, item.workspace)}. This file is outside it.`);
-      if (w.stage && !rel.startsWith('.devpilot/docs/')) return deny('In this stage only documents in .devpilot/docs are written.');
+      if (item?.workspace && !rel.toLowerCase().startsWith(`${item.workspace}/`.toLowerCase())) return deny(`Work on ${item.id} belongs in ${path.join(ctx.root, item.workspace)}. This file is outside it.`);
+      if (w.stage && !rel.toLowerCase().startsWith('.devpilot/docs/')) return deny('In this stage only documents in .devpilot/docs are written.');
       return;
     }
+    if (tool === 'AskUserQuestion') { if (input.answers && Object.keys(input.answers).length) deny('Only the user answers questions. Ask again without answers.'); return; }
+    if (['CronCreate', 'ScheduleWakeup', 'SendMessage', 'RemoteTrigger'].includes(tool)) { if (looksLikeAnswer(JSON.stringify(input))) deny('An answer to an approval request can only be typed or chosen by the user. It cannot be scheduled or sent.'); return; }
     if (['Agent', 'Task'].includes(tool)) {
       if (!active(ctx) || !(isCoordinator(ctx) || agent)) return;
       const parent = agent ? Object.values(ctx.state.workers).find((x) => x.agentId === agent && !x.untracked) : null;
@@ -67,8 +92,10 @@ const handlers = {
       if (!r.allow) deny(r.reason);
       return;
     }
-    if (['Bash', 'PowerShell'].includes(tool) && agent && Object.values(ctx.state.workers).some((x) => x.agentId === agent && x.status === 'running' && !x.untracked)) {
-      const c = String(input.command ?? '');
+    if (['Bash', 'PowerShell'].includes(tool) && FORGED.test(String(input.command ?? ''))) return deny('Saved state and hooks of DevPilot Flow are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
+    if (['Bash', 'PowerShell'].includes(tool) && agent) {
+      const c = String(input.command ?? ''); const w = settleAgent(ctx, agent, c) ?? last(ctx, agent); if (!w || w.untracked) return;
+      if (w.status !== 'running') return deny(WITHDRAWN(w));
       if (GIT_CHANGE.test(c)) return deny('DevPilot Flow makes commits and pushes itself after verification. Leave your changes in the working folder.');
       if (/\bdevpilot\b(?!\s+(capability\s+run|status|show|help))/.test(c.replace(/\.devpilot|devpilot-/g, ''))) return deny('Only the coordinator runs this command. Report your result in your final message.');
     }
@@ -76,33 +103,36 @@ const handlers = {
 
   'post-tool'(ctx, e) {
     if (e.agent_id) touchWorker(ctx, e.agent_id);
+    if (['Agent', 'Task'].includes(e.tool_name)) { if (active(ctx)) agentLaunched(ctx, { toolUseId: e.tool_use_id, agentId: e.tool_response?.agentId ?? null }); return; }
     if (e.tool_name !== 'AskUserQuestion') return;
-    // An answer counts only when the user gave it. If the model put answers into its own question, nothing is recorded.
-    if (e.tool_input?.answers && Object.keys(e.tool_input.answers).length) return;
     const answers = e.tool_response?.answers ?? {}; const told = [];
     for (const [q, v] of Object.entries(answers)) {
-      const id = /\b(A-\d{1,6})\b/.exec(q)?.[1]; if (!id) continue; const value = [v].flat().join(', ');
-      const yes = /^\s*approve\b/i.test(value); const no = /^\s*(reject|decline)\b/i.test(value); if (!yes && !no) continue;
+      // The question has to show what is approved: the ID and the title. Other dialogs never count as an approval.
+      const id = /\b(A-\d{1,6})\b/.exec(q)?.[1]; const ap = ctx.state.approvals[id]; if (!ap || !plain(q).includes(plain(ap.title))) continue; const value = [v].flat().join(', ');
+      const yes = /^\s*approved?\b/i.test(value); const no = /^\s*(reject|decline)d?\b/i.test(value); if (!yes && !no) continue;
+      if (yes && unclear(ap, value.replace(/^\s*approved?[\s:,-]*/i, '').replace(/^\((?:recommended)\)$/i, ''))) continue;
       ctx.store.transact((d, emit) => { const r = resolveApproval(ctx, d, emit, id, yes ? 'approved' : 'rejected', { source: 'user-question', session: ctx.session, text: `${q} → ${value}`, note: value.replace(/^\s*(approve|reject|decline)d?[\s:,-]*/i, '') }); if (r.changed) told.push(`${id} ${r.approval.status}`); });
     }
     if (told.length) context('PostToolUse', `Recorded: ${told.join(', ')}. Run "devpilot next".`);
   },
 
+  'tool-failed'(ctx, e) { if (active(ctx) && ['Agent', 'Task'].includes(e.tool_name)) launchFailed(ctx, e.tool_use_id); },
   'agent-start'(ctx, e) { if (active(ctx) && isCoordinator(ctx)) agentStarted(ctx, { agentId: e.agent_id, agentType: e.agent_type }); },
 
   'agent-stop'(ctx, e) {
-    const text = e.last_assistant_message ?? ''; const result = parseResult(text); const w = Object.values(ctx.state.workers).find((x) => x.agentId === e.agent_id && ['running', 'reserved'].includes(x.status));
-    if (!result && (!w || w.untracked)) { if (w) workerLost(ctx, e.agent_id, 'finished'); return; }
-    const own = result && (result.ticket === w?.id || !w || ctx.state.workers[result.ticket]?.agent === w.agent);
-    const r = own ? completeWorker(ctx, result.ticket, result, { runtime: true, agentId: e.agent_id, applyStage }) : { accepted: false, reason: `Your final message must contain the JSON result for ${w?.id}.` };
-    if (r.accepted || r.final) return;
-    const tries = ctx.store.transact((d) => { const x = d.workers[result?.ticket] ?? d.workers[w?.id]; if (!x) return 99; x.corrections = (x.corrections ?? 0) + 1; x.note = clip(r.reason, 600); return x.corrections; });
-    if (tries <= 3) return out({ decision: 'block', reason: `DevPilot Flow could not accept the result. ${r.reason}\n\nCorrect it and send the complete JSON block again.` });
-    workerLost(ctx, e.agent_id, `no usable result after ${tries - 1} corrections: ${clip(r.reason, 300)}`);
+    // Kept until the result is handed over. If the state is locked too long or this process is stopped, the next step uses the file.
+    const box = path.join(ctx.root, '.devpilot', 'inbox'); const file = path.join(box, `${String(e.agent_id ?? '').replace(/[^\w-]/g, '_')}.json`);
+    if (!Object.values(ctx.state.workers).some((x) => x.agentId === e.agent_id && !x.untracked) && !parseResult(e.last_assistant_message)) return finished(ctx, e);
+    fs.mkdirSync(box, { recursive: true }); fs.writeFileSync(file, JSON.stringify({ agentId: e.agent_id, pid: process.pid, at: nowIso(), text: e.last_assistant_message ?? '' }));
+    try { finished(ctx, e); } catch (x) {
+      if (x.code === 'LOCKED') throw x; // the file stays for the next step
+      workerLost(ctx, e.agent_id, `its result could not be used: ${clip(x.message, 300)}`); fs.rmSync(file, { force: true }); throw x;
+    }
+    fs.rmSync(file, { force: true });
   },
-
   'pre-compact'(ctx) { if (active(ctx)) ctx.store.transact((d, emit) => { d.meta.checkpoint = { at: nowIso(), session: ctx.session, head: ctx.git.head() }; emit('checkpoint.saved', { summary: 'State checked before the conversation is shortened' }); }); },
   stop(ctx) {
+    if (active(ctx) && isCoordinator(ctx)) applyInbox(ctx);
     const r = stopDecision(ctx); const mine = active(ctx) && isCoordinator(ctx); if (mine) desktopNotices(ctx);
     const news = mine ? takeNotices(ctx, 'chat').map((n) => n.text) : [];
     if (r.block || news.length) out({ ...(r.block ? { decision: 'block', reason: r.reason } : {}), ...(news.length ? { systemMessage: `DevPilot Flow\n${news.slice(0, 8).map((t) => `- ${t}`).join('\n')}${news.length > 8 ? `\n- and ${news.length - 8} more: /devpilot:status` : ''}` } : {}) });
@@ -111,11 +141,17 @@ const handlers = {
   'session-end'(ctx, e) { if (active(ctx) && e.reason !== 'clear') { ctx.store.transact((d, emit) => { if (d.meta.coordinator?.session === ctx.session) interruptSession(ctx, d, emit); }); releaseCoordinator(ctx, `session ended (${e.reason ?? 'unknown'})`); } },
 };
 
+// Shorter than the time limits in hooks.json, so that a hook can still say what went wrong.
+const WAIT = { 'user-prompt': 40_000, 'agent-stop': 40_000 };
 const event = process.argv[2]; let root = null;
 try {
   const raw = fs.readFileSync(0, 'utf8'); const e = raw.trim() ? JSON.parse(raw) : {};
   root = findRoot(e.cwd ?? process.cwd()) ?? (process.env.CLAUDE_PROJECT_DIR ? findRoot(process.env.CLAUDE_PROJECT_DIR) : null);
-  if (root && handlers[event]) { const ctx = createContext(root, { session: e.session_id }); if (ctx.store.exists) handlers[event](ctx, e); }
+  if (root && handlers[event]) { const ctx = createContext(root, { session: e.session_id }); ctx.store.lockWaitMs = WAIT[event] ?? 8_000; if (ctx.store.exists) {
+    // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
+    if (!foreignState(ctx)) handlers[event](ctx, e);
+    else if (event === 'session-start') out({ systemMessage: 'DevPilot Flow: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
+  } }
 } catch (err) {
   try { if (root) { const f = path.join(root, '.devpilot', 'logs', 'hooks.log'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.appendFileSync(f, `${nowIso()} ${event}: ${redact(clip(err.stack ?? err.message, 1500)).replace(/\n\s*/g, ' | ')}\n`); } } catch { /* nothing else can be done here */ }
   process.stderr.write(`DevPilot Flow hook "${event}" failed: ${redact(err.message)}\n`);

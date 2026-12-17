@@ -17,7 +17,8 @@ const OPEN = new Set(['OPEN', 'REOPENED']);
 export const UNCHECKED = new Set(['FIXED', 'DISPUTED']);
 
 export const findingsOf = (d, item) => Object.values(d.findings).filter((f) => f.item === item.id);
-export const isBlocking = (ctx, f) => ctx.config.review.blocking.includes(f.severity);
+/** Failing checks, problems the engine found and unmet criteria always block, whatever the severity setting says. */
+export const isBlocking = (ctx, f) => ['test', 'engine'].includes(f.source) || !!f.must || ctx.config.review.blocking.includes(f.severity);
 export const openBlocking = (ctx, d, item) => findingsOf(d, item).filter((f) => OPEN.has(f.status) && isBlocking(ctx, f));
 export const reviewsOf = (d, item) => Object.values(d.reviews).filter((r) => r.item === item.id && r.round === (item.round ?? 0)).sort((a, b) => a.cycle - b.cycle);
 
@@ -62,6 +63,8 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
   if (agentId && authors.includes(agentId)) fail('NOT_INDEPENDENT', 'The agent that wrote this code cannot review it.');
 
   const scope = reviewScope(ctx, d, item);
+  const twice = (list) => list.filter((x, i) => list.indexOf(x) !== i); const double = [...twice(result.acceptance.map((a) => a.id)), ...twice((result.verified ?? []).map((v) => v.finding))];
+  if (double.length) fail('BAD_RESULT', `Give one answer for each ID. Answered more than once: ${[...new Set(double)].join(', ')}.`);
   const known = new Set(item.acceptance.map((a) => a.id));
   const answered = new Map(result.acceptance.filter((a) => known.has(a.id)).map((a) => [a.id, a]));
   const final = scope.cycle >= ctx.config.review.cycles || earlyExitApproved(ctx, d);
@@ -95,9 +98,9 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
     const r = answered.get(a.id);
     if (!r) continue;
     Object.assign(a, { result: r.result, evidence: r.evidence, cycle: scope.cycle });
-    const open = findingsOf(d, item).some((f) => OPEN.has(f.status) && f.requirement === a.id);
+    const open = findingsOf(d, item).some((f) => OPEN.has(f.status) && isBlocking(ctx, f) && f.requirement === a.id);
     if (r.result !== 'MET' && !open && !blockingNew.some((f) => f.requirement === a.id)) {
-      created.push(addFinding(ctx, d, emit, item, { severity: 'high', title: `${a.id} is ${r.result.toLowerCase().replace('_', ' ')}`, category: 'requirements', requirement: a.id, expected: a.text, actual: r.evidence, evidence: r.evidence, cycle: scope.cycle, worker: worker.id }));
+      created.push(addFinding(ctx, d, emit, item, { severity: 'high', must: true, title: `${a.id} is ${r.result.toLowerCase().replace('_', ' ')}`, category: 'requirements', requirement: a.id, expected: a.text, actual: r.evidence, evidence: r.evidence, cycle: scope.cycle, worker: worker.id }));
     }
   }
   const id = `${item.id}-R${item.round ? `${item.round}.` : ''}${scope.cycle}`;
@@ -157,10 +160,5 @@ export function verificationProblems(ctx, d, item) {
 }
 
 export function secretsIn(ctx, snap) {
-  const out = [];
-  for (const f of snap.files) {
-    const added = ctx.git.diff(snap.base, snap.commit, [f]).split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++')).map((l) => l.slice(1)).join('\n');
-    for (const s of findSecrets(added)) out.push({ file: f, kind: s.kind });
-  }
-  return out;
+  return [...ctx.git.added(snap.base, snap.commit)].flatMap(([file, text]) => findSecrets(text).map((s) => ({ file, kind: s.kind })));
 }

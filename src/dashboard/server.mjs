@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fail, readJson, redact, shortId, writeJson } from '../lib/util.mjs';
+import { fail, readJson, redact, redactDeep, shortId, writeJson } from '../lib/util.mjs';
 import { overview } from '../lib/report.mjs';
 
 const PAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'page.html');
@@ -12,14 +12,14 @@ const HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosnif
 
 export async function startDashboard(ctx, { port = ctx.config.dashboard.port } = {}) {
   const clients = new Set(); const key = shortId(12); let last = ''; let address;
-  const data = () => { try { return redact(JSON.stringify(overview(ctx))); } catch (e) { return JSON.stringify({ error: redact(e.message) }); } };
+  const data = () => { try { return JSON.stringify(redactDeep(overview(ctx))); } catch (e) { return JSON.stringify({ error: redact(e.message) }); } };
   const server = http.createServer((req, res) => {
     const send = (code, type, body) => { res.writeHead(code, { ...HEADERS, 'Content-Type': type }); res.end(body); };
     // Another website must not reach this server through a name that points to this computer, or read its answers.
     if (![`127.0.0.1:${address.port}`, `localhost:${address.port}`].includes(req.headers.host)) return send(403, 'text/plain', 'Not allowed');
     if (req.headers.origin && ![`http://127.0.0.1:${address.port}`, `http://localhost:${address.port}`].includes(req.headers.origin)) return send(403, 'text/plain', 'Not allowed');
     if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) return send(403, 'text/plain', 'Not allowed');
-    const { pathname } = new URL(req.url, 'http://127.0.0.1');
+    const pathname = String(req.url).split('?')[0];
     if (req.method === 'POST' && pathname === '/stop' && req.headers['x-devpilot-key'] === key) { send(200, 'text/plain', 'Stopping'); return void setTimeout(close, 50); }
     if (req.method !== 'GET') return send(405, 'text/plain', 'Read only');
     if (pathname === '/') return send(200, 'text/html; charset=utf-8', fs.readFileSync(PAGE));

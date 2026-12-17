@@ -39,7 +39,7 @@ test('a finding is fixed, tested again and checked in a review of the change onl
   assert.deepEqual(r.map((x) => x.mode), ['full', 'delta', 'confirm', 'confirm', 'confirm']);
   assert.deepEqual(r[1].files, ['src/t1.mjs']); assert.deepEqual(r[1].verified, ['F-1']);
   assert.equal(d.findings['F-1'].status, 'VERIFIED'); assert.equal(d.items.T1.delivery, 'committed');
-  assert.match(packets[2], /Check only the change since the last review/); assert.ok(packets[3].length < packets[1].length);
+  assert.match(packets[2], /Check only the change since the last review/); assert.match(packets[1], /## Change to review/); assert.doesNotMatch(packets[3], /## Change to review/, 'a confirmation reads no diff');
 });
 
 test('a "fix" that changes nothing does not count, and the user is asked after three attempts', async (t) => {

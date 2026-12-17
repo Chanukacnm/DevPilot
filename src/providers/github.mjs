@@ -36,14 +36,14 @@ const apiFor = (host) => (isCloud(host) ? `https://api.${host}` : `https://${hos
 function credentialFor({ host, baseUrl, env, execFile }) {
   let server = null;
   try { server = new URL(env.GITHUB_SERVER_URL).host; } catch { /* not set */ }
-  // A remote can name any host. The general token goes to an Enterprise host only when the user named that host too.
+  // A remote can name any host. A token goes to an Enterprise host only when the user named that host too.
   const trusted = Boolean(baseUrl) || isCloud(host) || env.GH_HOST === host || server === host;
-  const names = [...(baseUrl || isCloud(host) ? [] : ['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']), ...(trusted ? ['GITHUB_TOKEN', 'GH_TOKEN'] : [])];
+  const names = [...(trusted && !baseUrl && !isCloud(host) ? ['GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'] : []), ...(trusted ? ['GITHUB_TOKEN', 'GH_TOKEN'] : [])];
   let cached = null;
   return {
     missing: trusted
       ? 'No GitHub credentials found. Set GITHUB_TOKEN or GH_TOKEN, or sign in with "gh auth login".'
-      : `No credentials found for ${host}. Set GH_ENTERPRISE_TOKEN, or set GH_HOST to ${host} so that GITHUB_TOKEN may be sent there.`,
+      : `No credentials may be sent to ${host} yet. Set GH_HOST to ${host} to confirm that it is your GitHub server, and set GH_ENTERPRISE_TOKEN.`,
     async credential() {
       // With an explicit address the stored sign-in is not used, because it belongs to another host.
       cached ??= fromEnv(env, names) ?? (baseUrl ? null : await toolToken('gh', ['auth', 'token', '--hostname', host], { env, execFile }));

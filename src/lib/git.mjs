@@ -20,8 +20,9 @@ export class Git {
   run(args, { input, env, ok = false, raw = false, allow = [], timeout = 120_000 } = {}) {
     const verb = args[0];
     if (!ALLOWED.has(verb)) fail('GIT_VERB', `Git command "${verb}" is not allowed.`);
-    for (const a of args) if (FORBIDDEN.some((re) => re.test(a)) && !allow.includes(a)) fail('GIT_FLAG', `Git option "${a}" is not allowed.`);
-    const pre = ['-c', 'core.quotepath=false', '-c', 'core.longpaths=true'];
+    const cut = args.indexOf('--'); for (const a of cut < 0 ? args : args.slice(0, cut)) if (FORBIDDEN.some((re) => re.test(a)) && !allow.includes(a)) fail('GIT_FLAG', `Git option "${a}" is not allowed.`);
+    // A file system monitor is a program named in the repository's own settings. It is not needed here and never started.
+    const pre = ['-c', 'core.quotepath=false', '-c', 'core.longpaths=true', '-c', 'core.fsmonitor=false'];
     if (this.identity) pre.push('-c', `user.name=${this.identity.name}`, '-c', `user.email=${this.identity.email}`);
     const r = spawnSync('git', [...pre, ...args], { cwd: this.cwd, input, encoding: raw ? 'buffer' : 'utf8', maxBuffer: 256 * 1024 * 1024, windowsHide: true, timeout, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', ...env } });
     if (r.error) fail('GIT_FAILED', `git ${verb} could not run: ${r.error.message}`);
@@ -70,8 +71,16 @@ export class Git {
     return out;
   }
   staged() { return this.zlist(['diff', '--cached', '--name-only', '-z']).map(toPosix); }
-  changedBetween(a, b, paths = []) { return this.zlist(['diff', '--name-only', '--no-renames', '-z', a, b, ...(paths.length ? ['--', ...paths] : [])]).map(toPosix); }
+  changedBetween(a, b, paths = null) { const all = this.zlist(['diff', '--name-only', '--no-renames', '-z', a, b]).map(toPosix); if (!paths) return all; const only = new Set(paths); return all.filter((f) => only.has(f)); }
   diff(a, b, paths = []) { return this.text(['diff', '--no-color', '--no-ext-diff', '--no-textconv', a, b, ...(paths.length ? ['--', ...paths] : [])]); }
+  /**
+   * What a change adds, by file, as text. Files that Git calls binary are included, because secrets also sit in UTF-16 text
+   * and in files with special attributes. Headers are told apart by their position, not by how a line begins.
+   */
+  added(a, b) {
+    const names = this.changedBetween(a, b); const parts = names.length ? this.run(['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--text', '-U0', a, b]).out.split(/^diff --git .*$/m).slice(1) : [];
+    return new Map(names.map((f, i) => { const at = (parts[i] ?? '').search(/^@@/m); return [f, at < 0 ? '' : parts[i].slice(at).split('\n').filter((l) => l.startsWith('+')).map((l) => l.slice(1)).join('\n').replaceAll('\0', '')]; }));
+  }
   numstat(a, b) {
     return this.lines(['diff', '--numstat', '--no-renames', a, b]).map((l) => { const [add, del, ...f] = l.split('\t'); return { file: f.join('\t'), added: Number(add) || 0, deleted: Number(del) || 0 }; });
   }
@@ -91,10 +100,11 @@ export class Git {
     return this.withIndex((env) => {
       if (base) this.run(['read-tree', base], { env }); else this.run(['read-tree', '--empty'], { env });
       const list = files.map(toPosix);
-      const present = list.filter((f) => { try { fs.lstatSync(path.join(this.cwd, f)); return true; } catch { return false; } });
-      const gone = list.filter((f) => !present.includes(f));
-      if (present.length) this.run(['update-index', '--add', '-z', '--stdin'], { env, input: `${present.join('\0')}\0` });
+      // A folder in the place of a file means that the file is gone. A folder with its own repository is a submodule.
+      const here = new Set(list.filter((f) => { try { const p = path.join(this.cwd, f); return !fs.lstatSync(p).isDirectory() || fs.existsSync(path.join(p, '.git')); } catch { return false; } }));
+      const present = list.filter((f) => here.has(f)); const gone = list.filter((f) => !here.has(f));
       if (gone.length) this.run(['update-index', '--force-remove', '-z', '--stdin'], { env, input: `${gone.join('\0')}\0` });
+      if (present.length) this.run(['update-index', '--add', '-z', '--stdin'], { env, input: `${present.join('\0')}\0` });
       return this.text(['write-tree'], { env });
     });
   }

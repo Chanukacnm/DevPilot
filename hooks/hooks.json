@@ -26,14 +26,14 @@
               "${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs",
               "user-prompt"
             ],
-            "timeout": 15
+            "timeout": 60
           }
         ]
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "Agent|Task|Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+        "matcher": "Agent|Task|Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|AskUserQuestion|CronCreate|ScheduleWakeup|SendMessage|RemoteTrigger",
         "hooks": [
           {
             "type": "command",
@@ -57,6 +57,22 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs",
               "post-tool"
+            ],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/hooks/hook.mjs",
+              "tool-failed"
             ],
             "timeout": 15
           }

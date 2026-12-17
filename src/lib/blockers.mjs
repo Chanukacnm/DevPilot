@@ -1,8 +1,9 @@
 // Blockers and decisions. A blocker stops one task (and whatever depends on it), never the rest of the project.
-import { clip, fail, hashOf, nowIso, similar } from './util.mjs';
-import { dependencyMap, leaves } from './plan.mjs';
-import { move, isVerified } from './lifecycle.mjs';
-import { requestApproval } from './approvals.mjs';
+import { clip, fail, hashOf, nowIso, similar, uniq } from './util.mjs';
+import { ancestors, dependencyMap, effectiveDeps, leaves } from './plan.mjs';
+import { heldBy, move, isVerified, openGates, satisfiesDependents } from './lifecycle.mjs';
+import { approvalCheck, requestApproval } from './approvals.mjs';
+import { addFinding, findingsOf, isBlocking } from './review.mjs';
 
 export const openBlockers = (d) => Object.values(d.blockers).filter((b) => b.status === 'open');
 
@@ -13,14 +14,15 @@ export function dependantsOf(items, id) {
   return [...out];
 }
 
-export function addBlocker(ctx, d, emit, { item = null, kind = 'technical', title, evidence = '', source = 'engine', options = [], recommended = '', findings = [], decision = null }) {
-  const same = openBlockers(d).find((b) => b.item === item && b.title === title);
+export function addBlocker(ctx, d, emit, { item = null, kind = 'technical', title, evidence = '', source = 'engine', options = [], recommended = '', findings = [], decision = null, codes = [] }) {
+  title = clip(title, 500); const same = openBlockers(d).find((b) => b.item === item && b.title === title);
   if (same) return same;
   const n = (d.meta.blockerSeq ?? 0) + 1; d.meta.blockerSeq = n;
   const at = nowIso(ctx.now());
-  const b = { id: `B-${n}`, item, kind, title: clip(title, 500), evidence: clip(evidence, 2000), source, options, recommended, findings, decision, affects: item && d.items[item] ? dependantsOf(d.items, item) : [], status: 'open', at, history: [{ at, event: 'opened' }] };
+  const b = { id: `B-${n}`, item, kind, title, evidence: clip(evidence, 2000), source, options, recommended, findings, decision, codes, affects: item && d.items[item] ? dependantsOf(d.items, item) : [], status: 'open', at, history: [{ at, event: 'opened' }] };
   d.blockers[b.id] = b;
-  if (item && d.items[item] && !isVerified(d.items[item])) d.items[item].hold = { kind: 'blocked', reason: b.title, blocker: b.id, at };
+  // A hold of the user stays theirs. The blocker is open beside it and takes over when the hold is released.
+  if (item && d.items[item] && !isVerified(d.items[item]) && !['on_hold', 'deferred'].includes(d.items[item].hold?.kind)) d.items[item].hold = { kind: 'blocked', reason: b.title, blocker: b.id, at };
   emit('blocker.opened', { item, summary: `${b.id}: ${b.title}` });
   return b;
 }
@@ -36,32 +38,58 @@ export function resolveBlocker(ctx, d, emit, id, { resolution, evidence = '', by
   b.history.push({ at, event: 'resolved', note: b.resolution });
   const item = d.items[b.item];
   if (item) {
-    const other = openBlockers(d).find((x) => x.item === item.id);
-    if (item.hold?.blocker === b.id) item.hold = other ? { kind: 'blocked', reason: other.title, blocker: other.id, at } : null;
+    if (item.hold?.blocker === b.id) item.hold = blockedBy(d, item, at);
     item.guidance = [...(item.guidance ?? []), { at, text: b.resolution, blocker: b.id }].slice(-10);
     Object.assign(item, { lost: 0, lostChecks: 0, failures: 0 });
     for (const f of b.findings) if (d.findings[f]) d.findings[f].attempts = 0;
     // An escalation leaves the task in review. Open findings mean the next step is a fix, not another review.
-    if (b.findings.length && item.verification === 'review' && b.findings.some((f) => ['OPEN', 'REOPENED'].includes(d.findings[f]?.status))) move(item, 'verification', 'fixing', `${b.id} resolved`, ctx.now());
+    if (b.source === 'verification' && item.verification === 'review') reopenForVerification(ctx, d, emit, item, b);
+    else if (b.findings.length && item.verification === 'review' && b.findings.some((f) => ['OPEN', 'REOPENED'].includes(d.findings[f]?.status))) move(item, 'verification', 'fixing', `${b.id} resolved`, ctx.now());
   }
   emit('blocker.resolved', { item: b.item, summary: `${b.id} resolved: ${clip(b.resolution, 200)}` });
   return b;
 }
 
+/** The hold an open blocker puts on a task, or none. Used when a blocker is resolved and when the user releases a task. */
+export function blockedBy(d, item, at = nowIso()) { const b = openBlockers(d).find((x) => x.item === item.id); return b ? { kind: 'blocked', reason: b.title, blocker: b.id, at } : null; }
+
+/**
+ * The final gate refused a task and somebody said how to go on. What needs a change becomes a finding for a fixer, and
+ * everything else is checked again. Without this the gate would refuse the same content for the same reason.
+ */
+function reopenForVerification(ctx, d, emit, item, b) {
+  const must = (f) => addFinding(ctx, d, emit, item, { severity: 'high', must: true, category: 'verification', evidence: b.evidence, ...f });
+  for (const a of item.acceptance.filter((x) => x.result !== 'MET')) if (!findingsOf(d, item).some((f) => ['OPEN', 'REOPENED'].includes(f.status) && isBlocking(ctx, f) && f.requirement === a.id)) must({ title: `${a.id} is not met`, requirement: a.id, expected: a.text, actual: a.evidence ?? 'No review has confirmed it' });
+  if (b.codes.some((c) => ['SECRETS', 'OUTSIDE', 'NO_CHECK', 'MISSING_TESTS'].includes(c))) must({ title: b.title, expected: b.resolution, actual: b.evidence });
+  item.retests = 0; const fix = findingsOf(d, item).some((f) => ['OPEN', 'REOPENED'].includes(f.status) && isBlocking(ctx, f));
+  move(item, 'verification', fix ? 'fixing' : 'testing', `${b.id} resolved`, ctx.now());
+}
+
 export function addDecision(ctx, d, emit, { id = null, question, context = '', options = [], recommended = '', reason = '', items = [], sensitive = false, source = 'coordinator' }) {
-  const same = Object.values(d.decisions).find((q) => q.question === question && q.status === 'pending') ?? Object.values(d.decisions).find((q) => ['pending', 'approved'].includes(q.status) && q.source !== 'registry' && source !== 'registry' && similar(q.question, question) > 0.6); // asked already in other words
-  if (same) return same;
+  const list = Object.values(d.decisions); const exact = list.find((q) => q.question === question && ['pending', 'approved'].includes(q.status)); if (exact) { addItems(ctx, d, exact, items); return exact; }
+  // The same question in other words, still open and with the same choices, is asked once. Both wordings are shown, because the
+  // answer counts for both. A question that was answered is never taken as the answer to another one.
+  const twin = list.find((q) => q.status === 'pending' && q.source !== 'registry' && source !== 'registry' && q.sensitive === sensitive && hashOf([...q.options].sort()) === hashOf([...options].sort()) && similar(q.question, question) > 0.7);
+  if (twin) { twin.also = uniq([...(twin.also ?? []), question]); addItems(ctx, d, twin, items); ask(ctx, d, emit, twin); return twin; }
   const n = (d.meta.decisionSeq ?? 0) + 1; d.meta.decisionSeq = n;
   const q = { id: id ?? `D-${n}`, question, context, options, recommended, reason, items, sensitive, source, status: 'pending', answer: null, at: nowIso(ctx.now()) };
   if (d.decisions[q.id]) fail('DUPLICATE_DECISION', `${q.id} already exists.`);
   d.decisions[q.id] = q;
-  // Asked through the approval mechanism, so that the answer always comes from the user.
-  const a = requestApproval(ctx, d, emit, {
-    kind: 'decision', title: question, decision: q.id, binding: hashOf([question, options, recommended]),
-    details: [context, options.length ? `Options: ${options.join(' | ')}` : '', recommended ? `Recommended: ${recommended}${reason ? `. ${reason}` : ''}` : ''].filter(Boolean),
-  });
-  q.approval = a.id;
+  ask(ctx, d, emit, q);
   return q;
+}
+function addItems(ctx, d, q, items) {
+  const more = items.filter((i) => !q.items.includes(i)); q.items = uniq([...q.items, ...more]);
+  if (q.applied) for (const i of more) if (d.items[i]) advise(ctx, d.items[i], q);
+}
+const advise = (ctx, it, q) => { it.guidance = [...(it.guidance ?? []), { at: nowIso(ctx.now()), text: `${q.question} Answer: ${q.answer}`, decision: q.id }].slice(-10); };
+/** Asked through the approval mechanism, so that the answer always comes from the user. */
+function ask(ctx, d, emit, { id, question, context, options, recommended, reason, also = [] }) {
+  const a = requestApproval(ctx, d, emit, {
+    kind: 'decision', title: question, decision: id, binding: hashOf([question, options, recommended, ...also]),
+    details: [context, ...also.map((x) => `The answer also counts for: ${x}`), options.length ? `Options: ${options.join(' | ')}` : '', recommended ? `Recommended: ${recommended}${reason ? `. ${reason}` : ''}` : ''].filter(Boolean),
+  });
+  d.decisions[id].approval = a.id;
 }
 
 /** Open the gates and blockers that were waiting for a decision. */
@@ -70,10 +98,28 @@ export function applyDecision(ctx, d, emit, id) {
   if (!q || q.status !== 'approved' || q.applied) return;
   q.applied = nowIso(ctx.now());
   for (const it of Object.values(d.items)) {
-    for (const g of it.gates ?? []) if (g.decision === id && g.kind === 'decision' && g.status !== 'cleared') Object.assign(g, { status: 'cleared', evidence: `${id}: ${q.answer ?? 'approved'}`, at: q.applied });
-    if (q.items.includes(it.id)) it.guidance = [...(it.guidance ?? []), { at: q.applied, text: `${q.question} Answer: ${q.answer}`, decision: id }].slice(-10);
+    if (q.items.includes(it.id)) advise(ctx, it, q);
   }
+  openDecidedGates(ctx, d);
   for (const b of openBlockers(d)) if (b.decision === id) resolveBlocker(ctx, d, emit, b.id, { resolution: `${id}: ${q.answer}`, by: 'user' });
+}
+
+/** A gate that waits for a decision opens when the decision was made, also when the gate was added later. */
+export function openDecidedGates(ctx, d) {
+  for (const it of Object.values(d.items)) for (const g of it.gates ?? []) { const q = d.decisions[g.decision]; if (g.kind === 'decision' && g.status !== 'cleared' && q?.status === 'approved') Object.assign(g, { status: 'cleared', evidence: `${q.id}: ${q.answer ?? 'approved'}`, at: nowIso(ctx.now()) }); }
+}
+
+/** Ask the user to open gates when nothing else holds the task back. A refusal is reported once, because only a new plan or answer helps. */
+export function askAboutGates(ctx, d, emit) {
+  const approved = approvalCheck(ctx, d); const all = leaves(d.items);
+  for (const it of all) {
+    if (isVerified(it) || heldBy(d, it) || !approved(it) || effectiveDeps(d.items, it, all).some((x) => !d.items[x] || !satisfiesDependents(d.items[x]))) continue;
+    for (const g of openGates(d, it)) {
+      const q = g.kind === 'decision' ? d.decisions[g.decision] : null; if (q?.status === 'pending') continue;
+      const before = q ? d.approvals[q.approval] : Object.values(d.approvals).filter((a) => a.kind === 'gate' && a.gate === g.id && a.binding === gateBinding(d.items[g.item], g)).at(-1);
+      if (before?.status === 'rejected') { if (!before.reported) { before.reported = true; addBlocker(ctx, d, emit, { item: it.id, kind: 'external', title: `The user said no to: ${g.title}`, evidence: before.note || `Rejected in ${before.id}`, options: ['Change the plan so that this is not needed', 'Leave the task out'], source: 'gate' }); } } else if (before?.status !== 'pending') requestGate(ctx, d, emit, g.id);
+    }
+  }
 }
 
 /** Clear a gate that needs outside evidence. Security and production gates can only be cleared by a user approval. */
@@ -87,6 +133,7 @@ export function clearGate(ctx, d, emit, gateId, { evidence, approval = null }) {
       if (!a || a.status !== 'approved' || a.binding !== gateBinding(it, g)) fail('NEEDS_USER', `${gateId} can only be cleared by the user. Ask with: devpilot gate request ${gateId}`);
     } else if (!evidence) fail('NO_EVIDENCE', `Give the evidence that ${gateId} is met.`);
     Object.assign(g, { status: 'cleared', evidence: clip(evidence ?? `Approved in ${approval}`, 1000), at: nowIso(ctx.now()) });
+    if (g.kind === 'production' && it.activation === 'gated' && !it.gates.some((x) => x.kind === 'production' && x.status !== 'cleared')) move(it, 'activation', 'approved', gateId, ctx.now());
     emit('gate.cleared', { item: it.id, summary: `${gateId}: ${g.title}` });
     return g;
   }
@@ -104,6 +151,7 @@ export function requestGate(ctx, d, emit, gateId) {
 
 /** A blocker is worth attention only while something still waits for it. */
 export function pruneBlockers(ctx, d, emit) {
-  const live = new Set(leaves(d.items).filter((i) => !isVerified(i)).map((i) => i.id));
-  for (const b of openBlockers(d)) if (b.item && d.items[b.item] && !live.has(b.item) && !['delivery', 'commit'].includes(b.source)) { Object.assign(b, { status: 'resolved', resolution: 'The task is finished or no longer exists', closedAt: nowIso(ctx.now()) }); emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` }); }
+  // A story, or a task that was split, is live as long as one of its parts is.
+  const live = new Set(leaves(d.items).filter((i) => !isVerified(i)).flatMap((i) => ancestors(d.items, i).map((n) => n.id)));
+  for (const b of openBlockers(d)) if (b.item && d.items[b.item] && !live.has(b.item) && !['delivery', 'commit', 'combined'].includes(b.source)) { Object.assign(b, { status: 'resolved', resolution: 'The task is finished or no longer exists', closedAt: nowIso(ctx.now()) }); if (d.items[b.item].hold?.blocker === b.id) d.items[b.item].hold = blockedBy(d, d.items[b.item]); emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` }); }
 }
