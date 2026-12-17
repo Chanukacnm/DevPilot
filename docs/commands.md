@@ -22,7 +22,9 @@
 | `/devpilot:report` | Final report |
 | `/devpilot:help` | Short help |
 
-Approvals are answered by typing `approve A-1`, `approve A-1 A-2` or `reject A-1`. Only a message you type counts. Claude cannot approve for you.
+Approvals are answered by typing `approve A-1`, `approve A-1 A-2` or `reject A-1`. A question gets your own answer with `approve A-3 use PostgreSQL`. Only a message you type counts. Claude cannot approve for you.
+
+With `commits.auto` off, each verified task asks before it is committed. A commit you make yourself from the working copy is recognized and used.
 
 ## On the command line
 
@@ -35,6 +37,9 @@ devpilot show T7                everything about a task, finding, review or appr
 devpilot log                    what happened last
 devpilot metrics                times, tests and reviews as data
 devpilot doctor --repair        check, and rebuild a damaged snapshot
+devpilot doctor --restore-snapshot   continue from the last snapshot when the journal was lost
+devpilot delivery amend <PR> T7 ask to add a verified task to an open pull request
+devpilot hold T7 [reason]       stop a task, --release to continue
 devpilot config set <key> <value>
 devpilot plan apply plan.json   use a plan you wrote yourself
 ```

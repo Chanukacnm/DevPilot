@@ -13,7 +13,7 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `concurrency.externalWorkers` | 0 | Agents you run elsewhere. They reduce the number here |
 | `concurrency.resources` | | How many tasks may use a shared resource, for example `{"database": 1}` |
 | `workspace.strategy` * | `worktree` | `shared` uses the project folder instead of separate working copies |
-| `workspace.link` | `node_modules` | Ignored folders that working copies share |
+| `workspace.link` | `node_modules` | Ignored folders that working copies share. The project's own packages inside them lead to the working copy, so tests use the task's code |
 | `review.cycles` * | 5 | Review cycles for each task |
 | `review.earlyExit` * | off | Stop after the first clean review |
 | `review.blocking` * | critical, high, medium | Findings that must be fixed |
@@ -22,9 +22,9 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `tests.discover` * | found in the project | File-based tests: a pattern and a command with `{file}` |
 | `tests.units` * | found in the project | Other checks, such as lint and build |
 | `tests.mappings` * | | Extra knowledge: these paths affect these checks |
-| `tests.deliveryScope` * | `all` | Checks before a pull request: `all` or `affected` |
-| `commits.auto` * | on | Commit verified tasks |
-| `commits.trailer` * | | A line to add to every commit message |
+| `tests.deliveryScope` * | `all` | Checks before a pull request: `all` runs every check on exactly the delivered content, `affected` only what the change touches |
+| `commits.auto` * | on | Commit verified tasks. Off: each verified task asks first |
+| `commits.trailer` * | | A line to add to every commit message. Lines of the form `Name: value` join the trailers, other text goes above them |
 | `delivery.*` * | off | See below |
 | `models` | | Model by agent, for example `{"code-reviewer": "opus"}` |
 | `capabilities.enabled` * | on | Make skills, agents and scripts for repeated work |
@@ -49,7 +49,7 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 
 For Azure DevOps use `"provider": "azure-devops"` and `"azure": { "organization": "...", "project": "...", "repository": "..." }`.
 
-Credentials are never stored. GitHub uses `GITHUB_TOKEN`, `GH_TOKEN` or the `gh` program. Azure DevOps uses `AZURE_DEVOPS_EXT_PAT`, `SYSTEM_ACCESSTOKEN` or the `az` program. Test the access with `/devpilot:delivery check`.
+Credentials are never stored. GitHub uses `GITHUB_TOKEN`, `GH_TOKEN` or the `gh` program. For GitHub Enterprise Server, set `GH_HOST` to the server's name, then `GH_ENTERPRISE_TOKEN` or one of the others is used. Azure DevOps uses `AZURE_DEVOPS_EXT_PAT`, `SYSTEM_ACCESSTOKEN` or the `az` program. Test the access with `/devpilot:delivery check`.
 
 There is at most one open pull request for each route, and it does not change while people review it. Later commits wait for the next one, which is created when the first is merged. With several routes, `"waitsFor": ["dev"]` makes one wait for another, for example development before test.
 

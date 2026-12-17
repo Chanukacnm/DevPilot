@@ -54,11 +54,13 @@ The first cycle sees the whole task. Each later cycle sees the difference betwee
 
 ## Tests
 
-For each check the engine follows imports, named files and your mappings to find everything that can influence it. A result is valid for exactly that content, the command, the runtime version and the named environment variables. When something cannot be worked out, such as a module loaded by a calculated name, the check counts as affected by everything.
+For each check the engine follows imports, named files and your mappings to find everything that can influence it. A result is valid for exactly that content, the command, the runtime version and the named environment variables. This includes the settings of the test runner, setup files named in the command and the project's own packages that a check needs. When something cannot be worked out, such as a module loaded by a calculated name, the check counts as affected by everything. A result for content that changed while the check ran is not kept. A file that Git ignores but the change imports becomes a finding.
+
+When tasks were combined with newer commits, the branch is checked once with all of them, so tasks that work alone but not together are found also without pull requests.
 
 ## More than one session
 
-One session coordinates. It holds a lease with a number that grows with each change of coordinator. Work from an earlier coordinator is refused, so two sessions cannot both change the state. A session that crashes loses its lease as soon as its process is gone. If that cannot be seen, for example on another computer, it ends after 20 minutes, or at once with `/devpilot:resume takeover`.
+One session coordinates. It holds a lease with a number that grows with each change of coordinator. Work from an earlier coordinator is refused, so two sessions cannot both change the state. After `/clear`, the same Claude Code process goes on coordinating with its new conversation. A session that crashes loses its lease as soon as its process is gone. If that cannot be seen, for example on another computer, it ends after 20 minutes, or at once with `/devpilot:resume takeover`.
 
 ## Beside other plugins
 
