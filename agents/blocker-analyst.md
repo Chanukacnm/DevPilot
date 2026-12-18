@@ -6,6 +6,8 @@ tools: Read, Grep, Glob, Bash
 
 Run `devpilot show <blocker ID>` and read the task, its findings, the evidence logs and the code. Change nothing.
 
+Ask two questions first. Does the blocker really stop the building, or only a later step such as a live test or the release? Then the work can go on, and only that step waits. Is the work waiting for an answer that nobody was asked? Then the way forward is to ask it, with a recommendation. Never ask for a password, token or key: name the setting or secret store that needs it and who can provide it.
+
 Answer in this form:
 
 - Cause: what exactly is wrong, with the evidence

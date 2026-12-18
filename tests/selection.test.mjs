@@ -71,6 +71,16 @@ test('a result says what really ran', async (t) => {
   assert.deepEqual(status, { 'app/[id]/p.test.mjs': 'FAILED', 'tests/empty.test.mjs': 'NOT_RUN', 'tests/plain.test.mjs': 'PASSED' });
 });
 
+test('a line that only looks like the totals does not count, and secrets of the environment are not kept', async (t) => {
+  assert.deepEqual(countTests('# pass 5\n# fail 0\n# tests 1\n# pass 0\n# fail 0\n# skipped 1\n'), { passed: 0, failed: 0, skipped: 1 });
+  assert.deepEqual(countTests('Tests: 9 passed, 9 total\nTests:       1 skipped, 1 total\n'), { passed: 0, failed: 0, skipped: 1 });
+  assert.deepEqual(countTests('4 passed in 0.1s\n1 skipped in 0.02s\n'), { passed: 0, failed: 0, skipped: 1 });
+  const dir = tempDir(t); write(dir, 'fake.test.mjs', `${T}test('real', { skip: true }, () => {});\nconsole.log('# pass 5'); console.log(process.env.DEVPILOT_SAMPLE_TOKEN);\n`);
+  const old = process.env.DEVPILOT_SAMPLE_TOKEN; process.env.DEVPILOT_SAMPLE_TOKEN = 'sample-value-only-1234'; t.after(() => { if (old === undefined) delete process.env.DEVPILOT_SAMPLE_TOKEN; else process.env.DEVPILOT_SAMPLE_TOKEN = old; });
+  const r = await execute({ id: 'fake', file: 'fake.test.mjs', command: ['node', '--test', 'fake.test.mjs'], cwd: '.', timeoutSeconds: 30 }, dir);
+  assert.equal(r.status, 'SKIPPED', r.output); assert.doesNotMatch(r.output, /sample-value-only-1234/); assert.match(r.output, /\[redacted DEVPILOT_SAMPLE_TOKEN\]/);
+});
+
 test('the time limit holds when a check leaves a process behind', async (t) => {
   const dir = tempDir(t); write(dir, 't.mjs', "import { spawn } from 'node:child_process';\nspawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'inherit', detached: true }).unref(); setTimeout(() => process.exit(0), 200);\n");
   const started = Date.now(); const r = await execute({ id: 't', command: ['node', 't.mjs'], cwd: '.', timeoutSeconds: 10 }, dir);

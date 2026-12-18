@@ -11,6 +11,8 @@ Corrections from the second audit of the requirements:
 - `docs/updating.md`: going back also works with `claude plugin update`, as seen with Claude Code 2.1.351. `docs/verification-status.md` says which capabilities were seen in a native run, including a generated skill and agent found by a new session.
 - `/devpilot:prototype` is listed with the chat commands. The README names the Claude Code versions it was tested with.
 - Demo F checks that a status was taken while several agents worked.
+- Test results: the totals are read from the runner's last summary, so a test that prints a line of the same form earlier no longer changes the counts. Values of environment variables whose names mark them as secrets (token, password, key and similar) are taken out of a check's output before it is kept.
+- The blocker analyst first asks whether a blocker really stops the building and whether the work waits for a question nobody asked. Neither the analyst nor the blockers skill asks for a password, token or key in the chat.
 
 ## 0.2.0
 

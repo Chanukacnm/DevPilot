@@ -100,15 +100,18 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
   return Object.defineProperty(out, 'graph', { value: graph, enumerable: false });
 }
 
+const SECRET_NAME = /token|secret|passw(?:or)?d|pwd|api[_-]?key|private[_-]?key|credential|connection[_-]?string/i;
 const NONE = { passed: 0, failed: 0, skipped: 0 };
 const sum = (l) => (l.length ? l.reduce((a, b) => ({ passed: a.passed + b.passed, failed: a.failed + b.failed, skipped: a.skipped + b.skipped })) : null);
+// The runner's totals come last. A test that prints a line of the same form earlier does not count.
+const lastMatch = (re, t) => { let m = null; for (const x of t.matchAll(re)) m = x; return m; };
 const COUNTERS = [
-  (t) => { const p = /^(?:#|ℹ) pass (\d+)/m.exec(t); if (!p) return null; const g = (k) => Number(new RegExp(`^(?:#|ℹ) ${k} (\\d+)`, 'm').exec(t)?.[1] ?? 0); return { passed: Number(p[1]), failed: g('fail') + g('cancelled'), skipped: g('skipped') + g('todo') }; },
-  (t) => { const m = /^\s*Tests:?\s+(.*(?:passed|failed|skipped|todo).*)$/m.exec(t); if (!m) return null; const g = (k) => Number(new RegExp(`(\\d+) ${k}`).exec(m[1])?.[1] ?? 0); return { passed: g('passed'), failed: g('failed'), skipped: g('skipped') + g('todo') }; },
+  (t) => { const p = lastMatch(/^(?:#|ℹ) pass (\d+)/gm, t); if (!p) return null; const rest = t.slice(p.index); const g = (k) => Number(new RegExp(`^(?:#|ℹ) ${k} (\\d+)`, 'm').exec(rest)?.[1] ?? 0); return { passed: Number(p[1]), failed: g('fail') + g('cancelled'), skipped: g('skipped') + g('todo') }; },
+  (t) => { const m = lastMatch(/^\s*Tests:?\s+(.*(?:passed|failed|skipped|todo).*)$/gm, t); if (!m) return null; const g = (k) => Number(new RegExp(`(\\d+) ${k}`).exec(m[1])?.[1] ?? 0); return { passed: g('passed'), failed: g('failed'), skipped: g('skipped') + g('todo') }; },
   (t) => sum([...t.matchAll(/Failed:\s*(\d+),\s*Passed:\s*(\d+),\s*Skipped:\s*(\d+)/g)].map((m) => ({ failed: Number(m[1]), passed: Number(m[2]), skipped: Number(m[3]) }))) ?? (/^\s*No test (?:is available|matches)/m.test(t) ? NONE : null),
   (t) => sum([...t.matchAll(/^test result: .*?(\d+) passed; (\d+) failed; (\d+) ignored/gm)].map((m) => ({ passed: Number(m[1]), failed: Number(m[2]), skipped: Number(m[3]) }))), // cargo
   (t) => (/\[no test(?: files|s to run)\]/.test(t) && !/^(?:FAIL|--- FAIL)\b/m.test(t) && !/^ok\s+(?!.*\[no tests to run\])/m.test(t) ? NONE : null), // go
-  (t) => { const m = /^(?:=+ )?((?:\d+ (?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?)(?:, )?)+|no tests ran)(?: in [\d.:hms ()]+)?(?: =+)?$/m.exec(t); if (!m) return null; const g = (k) => Number(new RegExp(`(\\d+) ${k}`).exec(m[1])?.[1] ?? 0); return { passed: g('passed'), failed: g('failed') + g('error'), skipped: g('skipped') }; },
+  (t) => { const m = lastMatch(/^(?:=+ )?((?:\d+ (?:passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?)(?:, )?)+|no tests ran)(?: in [\d.:hms ()]+)?(?: =+)?$/gm, t); if (!m) return null; const g = (k) => Number(new RegExp(`(\\d+) ${k}`).exec(m[1])?.[1] ?? 0); return { passed: g('passed'), failed: g('failed') + g('error'), skipped: g('skipped') }; },
 ];
 export function countTests(output) {
   const text = output.replace(/\x1b\[[0-9;]*m/g, '');
@@ -174,6 +177,8 @@ export async function execute(unit, dir) {
     child.on('close', (code) => done({ code }));
   });
   try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); } catch { /* a stray handle: the system cleans its temp folder */ }
+  // Secrets the check got from the environment are taken out of its output before anything keeps it.
+  for (const [k, v] of Object.entries(env)) if (SECRET_NAME.test(k) && v && v.length >= 8) r.out = r.out.split(v).join(`[redacted ${k}]`);
   const counts = countTests(r.out);
   let status = r.code === 0 ? 'PASSED' : 'FAILED'; let note = null;
   if (r.timedOut) { status = 'FAILED'; note = `Stopped after ${unit.timeoutSeconds} seconds`; }
