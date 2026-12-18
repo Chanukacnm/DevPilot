@@ -254,7 +254,7 @@
           "items": {
             "type": "string"
           },
-          "description": "A fix touching these files widens the next review"
+          "description": "Sensitive areas: a change touching these files widens the next review and runs every check"
         }
       }
     },

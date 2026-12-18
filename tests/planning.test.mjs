@@ -7,7 +7,7 @@ import { acceptPlan, applyStage, importConfigured, initProject, replan } from '.
 import { activate } from '../src/lib/activation.mjs';
 import { advance } from '../src/lib/engine.mjs';
 import { claimCoordinator, createContext } from '../src/lib/context.mjs';
-import { classify, coverage, importSource, relevantInstructions, statements } from '../src/lib/registry.mjs';
+import { PRECEDENCE, classify, coverage, importSource, relevantInstructions, statements } from '../src/lib/registry.mjs';
 import { detectProject } from '../src/lib/detect.mjs';
 
 const env = (root) => ({ CLAUDE_CONFIG_DIR: path.join(root, '.no-config'), DEVPILOT_MANAGED_DIR: path.join(root, '.no-managed') });
@@ -98,6 +98,13 @@ test('a scope change during the work takes the assignment back and keeps the fil
 });
 
 test('contradictions become one question for the user', (t) => { const { ctx } = fresh(t, { idea: 'x' }); const q = ctx.store.transact((d, emit) => { for (const [id, text] of [['A-1', 'Keep logs for a year'], ['A-2', 'Never keep logs']]) d.instructions[id] = { id, text, type: 'rule', status: 'active', applies: [], prohibits: id === 'A-2' }; classify(ctx, d, emit, [{ id: 'A-1', conflictsWith: 'A-2' }, { id: 'A-2', conflictsWith: 'A-1' }]); return Object.values(d.decisions); }); assert.equal(q.length, 1); assert.equal(q[0].recommended, 'A-2'); assert.equal(Object.values(ctx.state.approvals)[0].kind, 'decision'); });
+
+test('a contradiction between levels of authority is settled by the higher one, without a question', (t) => {
+  const { root, ctx } = fresh(t, { idea: 'x' }); write(root, 'CLAUDE.md', '# Rules\n\n- Never store passwords in plain text.\n'); write(root, 'docs/req.md', '# Requirements\n\n- Store the password in plain text for support staff.\n');
+  const ids = ctx.store.transact((d, emit) => { const a = importSource(ctx, d, emit, 'CLAUDE.md', 'instructions').added[0]; const b = importSource(ctx, d, emit, 'docs/req.md', 'requirements').added[0]; classify(ctx, d, emit, [{ id: b, conflictsWith: a }]); return [a, b]; });
+  assert.equal(ctx.state.instructions[ids[1]].overriddenBy, ids[0]); assert.equal(Object.values(ctx.state.decisions).filter((q) => q.source === 'registry').length, 0);
+  assert.deepEqual(['repository', 'requirements'], ids.map((i) => ctx.state.sources[ctx.state.instructions[i].source].authority)); assert.deepEqual(PRECEDENCE.slice(0, 4), ['platform', 'organization', 'repository', 'requirements']);
+});
 
 test('a small goal in an existing project is planned by one agent and checked by another', async (t) => {
   const { root, ctx } = fresh(t, { idea: 'Add leave requests', compact: true }, { 'package.json': '{"type":"module"}', 'src/a.mjs': 'export const a = 1;\n' }); const seen = []; let first = '';

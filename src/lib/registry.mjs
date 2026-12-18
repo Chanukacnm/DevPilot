@@ -9,6 +9,15 @@ import { leaves } from './plan.mjs';
 import { addDecision } from './blockers.mjs';
 
 const MAX_BYTES = 4 * 1024 * 1024;
+/**
+ * Who decides when two statements contradict each other, from the highest authority down. Platform limits and the
+ * organization's policies are enforced by Claude Code itself; here they matter for instructions that were imported from them.
+ */
+export const PRECEDENCE = ['platform', 'organization', 'repository', 'requirements', 'decisions', 'responsibilities', 'configuration', 'session'];
+const MANAGED_PLACE = /(?:^|[\\/])(?:ProgramData[\\/]ClaudeCode|Library[\\/]Application Support[\\/]ClaudeCode|etc[\\/]claude-code)[\\/]/i;
+/** The level of a source: managed instruction files are the organization's, other instruction files the repository's. */
+export const authorityOf = (abs, sourceKind) => (sourceKind === 'instructions' ? (MANAGED_PLACE.test(abs) ? 'organization' : 'repository') : PRECEDENCE.includes(sourceKind) ? sourceKind : 'requirements');
+const rank = (d, r) => { const a = d.sources[r.source]?.authority; return a ? PRECEDENCE.indexOf(a) : -1; };
 export const TYPES = ['requirement', 'rule', 'constraint', 'acceptance', 'preference', 'context'];
 const STRONG = /\b(must(?: not|n't)?|shall(?: not)?|should(?: not)?|never|always|required?|do not|don't|only|at least|at most|cannot)\b/i;
 const NEVER = /\b(never|must not|mustn't|shall not|do not|don't|cannot)\b/i;
@@ -79,7 +88,7 @@ export function importSource(ctx, d, emit, file, sourceKind = 'requirements', { 
     added.push(key); seen.push(key);
   }
   const removed = [...left.values()].map((r) => { const was = r.status; r.status = 'removed'; r.removedAt = at; if (was === 'active') passOn(r); return r.id; });
-  d.sources[id] = { id, path: rel, kind: sourceKind, hash, bytes: buf.length, statements: list.length, at, versions: [...(old?.versions ?? []), { hash, at }].slice(-50) };
+  d.sources[id] = { id, path: rel, kind: sourceKind, authority: authorityOf(abs, sourceKind), hash, bytes: buf.length, statements: list.length, at, versions: [...(old?.versions ?? []), { hash, at }].slice(-50) };
   emit('source.imported', { summary: `${rel}: ${added.length} new, ${changed.length} changed, ${removed.length} removed` });
   return { id, unchanged: false, added, changed, removed, affected: affectedItems(d, [...changed, ...removed]) };
 }
@@ -99,7 +108,13 @@ export function classify(ctx, d, emit, entries) {
     if (e.conflictsWith) {
       const o = d.instructions[e.conflictsWith]; if (!o || o === r) fail('UNKNOWN_ENTRY', `${e.id}: ${e.conflictsWith} is not another entry.`);
       const asked = r.conflictsWith?.includes(o.id) || o.conflictsWith?.includes(r.id); r.conflictsWith = uniq([...(r.conflictsWith ?? []), o.id]);
-      if (!asked) addDecision(ctx, d, emit, { question: `${r.id} and ${o.id} contradict each other. Which one applies?`, context: `${r.id}: ${clip(r.text, 400)}\n${o.id}: ${clip(o.text, 400)}`, options: [r.id, o.id], recommended: o.prohibits && !r.prohibits ? o.id : r.id, reason: clip(e.note ?? 'The stricter or more specific statement is the safer choice', 300), items: affectedItems(d, [r.id, o.id]), source: 'registry' });
+      // A statement of a higher authority wins without a question: requirements cannot override the repository's rules,
+      // and those cannot override the organization's. Between equals the user decides.
+      const [a, b] = [rank(d, r), rank(d, o)];
+      if (!asked && a >= 0 && b >= 0 && a !== b) {
+        const [win, lose] = a < b ? [r, o] : [o, r]; lose.overriddenBy = win.id;
+        emit('registry.resolved', { summary: `${win.id} (${PRECEDENCE[Math.min(a, b)]}) takes precedence over ${lose.id} (${PRECEDENCE[Math.max(a, b)]})` });
+      } else if (!asked) addDecision(ctx, d, emit, { question: `${r.id} and ${o.id} contradict each other. Which one applies?`, context: `${r.id}: ${clip(r.text, 400)}\n${o.id}: ${clip(o.text, 400)}`, options: [r.id, o.id], recommended: o.prohibits && !r.prohibits ? o.id : r.id, reason: clip(e.note ?? 'The stricter or more specific statement is the safer choice', 300), items: affectedItems(d, [r.id, o.id]), source: 'registry' });
     }
     if (e.note) r.note = clip(e.note, 500);
     r.confirmed = true; n++;

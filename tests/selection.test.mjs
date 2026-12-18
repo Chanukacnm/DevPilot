@@ -5,7 +5,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tempDir, write } from './helpers.mjs';
 import { ImpactGraph } from '../src/lib/impact.mjs';
-import { countTests, execute, listUnits } from '../src/lib/testing.mjs';
+import { countTests, execute, listUnits, selectChecks } from '../src/lib/testing.mjs';
+import { execSync } from 'node:child_process';
+import { Git } from '../src/lib/git.mjs';
+const gitAt = (dir) => new Git(dir);
 import { normaliseConfig } from '../src/lib/config.mjs';
 
 const T = "import test from 'node:test';\n";
@@ -98,4 +101,11 @@ test('a Python import of an installed package is not taken for a project module 
   const certain = closure(t, { 'tests/test_a.py': 'from django.utils import timezone\n', 'app/timezone.py': '' }, { command: ['python', '-m', 'pytest'] });
   assert.equal(certain.uncertain, null, 'an outside package is not a reason for doubt');
   doubts(t, { 'tests/test_a.py': 'import app.missing\n', 'app/other.py': '' }, { command: ['python', '-m', 'pytest'] });
+});
+
+test('a change in a sensitive area runs every check', (t) => {
+  const dir = tempDir(t); const files = { 'src/auth/login.mjs': 'export const ok = 1;\n', 'src/a.mjs': 'export const a = 1;\n', 'src/c.mjs': '', 'tests/a.test.mjs': `${T}import '../src/a.mjs';\n` }; for (const [f, s] of Object.entries(files)) write(dir, f, s);
+  for (const c of ['git init -q', 'git add -A']) execSync(c, { cwd: dir });
+  const ctx = { config: normaliseConfig({ tests: { discover: [{ pattern: 'tests/**/*.test.mjs', command: ['node', '--test', '{file}'] }] } }), git: gitAt(dir), state: { evidence: {} } };
+  assert.match(selectChecks(ctx, { dir, changed: ['src/auth/login.mjs'] }).selected[0]?.reason ?? '', /sensitive area/); assert.equal(selectChecks(ctx, { dir, changed: ['src/c.mjs'] }).selected.length, 0);
 });

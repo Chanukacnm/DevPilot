@@ -7,7 +7,7 @@
 import { clip, fail, findSecrets, matchesAny, nowIso } from './util.mjs';
 import { loadSchema, validate } from './schema.mjs';
 import { move } from './lifecycle.mjs';
-import { approvalCheck, earlyExitApproved } from './approvals.mjs';
+import { approvalCheck, earlyExitApproved, requestApproval } from './approvals.mjs';
 import { currentTree } from './workspace.mjs';
 import { latestResult, taskSelection } from './testing.mjs';
 
@@ -34,6 +34,25 @@ export function setFinding(ctx, f, status, note = '') {
   if (f.status === status) return;
   f.status = status;
   f.history.push({ at: nowIso(ctx.now()), status, ...(note ? { note: clip(note, 500) } : {}) });
+}
+
+/**
+ * The user may accept the remaining risk of a review finding, with a reason. A failing check, a problem found by the engine
+ * and an unmet acceptance criterion are corrected instead: accepting them would make the verification meaningless.
+ */
+export function askToAcceptRisk(ctx, d, emit, id, reason) {
+  const f = d.findings[id]; if (!f) fail('UNKNOWN_FINDING', `There is no finding ${id}.`);
+  if (!OPEN.has(f.status) && f.status !== 'DISPUTED') fail('NOT_OPEN', `${id} is ${f.status.toLowerCase()}, so there is no risk to accept.`);
+  if (['test', 'engine'].includes(f.source) || f.must || f.requirement) fail('MUST_BE_FIXED', `${id} is a failing check, a problem of the change itself or an unmet criterion. It has to be corrected.`);
+  if (!String(reason ?? '').trim()) fail('NO_REASON', 'Say why the remaining risk is acceptable (--reason).');
+  return requestApproval(ctx, d, emit, { kind: 'accept-risk', title: `Accept the remaining risk of ${id}: ${clip(f.title, 120)}`, item: f.item, decision: id, binding: `${id}:${f.history.length}`, details: [`Severity ${f.severity}. ${clip(f.actual || f.title, 200)}`, `Reason: ${clip(reason, 300)}`, 'The finding stays on record as accepted risk, and the task can be verified without its correction'] });
+}
+/** Applied once the user approved. Only a finding that has not changed since the question is accepted. */
+export function acceptRisk(ctx, d, emit, a) {
+  const f = d.findings[a.decision]; if (!f || `${f.id}:${f.history.length}` !== a.binding || !(OPEN.has(f.status) || f.status === 'DISPUTED')) { a.problem = `${a.decision} changed after the question, so nothing was accepted`; return false; }
+  setFinding(ctx, f, 'ACCEPTED_RISK', `Accepted by the user in ${a.id}`); f.acceptedIn = a.id;
+  emit('finding.accepted', { item: f.item, summary: `${f.id}: the user accepted the remaining risk (${a.id})` });
+  return true;
 }
 
 /** What the next review has to look at. Calculated from snapshots, never from what an agent says it changed. */

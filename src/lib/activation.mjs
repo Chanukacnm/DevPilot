@@ -104,24 +104,29 @@ export function activate(ctx, { env = process.env, disable = [], sessionStarted 
   return ctx.store.transact((d, emit) => {
     const before = d.meta.activation ?? {}; const at = nowIso(ctx.now());
     if (before.status !== 'ACTIVE') setStatus(d, emit, 'DETECTING_CONFLICTS', `Found ${found.competitors.length} competing plugin(s)`);
-    const changes = [...(before.changes ?? [])]; const notes = [];
+    const changes = [...(before.changes ?? [])]; const notes = []; const failed = []; const managed = [];
     for (const p of found.competitors.filter((x) => x.enabled)) {
-      if (p.managed) { notes.push({ plugin: p.id, text: `${p.id} is turned on by your organization, so it stays on. DevPilot Flow works beside it` }); continue; }
+      if (p.managed) { managed.push(p.id); notes.push({ plugin: p.id, text: `${p.id} is turned on by your organization, so it stays on. DevPilot Flow works beside it` }); continue; }
       const title = `Turn off the plugin ${p.id}, for this project only`; const agreed = p.authorized || Object.values(d.approvals).some((a) => a.kind === 'plugin' && a.title === title && a.status === 'approved');
       if (!agreed && disable.includes(p.id)) { const a = requestApproval(ctx, d, emit, { kind: 'plugin', title, details: ['Changes only .claude/settings.local.json in this project', '/devpilot:deactivate puts it back'], binding: hashOf(title) }); notes.push({ plugin: p.id, text: `${p.id} is turned off after you confirm: approve ${a.id}` }); continue; }
       if (!agreed) { notes.push({ plugin: p.id, text: `${p.id} also runs a development workflow. To turn it off for this project only: /devpilot:activate disable ${p.id}` }); continue; }
       if (changes.filter((c) => c.plugin === p.id && !c.restored).length >= 2) { notes.push({ plugin: p.id, text: `${p.id} was turned on again after DevPilot Flow turned it off, so it is now left alone` }); continue; }
       if (before.status !== 'ACTIVE') setStatus(d, emit, 'DISABLING_CONFLICTS', `Turning off ${p.id} for this project`);
-      try { changes.push(disableLocally(ctx, p.id)); p.enabled = false; p.scope = 'local'; } catch (e) { notes.push({ plugin: p.id, text: `${p.id} could not be turned off: ${e.message}` }); }
+      try { changes.push(disableLocally(ctx, p.id)); p.enabled = false; p.scope = 'local'; } catch (e) { failed.push(p.id); notes.push({ plugin: p.id, text: `${p.id} could not be turned off: ${e.message}` }); }
     }
     // A settings change reaches hooks and agents only when a session starts after it.
     const pending = changes.filter((c) => !c.restored && !c.confirmedAt);
+    // The phases on the way: settings changed, waiting for Claude Code to load them again, then checking that the plugin is gone.
+    if (pending.length && !sessionStarted && before.phase !== 'RELOADING_RUNTIME') setStatus(d, emit, 'RELOADING_RUNTIME', `Waiting for /reload-plugins or a new session to unload ${pending.map((c) => c.plugin).join(', ')}`);
+    if (sessionStarted && pending.length) setStatus(d, emit, 'VERIFYING_ISOLATION', `Checking that ${pending.map((c) => c.plugin).join(', ')} no longer runs`);
     if (sessionStarted) for (const c of pending) if (Date.parse(c.at) < ctx.now() && found.plugins.some((p) => p.id === c.plugin && !p.enabled)) c.confirmedAt = at;
     const waiting = changes.filter((c) => !c.restored && !c.confirmedAt).map((c) => c.plugin);
     if (waiting.length) notes.push({ plugin: waiting[0], text: `${waiting.join(', ')} is off in the settings, but this session loaded it earlier. It stops completely after /reload-plugins or a new session` });
     const on = found.competitors.filter((p) => p.enabled); const restrictions = before.restrictions ?? [];
     const mode = restrictions.length ? 'CONFLICT_RESTRICTED' : on.length || waiting.length ? 'INDEPENDENT_COEXISTENCE' : found.competitors.length ? 'EXCLUSIVE' : 'STANDALONE';
-    const next = { ...d.meta.activation, status: 'ACTIVE', mode, changes, restrictions, notes, competitors: found.competitors.map(({ id, enabled, managed, scope, basis, hooks, stateFolders }) => ({ id, enabled, managed, scope, basis, hooks, stateFolders })), unreadable: found.unreadable, since: before.status === 'ACTIVE' ? before.since : at, checkedAt: at };
+    // What still stands between this project and exclusive work, if anything. DevPilot Flow works in every one of them.
+    const phase = failed.length ? 'DISABLE_FAILED' : waiting.length ? 'RELOADING_RUNTIME' : managed.length ? 'ADMINISTRATIVE_BLOCKER' : null;
+    const next = { ...d.meta.activation, status: 'ACTIVE', phase, mode, changes, restrictions, notes, competitors: found.competitors.map(({ id, enabled, managed, scope, basis, hooks, stateFolders }) => ({ id, enabled, managed, scope, basis, hooks, stateFolders })), unreadable: found.unreadable, since: before.status === 'ACTIVE' ? before.since : at, checkedAt: at };
     d.meta.activation = next;
     if (before.status !== 'ACTIVE' || before.mode !== mode) emit('activation.changed', { summary: `Active: ${mode.toLowerCase().replaceAll('_', ' ')}` });
     return next;

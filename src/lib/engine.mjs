@@ -6,11 +6,11 @@ import path from 'node:path';
 import { DevPilotError, fail, hashOf, nowIso, readJson } from './util.mjs';
 import { leaves } from './plan.mjs';
 import { heldBy, isVerified, move, openGates } from './lifecycle.mjs';
-import { UNCHECKED, addFinding, findingsOf, openBlocking, readyToVerify, verificationProblems } from './review.mjs';
+import { UNCHECKED, acceptRisk, addFinding, findingsOf, openBlocking, readyToVerify, verificationProblems } from './review.mjs';
 import { runChecks, taskSelection } from './testing.mjs';
 import { commitTask, findUnexpectedCommits, gitLock, rebaseOntoHead } from './commit.mjs';
 import { restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
-import { addBlocker, applyDecision, askAboutGates, clearGate, openBlockers, openDecidedGates, pruneBlockers } from './blockers.mjs';
+import { addBlocker, applyDecision, askAboutGates, clearGate, openBlockers, openDecidedGates, pruneBlockers, resolveBlocker } from './blockers.mjs';
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator } from './context.mjs';
@@ -37,6 +37,12 @@ function applyAnswers(ctx, d, emit) {
     if (a.kind === 'commit-task' && d.items[a.item]) d.items[a.item].commitAnswer = { status: a.status, snapshot: a.binding };
     if (a.kind === 'commit' && d.commits[a.decision]) d.commits[a.decision].status = a.status === 'approved' ? 'accepted' : 'excluded';
     if (a.kind === 'amend' && a.status === 'approved' && d.prs[a.item]) d.prs[a.item].amend = a.items;
+    if (a.kind === 'accept-risk' && a.status === 'approved' && acceptRisk(ctx, d, emit, a)) {
+      const item = d.items[a.item];
+      for (const b of openBlockers(d)) if (b.findings.includes(a.decision) && b.findings.every((f) => !['OPEN', 'REOPENED', 'DISPUTED'].includes(d.findings[f]?.status))) resolveBlocker(ctx, d, emit, b.id, { resolution: `The user accepted the remaining risk in ${a.id}`, by: 'user' });
+      // Nothing is left to fix: the last review looks at the task once more.
+      if (item && item.verification === 'fixing' && !openBlocking(ctx, d, item).length) move(item, 'verification', 'review', `risk accepted in ${a.id}`, ctx.now());
+    }
   }
 }
 

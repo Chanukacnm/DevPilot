@@ -21,7 +21,7 @@ import { exportCapability, rollback, runScript, unpublish } from '../src/lib/cap
 import { coverage, importSource } from '../src/lib/registry.mjs';
 import { syncTeam } from '../src/lib/team.mjs';
 import { scanRepository } from '../src/lib/identity.mjs';
-import { findingsOf, reviewsOf } from '../src/lib/review.mjs';
+import { askToAcceptRisk, findingsOf, reviewsOf } from '../src/lib/review.mjs';
 import { writeDocuments } from '../src/lib/documents.mjs';
 import { exportProfile, loadProfile, shippedProfiles } from '../src/lib/profiles.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
@@ -111,6 +111,7 @@ const commands = {
   },
   decisions() { const ctx = project(); const l = Object.values(ctx.state.decisions); show(l, l.map((q) => `${q.id} [${q.status}] ${q.question}\n  Recommended: ${q.recommended}${q.answer ? `\n  Answer: ${q.answer}` : `\n  Answer with: approve ${q.approval}   or: approve ${q.approval} <your own answer>`}`).join('\n') || 'No decisions'); },
   decision() { const ctx = project(); need(words[0] === 'add', '"add"'); const q = ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { question: need(str(flags.question), '--question'), context: str(flags.context), options: many(flags.option), recommended: need(str(flags.recommended), '--recommended'), reason: str(flags.reason), items: many(flags.item) })); print(q.status === 'approved' ? `${q.id} was already answered: ${q.answer}` : `${q.id} is waiting for the user as ${q.approval}`); },
+  finding() { const ctx = project(); need(words[0] === 'accept', '"accept <finding ID> --reason <why>"'); const a = ctx.store.transact((d, emit) => askToAcceptRisk(ctx, d, emit, need(words[1], 'A finding ID'), str(flags.reason))); print(`Waiting for the user: ${a.id}. Answer: approve ${a.id}`); },
   approvals() { const ctx = project(); const l = Object.values(ctx.state.approvals).filter((a) => flags.all || a.status === 'pending'); show(l, l.map((a) => `${a.id} [${a.status}] ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}`).join('\n') || 'Nothing is waiting for an answer'); },
   gate() { const ctx = project(); need(words[0] === 'request', '"request <gate ID>"'); const a = ctx.store.transact((d, emit) => requestGate(ctx, d, emit, need(words[1], 'A gate ID'))); print(`Waiting for the user: ${a.id}`); },
   hold() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); if (flags.release) { if (i.hold?.kind !== 'on_hold') fail('NOT_HELD', i.hold?.kind === 'blocked' ? `${i.id} is blocked by ${i.hold.blocker}. Resolve that instead.` : `${i.id} is not on hold.`); i.hold = blockedBy(d, i); } else i.hold = { kind: 'on_hold', reason: words.slice(1).join(' ') || 'On hold', at: nowIso() }; emit('task.hold', { item: i.id, summary: `${i.id} ${i.hold ? 'is on hold' : 'continues'}` }); }); print('Done'); },

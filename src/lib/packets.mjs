@@ -38,7 +38,7 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   const out = [`# ${w.id}: ${w.role} for ${item.id}`, `**${item.title}**${item.objective ? `\n\n${item.objective}` : ''}${parents.length ? `\n\nPart of: ${parents.map((p) => `${p.id} ${p.title}`).join(' › ')}` : ''}\n`];
   out.push(section('Working folder', `${taskDir(ctx, item)}\n\n${item.workspace ? 'This is a separate working copy. Change files only inside it.' : 'This is the shared project folder. Other tasks are changing other files in it.'}`));
   out.push(section('Acceptance criteria', bullets(criteria)));
-  if (item.requirements.length) out.push(section('Requirements', bullets(item.requirements.map((r) => { const q = d.instructions[r]; return q ? `${r}: ${q.text}` : r; }))));
+  if (item.requirements.length) out.push(section('Requirements', bullets(item.requirements.map((r) => { const q = d.instructions[r]; return q ? `${r}: ${q.text}${q.overriddenBy ? ` (overridden by ${q.overriddenBy}: ${d.instructions[q.overriddenBy]?.text ?? ''})` : ''}` : r; }))));
   if (rules.length) out.push(section('Rules that apply', bullets(rules.map((r) => `${r.id}: ${r.text}`))));
 
   if (fit?.agent) out.push(section('Your specialization', `Read ${fit.agent.file} first. It was made for work like this (${fit.agent.id}, ${fit.agent.name}). The rules in this assignment come first.`));

@@ -83,7 +83,7 @@ const schemas = {
         extraCycles: int(3, 0, 20, 'Cycles allowed beyond the standard number before the task is escalated'),
         attemptsPerFinding: int(3, 1, 10),
         requireRuntimeEvidence: bool(true, 'Accept a review only when Claude Code itself reported the reviewer finishing'),
-        expandOn: list(['**/auth/**', '**/*auth*', '**/security/**', '**/*permission*', '**/*permission*/**', '**/crypto/**', '**/migrations/**', '**/*.sql', '**/*schema*', '**/*schema*/**', '**/*.proto', '**/openapi*', '**/shared/**', '**/contracts/**'], undefined, 'A fix touching these files widens the next review'),
+        expandOn: list(['**/auth/**', '**/*auth*', '**/security/**', '**/*permission*', '**/*permission*/**', '**/crypto/**', '**/migrations/**', '**/*.sql', '**/*schema*', '**/*schema*/**', '**/*.proto', '**/openapi*', '**/shared/**', '**/contracts/**'], undefined, 'Sensitive areas: a change touching these files widens the next review and runs every check'),
       }),
       tests: obj({
         units: list([], unit, 'Checks with their own command, such as lint, build or a whole suite'),

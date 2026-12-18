@@ -25,3 +25,11 @@ Corrections from the second independent review:
 - Secrets: personal access tokens kept under a name with PAT or TOKEN are found.
 - State saved by an earlier version is taken over once when Git does not carry it; `doctor` reports state from another copy.
 - Generated scripts do not run while the project holds a link that leads outside it.
+
+Requirements completed after the second review:
+
+- Tests: a change in a sensitive area (`review.expandOn`: authentication, permissions, cryptography, schemas, migrations, contracts, shared code) runs every check. Results carry a state: passed, failed, skipped, not run, reused, invalidated or to be run again.
+- Instructions: each source has a level of authority. When statements of different levels contradict each other, the higher one applies without a question; between equals you decide.
+- Findings: you can accept the remaining risk of a review finding with `devpilot finding accept` and your typed approval. Failing checks and unmet criteria cannot be accepted.
+- Activation reports its phase: waiting for a reload, a plugin that could not be turned off, or one your organization keeps on.
+- Status marks pull requests of the simulated provider as simulated.

@@ -125,6 +125,7 @@ test('content that changes after the last review is tested and reviewed again', 
   const { ctx } = makeProject(t); start(ctx, [task('T1')]); let touched = false;
   await drive(ctx, { reviewer(a) { const r = defaults.reviewer(a); if (a.w.cycle === 5) { touched = true; setImmediate(() => {}); fs.appendFileSync(path.join(a.dir, 'src/t1.mjs'), '// late change\n'); } return r; } });
   const i = ctx.state.items.T1; assert.ok(touched); assert.equal(i.cycle, 6); assert.equal(i.delivery, 'committed'); assert.equal(reviewsOf(ctx.state, i).at(-1).mode, 'delta'); assert.match(read(ctx.root, 'src/t1.mjs'), /late change/);
+  const runs = Object.values(ctx.state.evidence).filter((e) => e.item === 'T1').sort((a, b) => a.n - b.n); assert.equal(runs[0].state, 'INVALIDATED', 'the result for the older content no longer counts'); assert.equal(runs.at(-1).state, 'PASSED');
 });
 
 test('a secret in the change stops the task before it is committed', async (t) => {
@@ -202,4 +203,16 @@ test('without pull requests every check runs once on the committed branch, and a
   assert.equal(ctx.state.meta.wholeChecked?.head, git(root, 'rev-parse', 'HEAD')); assert.ok(ctx.state.meta.wholeChecked.failed.some((u) => /env/.test(u)), JSON.stringify(ctx.state.meta.wholeChecked));
   const open = () => openBlockers(ctx.state).filter((b) => b.source === 'whole'); assert.equal(open().length, 1);
   await run(ctx, { watch: false, sleep: async () => {} }); assert.equal(open().length, 1, 'asked once');
+});
+
+test('the user can accept the remaining risk of a review finding, never of a failing check', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1')]); let once = true;
+  await drive(ctx, { reviewer(a) { const r = defaults.reviewer(a); if (once) { once = false; r.verdict = 'changes_requested'; r.findings = [{ severity: 'high', title: 'The name could be clearer', file: 'src/t1.mjs', expected: 'A clear name', actual: 'A short name', correction: 'Rename it', evidence: 'src/t1.mjs:1' }]; } return r; } }, { rounds: 30 });
+  const f = Object.values(ctx.state.findings)[0]; assert.ok(['OPEN', 'REOPENED'].includes(f.status), f.status); assert.ok(openBlockers(ctx.state).some((b) => b.findings.includes(f.id)), 'a fix that changes nothing ends in a question to the user');
+  const { askToAcceptRisk } = await import('../src/lib/review.mjs');
+  assert.throws(() => ctx.store.transact((d, emit) => askToAcceptRisk(ctx, d, emit, f.id, '')), /--reason/);
+  const a = ctx.store.transact((d, emit) => askToAcceptRisk(ctx, d, emit, f.id, 'Naming is agreed in a later task'));
+  ctx.store.transact((d, emit) => { d.findings['F-99'] = { ...d.findings[f.id], id: 'F-99', source: 'test', history: [] }; }); assert.throws(() => ctx.store.transact((d, emit) => askToAcceptRisk(ctx, d, emit, 'F-99', 'x')), /has to be corrected/); ctx.store.transact((d) => { delete d.findings['F-99']; });
+  approveAll(ctx); await drive(ctx);
+  assert.equal(ctx.state.findings[f.id].status, 'ACCEPTED_RISK'); assert.equal(ctx.state.findings[f.id].acceptedIn, a.id); assert.equal(ctx.state.items.T1.verification, 'verified', JSON.stringify(Object.values(ctx.state.blockers)));
 });

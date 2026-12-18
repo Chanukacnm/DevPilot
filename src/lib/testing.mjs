@@ -70,6 +70,8 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
   const { graph, units } = buildGraph(ctx, dir);
   const touched = new Set(changed);
   const broad = changed.filter((f) => matchesAny(f, ctx.config.tests.broadTriggers));
+  // Authentication, permissions, cryptography, schemas, contracts and shared code: a mistake there shows up far away.
+  const sensitive = changed.filter((f) => matchesAny(f, ctx.config.review.expandOn));
   const gone = changed.filter((f) => !graph.files.has(f)); // a deleted file is in nobody's closure, so look at names too
   const mapped = new Set(ctx.config.tests.mappings.filter((m) => changed.some((f) => matchesAny(f, m.paths))).flatMap((m) => m.units));
   // The full run before delivery is the safety net for everything the analysis cannot see, so there it is not asked.
@@ -80,6 +82,7 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
     let reason = null;
     if (scope === 'delivery' && ctx.config.tests.deliveryScope === 'all') reason = 'required before delivery';
     else if (broad.length) reason = `shared file changed: ${broad[0]}`;
+    else if (sensitive.length) reason = `sensitive area changed: ${sensitive[0]}`;
     else if (mapped.has('*') || mapped.has(u.id) || (u.file && [...mapped].some((m) => matchesAny(u.file, m)))) reason = 'project mapping';
     else if (named.some((n) => n === u.id || (u.file && matchesAny(u.file, n)))) reason = 'named by the task';
     else if (c.uncertain && changed.length) reason = `impact uncertain: ${c.uncertain}`;
@@ -91,7 +94,7 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
     selected.push({ whole, tree, unit: u, reason, fingerprint: print, files: c.files.size, prior, action: prior?.status === 'PASSED' ? 'reuse' : 'run' });
   }
   const missing = named.filter((n) => !units.some((u) => n === u.id || (u.file && matchesAny(u.file, n))));
-  const out = { selected, total: units.filter((u) => scope === 'delivery' || u.scope !== 'delivery').length, missing, selectionMs: Math.round(performance.now() - started), broad: broad.length > 0 };
+  const out = { selected, total: units.filter((u) => scope === 'delivery' || u.scope !== 'delivery').length, missing, selectionMs: Math.round(performance.now() - started), broad: broad.length > 0 || sensitive.length > 0 };
   return Object.defineProperty(out, 'graph', { value: graph, enumerable: false });
 }
 
@@ -208,9 +211,9 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
     fs.writeFileSync(path.join(ctx.root, log), `$ ${s.unit.command.join(' ')}\n${r.output}\n[exit ${r.exitCode}${r.note ? `: ${r.note}` : ''}]\n`);
     d.evidence[id] = {
       id, n, unit: s.unit.id, kind: s.unit.kind, item: item?.id ?? null, cycle: item?.cycle ?? null, purpose, phase: purpose === 'delivery' ? 'delivery suite' : failedBefore ? 'corrected or repeated run' : 'first run', reason: s.reason, command: s.unit.command.join(' '),
-      commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, environment: environmentOf(ctx.config, s.unit), status: r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
+      commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, environment: environmentOf(ctx.config, s.unit), status: r.status, state: r.status === 'CHANGED' ? 'REQUIRES_RETEST' : r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
     };
-    for (const e of Object.values(d.evidence)) if (e.unit === s.unit.id && e.n < n && e.validity === 'valid' && e.fingerprint !== s.fingerprint) e.validity = 'superseded by newer content';
+    for (const e of Object.values(d.evidence)) if (e.unit === s.unit.id && e.n < n && e.validity === 'valid' && e.fingerprint !== s.fingerprint) Object.assign(e, { validity: 'superseded by newer content', state: 'INVALIDATED' });
     delete d.runs[key];
     emit('test.finished', { item: item?.id, summary: `${s.unit.id}: ${r.status.toLowerCase()}${r.counts ? ` (${r.counts.passed} passed, ${r.counts.failed} failed)` : ''}` });
     return d.evidence[id];
