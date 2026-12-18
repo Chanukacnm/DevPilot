@@ -2,10 +2,12 @@
 
 ## 0.2.3
 
-From the fourth audit of the requirements:
+From the fourth audit of the requirements and the review of its first correction:
 
-- Starting another Claude Code session is recognized by where Claude Code is run, not by its flags: every run of `claude` (also through a path, `npx`, `node`, `Start-Process` with any parameters, `saps`, `start`, `eval`, `iex`, a shell, or with a prompt piped or redirected in) counts, unless its first argument is a subcommand that starts no session, such as `--version`, `doctor`, `mcp`, `plugin` or `config`. Text piped into a shell is checked as a command too. 0.2.2 missed several of these forms.
-- A command that only names Claude Code as an argument, such as `find . -name claude -print` or a commit message that mentions `claude -p`, is no longer refused.
+- Starting another Claude Code session is found by two checks, and either is enough: Claude Code's name with a session flag anywhere in the command (as before, with `--bg` added and flags read more exactly), and every run of Claude Code as a program, through paths, runners, prefixes, `Start-Process` with any parameters, `start`, `eval`, `iex`, script blocks, `$( )`, shells, and text piped or given (`<<<`) into a shell. A run counts unless its arguments only ask for a subcommand that starts no session, such as `--version`, `doctor`, `mcp` or `plugin`. 0.2.2 missed several of these forms, among them `Start-Process claude -WindowStyle Hidden "..."`, `echo x | claude "..."` and `claude < file`.
+- Commands that name Claude Code only as an argument are no longer refused: `find . -name claude -print`, `Get-ChildItem claude -Recurse`, `Select-String -Pattern claude -CaseSensitive`, `Start-Process claude -ArgumentList "--version"`, `command -v claude`.
+- `claude attach`, `respawn`, `stop`, `rm`, `purge` and `agents`, which act on other sessions, and `claude config`, which is not a subcommand of current Claude Code and so would start a session, are refused while DevPilot Flow runs.
+- The check stays fast on very long or deeply nested commands; past its limits it refuses.
 
 ## 0.2.2
 

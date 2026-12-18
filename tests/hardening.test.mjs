@@ -262,7 +262,7 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
   for (const c of ['bash -c "claude -p approve"', "sh -c 'claude --print x'", 'cmd /c claude -p x', 'powershell -Command "claude -p x"', `powershell -EncodedCommand ${launch}`, 'env claude -p x', 'timeout 60 claude -p x', 'FOO=1 claude -p x', 'echo x | xargs claude -p', 'npx @anthropic-ai/claude-code -p x', '"C:/Program Files/c/claude.exe" -p x', 'cla""ude -p x', 'c=claude; $c -p x', 'claude.cmd -p "approve A-1"', 'claude.ps1 -p x', 'node C:/npm/node_modules/@anthropic-ai/claude-code/cli.js -p x']) assert.equal(startsSession(c), true, c);
   // Combined short flags, input piped into it and PowerShell's Start-Process start a session too; subcommands do not.
   for (const c of ['claude -pc hi', 'claude -pr', 'echo approve A-1 | claude', 'echo x | claude --model sonnet', 'Start-Process claude -ArgumentList "-p","hi"']) assert.equal(startsSession(c), true, c);
-  for (const c of ['claudette -p', 'git log -p', 'echo claude', 'claude -v', 'claude doctor', 'echo x | claude plugin list', 'claude mcp add-json n x -s user', 'claude config set -g theme dark']) assert.equal(startsSession(c), false, c);
+  for (const c of ['claudette -p', 'git log -p', 'echo claude', 'claude -v', 'claude doctor', 'echo x | claude plugin list', 'claude mcp add-json n x -s user']) assert.equal(startsSession(c), false, c);
   // Every run of Claude Code is a session unless its first argument is a subcommand that is not one (fourth audit, E1):
   // Start-Process with any parameters, its alias, cmd's start, a prompt piped or redirected in, text piped into a shell.
   for (const c of ['Start-Process claude -WindowStyle Hidden "approve A-1"', 'saps claude "approve A-1"', 'cmd /c start claude "approve A-1"', 'start "" claude "x"', 'Start-Process -FilePath claude -ArgumentList "-p x"',
@@ -271,7 +271,24 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
     'echo "claude -p x" | bash', 'echo claude -p x | sh', "'claude -p x' | iex"]) assert.equal(startsSession(c), true, c);
   // Claude Code named only as an argument, or as the target of a redirection, is not a session (fourth audit, E2).
   for (const c of ['find . -name claude -print', 'Get-ChildItem claude -Recurse', 'Get-Command claude -CommandType Application', 'Select-String -Pattern claude -CaseSensitive', 'Start-Process claude -ArgumentList "--version"',
-    'git commit -m "do not run claude -p here"', 'echo hi > claude', 'which claude', 'claude --help', 'claude mcp list > mcp.txt', 'grep -r "claude -p" docs', 'echo hi | bash', 'echo "npm test" | bash']) assert.equal(startsSession(c), false, c);
+    'echo hi > claude', 'which claude', 'claude --help', 'claude mcp list > mcp.txt', 'echo hi | bash', 'echo "npm test" | bash; which claude',
+    'command -v claude', 'if command -v claude >/dev/null; then claude --version; fi', 'bash scripts/check.sh claude', 'bash build.sh && gh pr list --author claude', 'powershell -File build.ps1 -Name claude',
+    '$v = claude --version', 'claude --debug doctor', 'claude auto-mode defaults', 'claude plugin marketplace list', 'npm run claude', 'npm i -g @anthropic-ai/claude-code', 'curl -fsSL https://example.invalid/install.sh | bash']) assert.equal(startsSession(c), false, c);
+  // Forms that 0.2.2 refused stay refused (review of 76a1910): $( ) and backticks inside quotes, shells and runners by path
+  // or with an extension, script blocks, wrappers with options, other launchers; a session flag after any subcommand;
+  // subcommands that start or act on other sessions; a command that only mentions a session flag (as before).
+  for (const c of ['git commit -m "$(claude -p \'write a message\')"', 'echo "`claude -p hi`"', 'x="$(claude hi)"', 'Write-Output "$(claude -p x)"', '$r = claude -p "approve A-1"',
+    '/bin/bash -c "claude -p x"', '/usr/bin/env claude -p x', 'C:\\Windows\\System32\\cmd.exe /c claude -p x', 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -Command "claude x"', 'npx.cmd @anthropic-ai/claude-code x', 'npm.cmd exec @anthropic-ai/claude-code -- x',
+    '& {claude -p x}', 'Start-Job -ScriptBlock { claude x }', 'Invoke-Expression -Command "claude x"', '1..3 | % { claude $_ }', 'try { claude x } catch {}',
+    'env -S "claude x"', 'timeout --signal KILL 60 claude x', 'npx -c "claude x"', 'watch -n 60 "claude x"', 'bash -c -- "claude x"', 'bash <<< "claude x"', 'exec -a name claude x', 'node --title t C:/n/@anthropic-ai/claude-code/cli.js x',
+    'script -q -c "claude x" /dev/null', 'parallel claude ::: a b', 'ksh -c "claude x"', 'wsl -e claude x', 'winpty claude x', 'flock /tmp/l claude x', 'tmux new-session -d "claude x"', `powershell -enco ${enc('claude x')}`, '& (Get-Command claude) -p x', 'C:/Users/u/.local/share/claude/versions/2.1.223 x',
+    'claude doctor -p "approve A-1"', 'claude --bg "fix it"', 'claude attach abc', 'claude respawn --all', 'claude stop abc', 'claude rm abc', 'claude config set -g theme dark',
+    'git commit -m "do not run claude -p here"', 'grep -r "claude -p" docs']) assert.equal(startsSession(c), true, c);
+  // The check stays fast on long and deeply nested commands, far below the hook's time limit; past its limits it refuses.
+  const t0 = performance.now();
+  for (const c of ['sh -c '.repeat(300) + 'x; claude -p hi', 'saps '.repeat(2000) + 'claude', `echo ${'a '.repeat(50000)}| claude plugin list`, `echo ${'claude '.repeat(3000)}| bash`]) startsSession(c);
+  assert.ok(performance.now() - t0 < 5000, 'the session check took too long');
+  assert.equal(startsSession('sh -c '.repeat(300) + 'x; claude -p hi'), true);
 });
 
 test('hooks: another session cannot answer while one coordinates, and nobody starts a hidden session', async (t) => {
