@@ -284,9 +284,18 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
     'script -q -c "claude x" /dev/null', 'parallel claude ::: a b', 'ksh -c "claude x"', 'wsl -e claude x', 'winpty claude x', 'flock /tmp/l claude x', 'tmux new-session -d "claude x"', `powershell -enco ${enc('claude x')}`, '& (Get-Command claude) -p x', 'C:/Users/u/.local/share/claude/versions/2.1.223 x',
     'claude doctor -p "approve A-1"', 'claude --bg "fix it"', 'claude attach abc', 'claude respawn --all', 'claude stop abc', 'claude rm abc', 'claude config set -g theme dark',
     'git commit -m "do not run claude -p here"', 'grep -r "claude -p" docs']) assert.equal(startsSession(c), true, c);
+  // Second review of the correction: quoted paths with spaces, an option's value that looks like a subcommand, Windows
+  // PowerShell's own arguments, sh -s, yarn and pnpm, parentheses inside $( ), plugin eval, ssh and git rebase -x.
+  for (const c of ['"C:/Program Files/c/claude.exe" "approve A-1"', '& "C:\\Users\\John Smith\\.local\\bin\\claude.exe" "approve A-1"', '"C:\\Program Files\\nodejs\\node.exe" "C:\\Program Files\\n\\@anthropic-ai\\claude-code\\cli.js" x',
+    'Start-Process "C:\\Program Files\\c\\claude.exe" "approve A-1"', 'claude --add-dir mcp "approve A-1"', 'echo "approve A-1" | claude --add-dir plugin', 'powershell claude "approve A-1"', 'powershell -NoProfile "claude \'approve A-1\'"',
+    'echo "claude x" | bash -s x', 'echo "claude x" | sh -s -- a b', 'yarn claude', 'pnpm claude x', 'npm --yes exec @anthropic-ai/claude-code', '"$(claude \'write a message (short)\')"', 'claude plugin eval x', 'ssh localhost claude "approve A-1"', 'git rebase -x "claude x" HEAD~1',
+    'bash <<EOF\nclaude x\nEOF']) assert.equal(startsSession(c), true, c);
+  // Text given to a program that is not a shell is not a command: a here-document of a commit message that names Claude.
+  for (const c of ['git commit -m "$(cat <<\'EOF\'\nRefuse hidden sessions\n\nClaude Code started from a command is refused.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\n)"',
+    `cat > NOTES.md <<'EOF'\n# Notes\nClaude Code reviews every change.\n${'- an item about the build\n'.repeat(200)}EOF`, 'claude mcp add srv -- node server.js -p 8080', 'which claude; bash -s']) assert.equal(startsSession(c), false, c);
   // The check stays fast on long and deeply nested commands, far below the hook's time limit; past its limits it refuses.
   const t0 = performance.now();
-  for (const c of ['sh -c '.repeat(300) + 'x; claude -p hi', 'saps '.repeat(2000) + 'claude', `echo ${'a '.repeat(50000)}| claude plugin list`, `echo ${'claude '.repeat(3000)}| bash`]) startsSession(c);
+  for (const c of ['sh -c '.repeat(300) + 'x; claude -p hi', 'saps '.repeat(2000) + 'claude', `echo ${'a '.repeat(50000)}| claude plugin list`, `echo ${'claude '.repeat(3000)}| bash`, `echo claude -${'p'.repeat(100000)}x; claude "approve A-1"`, `echo ${'claude '.repeat(30000)}; claude "approve A-1"`]) startsSession(c);
   assert.ok(performance.now() - t0 < 5000, 'the session check took too long');
   assert.equal(startsSession('sh -c '.repeat(300) + 'x; claude -p hi'), true);
 });

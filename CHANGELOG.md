@@ -2,12 +2,12 @@
 
 ## 0.2.3
 
-From the fourth audit of the requirements and the review of its first correction:
+From the fourth audit of the requirements and two reviews of its correction:
 
-- Starting another Claude Code session is found by two checks, and either is enough: Claude Code's name with a session flag anywhere in the command (as before, with `--bg` added and flags read more exactly), and every run of Claude Code as a program, through paths, runners, prefixes, `Start-Process` with any parameters, `start`, `eval`, `iex`, script blocks, `$( )`, shells, and text piped or given (`<<<`) into a shell. A run counts unless its arguments only ask for a subcommand that starts no session, such as `--version`, `doctor`, `mcp` or `plugin`. 0.2.2 missed several of these forms, among them `Start-Process claude -WindowStyle Hidden "..."`, `echo x | claude "..."` and `claude < file`.
-- Commands that name Claude Code only as an argument are no longer refused: `find . -name claude -print`, `Get-ChildItem claude -Recurse`, `Select-String -Pattern claude -CaseSensitive`, `Start-Process claude -ArgumentList "--version"`, `command -v claude`.
-- `claude attach`, `respawn`, `stop`, `rm`, `purge` and `agents`, which act on other sessions, and `claude config`, which is not a subcommand of current Claude Code and so would start a session, are refused while DevPilot Flow runs.
-- The check stays fast on very long or deeply nested commands; past its limits it refuses.
+- Starting another Claude Code session is found by two checks, and either is enough: Claude Code's name with a session flag in the same part of the command (as before, with `--bg` added and flags read more exactly), and every run of Claude Code as a program, through paths, runners, prefixes, `Start-Process` with any parameters, `start`, `eval`, `iex`, script blocks, `$( )`, `ssh`, `git rebase -x`, shells, and text piped or given into a shell. A run counts unless its first argument is a subcommand that starts no session, such as `--version`, `doctor`, `mcp` or `plugin`. 0.2.2 missed several of these forms, among them `Start-Process claude -WindowStyle Hidden "..."`, `echo x | claude "..."` and `claude < file`.
+- Commands that name Claude Code only as an argument are no longer refused: `find . -name claude -print`, `Get-ChildItem claude -Recurse`, `Select-String -Pattern claude -CaseSensitive`, `Start-Process claude -ArgumentList "--version"`, `command -v claude`, and here-document text such as a commit message that names Claude.
+- `claude attach`, `respawn`, `stop`, `rm`, `purge`, `agents` and `logs`, `claude plugin eval`, and `claude config`, which is not a subcommand of current Claude Code and so would start a session, are refused while DevPilot Flow runs.
+- The check takes time in proportion to the command; very long commands are checked in well under a second, and past its limits of nesting or time a command that names Claude Code is refused.
 
 ## 0.2.2
 
