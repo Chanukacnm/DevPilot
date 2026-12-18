@@ -35,6 +35,7 @@ Corrections and additions from the final acceptance audit:
 - Planning stages respect the worker limit, external workers and the team's share included.
 - Hybrid projects: the stack and architecture stages keep every layer that exists and design only the missing ones.
 - `docs/updating.md`: going back also works with `claude plugin update`.
+- Azure DevOps: the author's own vote on a pull request no longer counts as an approval.
 
 ## 0.1.0
 

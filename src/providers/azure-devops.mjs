@@ -65,9 +65,9 @@ const isReviewPolicy = (c) => c.settings?.minimumApproverCount !== undefined || 
 const isCheckPolicy = (c) => c.settings?.buildDefinitionId !== undefined || c.settings?.statusName !== undefined;
 const isActive = (c) => Boolean(c?.isEnabled) && !c.isDeleted;
 
-/** Votes: 10 approved, 5 approved with suggestions, 0 none, -5 waiting for the author, -10 rejected. */
-export function voteState(reviewers, evaluations) {
-  const active = (reviewers ?? []).filter((r) => !r.hasDeclined);
+/** Votes: 10 approved, 5 approved with suggestions, 0 none, -5 waiting for the author, -10 rejected. The author's own vote is no review. */
+export function voteState(reviewers, evaluations, author = null) {
+  const active = (reviewers ?? []).filter((r) => !r.hasDeclined && !(author && r.id === author));
   if (active.some((r) => r.vote < 0)) return 'changes_requested';
   const waiting = active.some((r) => r.isRequired && !r.vote)
     || (evaluations ?? []).some(({ configuration: c, status }) => isActive(c) && c.isBlocking && isReviewPolicy(c) && status !== 'approved' && status !== 'notApplicable');
@@ -140,7 +140,7 @@ export function createAzureDevOps(config, { git, env, fetch, sleep, now, baseUrl
     } catch (e) { if (isHidden(e)) return null; throw e; }
   }
 
-  function toPr(pr, { review = voteState(pr?.reviewers), checks = 'unknown' } = {}) {
+  function toPr(pr, { review = voteState(pr?.reviewers, undefined, pr?.createdBy?.id ?? null), checks = 'unknown' } = {}) {
     if (!pr?.pullRequestId || !pr.sourceRefName) throw new ProviderError('server', 'Azure DevOps sent a pull request in an unexpected form.');
     const state = azureState(pr);
     return {
@@ -166,7 +166,7 @@ export function createAzureDevOps(config, { git, env, fetch, sleep, now, baseUrl
 
   async function withPolicies(pr) {
     const evaluations = await evaluationsOf(pr);
-    return toPr(pr, { review: voteState(pr.reviewers, evaluations), checks: evaluationState(evaluations) });
+    return toPr(pr, { review: voteState(pr.reviewers, evaluations, pr.createdBy?.id ?? null), checks: evaluationState(evaluations) });
   }
 
   return {

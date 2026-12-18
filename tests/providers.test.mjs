@@ -397,6 +397,8 @@ test('Azure DevOps votes, checks and states', () => {
   assert.equal(voteState([vote(10)], approvers('queued', { isBlocking: false })), 'approved');
   assert.equal(voteState([vote(10)], approvers('approved')), 'approved');
   assert.equal(voteState([], approvers('queued')), 'pending');
+  assert.equal(voteState([vote(10, { id: 'me' })], undefined, 'me'), 'none', 'the author approving their own pull request is no review');
+  assert.equal(voteState([vote(10, { id: 'me' }), vote(10, { id: 'other' })], undefined, 'me'), 'approved');
 
   const build = (status, over) => ({ status, configuration: policy({ buildDefinitionId: 5 }, over) });
   const external = (status, over) => ({ status, configuration: policy({ statusName: 'scan', statusGenre: 'security' }, over) });

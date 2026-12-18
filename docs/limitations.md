@@ -23,3 +23,4 @@
 - **Submodules and Git LFS** have not been tested.
 - **Branch rules.** Automatic commits and pushes do not read the branch rules of the hosting service. A push the service refuses is retried a few times and then becomes a blocker; set `commits.auto: false` or use pull requests where the branch is protected.
 - **Very large files.** In the shared folder, files over 8 MB are compared by size and modification time, not by content, when a shell command's changes are measured.
+- **Journal size.** The journal of a project is never shortened or rotated, because its hash chain is checked as a whole. A long project's `.devpilot/state` grows with it.
