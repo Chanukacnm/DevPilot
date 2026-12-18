@@ -10,7 +10,7 @@ import { FOREIGN, claimCoordinator, createContext, findRoot, foreignState, relea
 import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages } from '../src/lib/bootstrap.mjs';
 import { activate, deactivate, inspectPlugins, restrict, unrestrict } from '../src/lib/activation.mjs';
 import { advance, run, setRun } from '../src/lib/engine.mjs';
-import { addBlocker, addDecision, blockedBy, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
+import { addBlocker, addDecision, analyseBlocker, blockedBy, blockerView, decisionView, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
 import { briefing, waitingFor } from '../src/lib/continuation.mjs';
 import { finalReport, metrics, overview, progress, statusText } from '../src/lib/report.mjs';
 import { configFile, normaliseConfig, saveConfig } from '../src/lib/config.mjs';
@@ -51,6 +51,16 @@ const need = (v, what) => v || fail('USAGE', `${what} is missing. See: devpilot 
 const item = (d, id) => d.items[id] ?? fail('UNKNOWN_TASK', `There is no task ${id}.`);
 /** The tasks that really get built under a story or epic, or the task itself. */
 const below = (d, i) => leaves(d.items).filter((l) => ancestors(d.items, l).some((n) => n.id === i.id));
+
+/** One decision of the register: the question, what each option leads to, who decides, and where each affected task is. */
+function decisionText(q) {
+  const lines = [`${q.id} [${q.status}] ${q.question}`, `  Who may decide: ${q.authority}`];
+  for (const c of q.consequences) lines.push(`  If ${c.option}: ${c.consequence || 'consequences not described'}`);
+  lines.push(`  Recommended: ${q.recommended}${q.reason ? `. ${q.reason}` : ''}`, `  Risks: ${q.risks.join('; ') || 'none named'}`);
+  lines.push(q.answer ? `  Answer: ${q.answer}${q.approvalEvidence ? ` (${q.approvalEvidence.approval}, typed by the user ${q.approvalEvidence.at.slice(0, 16).replace('T', ' ')})` : ''}` : `  Answer with: approve ${q.approval}   or: approve ${q.approval} <your own answer>`);
+  for (const a of q.affected) lines.push(a.missing ? `  ${a.item}: no longer in the plan` : `  ${a.item}: implementation ${a.implementation}, verification ${a.verification}, delivery ${a.delivery}${a.gate ? `, gate ${a.gate}` : ''}`);
+  return lines.join('\n');
+}
 
 function nextText(ctx, r) {
   const out = [];
@@ -105,14 +115,16 @@ const commands = {
   deactivate() { const ctx = project(); const r = deactivate(ctx, { restore: !flags['keep-settings'] }); print(`DevPilot Flow is off for this project. All data is kept.${r.restored.length ? ` Restored: ${r.restored.join(', ')}. They load again in the next session.` : ''}${r.kept.length ? ` Left as they are, because someone changed them since: ${r.kept.join(', ')}.` : ''}`); },
   plugins() { const ctx = project(); const r = inspectPlugins(ctx); show(r, r.plugins.map((p) => `${p.id}: ${p.enabled ? 'on' : 'off'} (${p.managed ? 'set by your organization' : p.scope}), ${p.relation}: ${p.basis}`).join('\n') || 'No other plugins are configured'); },
   restrict() { const ctx = project(); if (words[0] === 'clear') { unrestrict(ctx, need(words[1], 'An operation')); return print('Available again'); } restrict(ctx, { operation: words[0], evidence: str(flags.evidence) || words.slice(1).join(' ') }); return print('Recorded. Other work continues'); },
-  blockers() { const ctx = project(); const l = openBlockers(ctx.state); show(l, l.map((b) => `${b.id} ${b.item ?? ''} [${b.kind}] ${b.title}${b.evidence ? `\n  Evidence: ${clip(b.evidence, 300)}` : ''}${b.options?.length ? `\n  Options: ${b.options.join(' | ')}` : ''}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}${b.affects?.length ? `\n  Also waiting: ${b.affects.join(', ')}` : ''}`).join('\n') || 'No blockers'); },
+  blockers() { const ctx = project(); const l = openBlockers(ctx.state).map((b) => blockerView(ctx, b)); show(l, l.map((b) => `${b.id} ${b.item ?? ''} [${b.kind}]${b.stale ? ' STALE' : ''} ${b.title}${b.evidence ? `\n  Evidence: ${clip(b.evidence, 300)}` : ''}${b.options?.length ? `\n  Options: ${b.options.join(' | ')}` : ''}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}${b.risks.length ? `\n  Risks: ${b.risks.join('; ')}` : ''}\n  Who has to act: ${b.owner}${b.stale ? `\n  Nothing happened since ${b.touchedAt.slice(0, 16).replace('T', ' ')}. Look at it again` : ''}${b.affects?.length ? `\n  Also waiting: ${b.affects.join(', ')}` : ''}`).join('\n') || 'No blockers'); },
   blocker() {
     const ctx = project(); const [sub, id] = words;
-    if (sub === 'add') { const b = ctx.store.transact((d, emit) => { if (flags.item) item(d, str(flags.item)); return addBlocker(ctx, d, emit, { item: str(flags.item) || null, kind: str(flags.kind) || 'technical', title: need(str(flags.title) || words.slice(1).join(' '), 'A title'), evidence: str(flags.evidence), recommended: str(flags.recommended), options: many(flags.option) }); }); return print(`${b.id} recorded`); }
+    if (sub === 'add') { const b = ctx.store.transact((d, emit) => { if (flags.item) item(d, str(flags.item)); return addBlocker(ctx, d, emit, { item: str(flags.item) || null, kind: str(flags.kind) || 'technical', title: need(str(flags.title) || words.slice(1).join(' '), 'A title'), evidence: str(flags.evidence), recommended: str(flags.recommended), options: many(flags.option), risks: many(flags.risk), owner: str(flags.owner) }); }); return print(`${b.id} recorded`); }
+    // Records what an analysis found. It changes nothing else, so a recommendation is never carried out by this.
+    if (sub === 'analyse' || sub === 'analyze') { need(id, 'A blocker ID'); const b = ctx.store.transact((d, emit) => analyseBlocker(ctx, d, emit, id, { risks: many(flags.risk), owner: str(flags.owner), options: many(flags.option), recommended: str(flags.recommended), note: str(flags.note) })); return print(`${b.id} analysis recorded`); }
     need(sub === 'resolve' && id, '"resolve <ID>"'); ctx.assertCoordinator(ctx.state); ctx.store.transact((d, emit) => resolveBlocker(ctx, d, emit, id, { resolution: str(flags.resolution) || words.slice(2).join(' '), evidence: str(flags.evidence) })); return print(`${id} resolved. Run: devpilot next`);
   },
-  decisions() { const ctx = project(); const l = Object.values(ctx.state.decisions); show(l, l.map((q) => `${q.id} [${q.status}] ${q.question}\n  Recommended: ${q.recommended}${q.answer ? `\n  Answer: ${q.answer}` : `\n  Answer with: approve ${q.approval}   or: approve ${q.approval} <your own answer>`}`).join('\n') || 'No decisions'); },
-  decision() { const ctx = project(); need(words[0] === 'add', '"add"'); const q = ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { question: need(str(flags.question), '--question'), context: str(flags.context), options: many(flags.option), recommended: need(str(flags.recommended), '--recommended'), reason: str(flags.reason), items: many(flags.item) })); print(q.status === 'approved' ? `${q.id} was already answered: ${q.answer}` : `${q.id} is waiting for the user as ${q.approval}`); },
+  decisions() { const ctx = project(); const d = ctx.state; const l = Object.values(d.decisions).map((q) => decisionView(d, q)); show(l, l.map(decisionText).join('\n') || 'No decisions'); },
+  decision() { const ctx = project(); need(words[0] === 'add', '"add"'); const q = ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { question: need(str(flags.question), '--question'), context: str(flags.context), options: many(flags.option), recommended: need(str(flags.recommended), '--recommended'), reason: str(flags.reason), items: many(flags.item), risks: many(flags.risk), consequences: many(flags.consequence), authority: str(flags.authority) })); print(q.status === 'approved' ? `${q.id} was already answered: ${q.answer}` : `${q.id} is waiting for the user as ${q.approval}`); },
   finding() { const ctx = project(); need(words[0] === 'accept', '"accept <finding ID> --reason <why>"'); const a = ctx.store.transact((d, emit) => askToAcceptRisk(ctx, d, emit, need(words[1], 'A finding ID'), str(flags.reason))); print(`Waiting for the user: ${a.id}. Answer: approve ${a.id}`); },
   approvals() { const ctx = project(); const l = Object.values(ctx.state.approvals).filter((a) => flags.all || a.status === 'pending'); show(l, l.map((a) => `${a.id} [${a.status}] ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}`).join('\n') || 'Nothing is waiting for an answer'); },
   gate() { const ctx = project(); need(words[0] === 'request', '"request <gate ID>"'); const a = ctx.store.transact((d, emit) => requestGate(ctx, d, emit, need(words[1], 'A gate ID'))); print(`Waiting for the user: ${a.id}`); },
@@ -164,7 +176,7 @@ Work        next, run, status, tasks [group], show <ID>, report, log, metrics
 Setup       init [--idea "..."] [--requirements file] [--profile name], profile [check <file> | export <file>], import <file> [--instructions], config [set key value], doctor [--repair | --restore-snapshot]
 Planning    plan [apply <file> | again], registry, stage retry|accept
 Control     pause, stop, resume [--takeover], activate [disable <plugin>], deactivate, plugins, restrict, checkpoint
-Questions   approvals, decisions, decision add, gate request <ID>, blockers, blocker add|resolve
+Questions   approvals, decisions, decision add, gate request <ID>, blockers, blocker add|analyse|resolve
 Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
 Delivery    delivery [check | retry | amend | accept]
 Own tools   capabilities, capability run|rollback|off|export

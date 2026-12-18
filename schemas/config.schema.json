@@ -664,6 +664,19 @@
         }
       }
     },
+    "blockers": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "staleHours": {
+          "type": "integer",
+          "default": 24,
+          "minimum": 1,
+          "maximum": 8760,
+          "description": "An open blocker that nobody touched for this long is shown as stale"
+        }
+      }
+    },
     "models": {
       "type": "object",
       "default": {},

@@ -58,6 +58,8 @@ export function resolveApproval(ctx, d, emit, id, answer, { source, session = nu
     q.status = answer === 'approved' || note ? 'approved' : 'rejected'; // "reject A-1 use our own server" is an answer too
     q.answer = answer === 'approved' ? note || q.recommended || 'approved' : note || null;
     q.approval = a.id; q.answeredAt = a.closedAt;
+    // The decision says itself where its answer came from, so the register can be read without the approval records.
+    q.approvalEvidence = { approval: a.id, answer, source, session, at: a.closedAt, hash: a.evidence.hash };
   }
   return { changed: true, approval: a };
 }

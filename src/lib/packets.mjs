@@ -12,7 +12,7 @@ const DIFF_LIMIT = 400 * 1024;
 const bullets = (list, empty = 'None') => (list?.length ? list.map((x) => `- ${x}`).join('\n') : `- ${empty}`);
 const section = (title, body) => `## ${title}\n\n${body}\n`;
 
-const REVIEW_SHAPE = { ticket: 'W-0', verdict: 'pass | changes_requested', summary: 'what you checked and concluded', acceptance: [{ id: 'AC-1', result: 'MET | PARTIAL | MISSED | NOT_VERIFIED | BLOCKED', evidence: 'file:line or test that proves it' }], findings: [{ severity: 'critical | high | medium | low', title: '', file: 'path', line: 1, requirement: 'AC-1', expected: '', actual: '', evidence: '', correction: '', tests: [] }], verified: [{ finding: 'F-1', result: 'verified | reopened | withdrawn', evidence: '' }] };
+const REVIEW_SHAPE = { ticket: 'W-0', verdict: 'pass | changes_requested', summary: 'what you checked and concluded', acceptance: [{ id: 'AC-1', result: 'MET | PARTIAL | MISSED | NOT_VERIFIED | BLOCKED', evidence: 'file:line or test that proves it' }], findings: [{ severity: 'critical | high | medium | low', title: '', file: 'path', line: 1, requirement: 'AC-1', expected: '', actual: '', evidence: '', correction: '', tests: [], supersedes: [] }], verified: [{ finding: 'F-1', result: 'verified | reopened | withdrawn', evidence: '' }] };
 const WORK_SHAPE = { ticket: 'W-0', status: 'completed | blocked | failed', summary: 'what you did', files: ['path'], tests: ['test file'], blockers: [], discovered: ['anything the plan should know'], procedures: [{ name: '', steps: ['', ''], inputs: [], outputs: [], technologies: [], commands: [], sameAs: '', deterministic: false }], capabilities: [], usedCapabilities: [] };
 const FIX_SHAPE = { ticket: 'W-0', status: 'completed | blocked | failed', summary: '', fixes: [{ finding: 'F-1', result: 'fixed | not_fixed', files: ['path'], explanation: '' }], tests: [] };
 
@@ -92,7 +92,7 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   if (fixed.length) out.push(section('Fixes to check one by one', fixed.map(findingText).join('\n\n')));
   if (disputed.length) out.push(section('Disputed findings', `The fixer says these are wrong and changed nothing for them. Decide from the code and tests, not from either statement. "withdrawn" when the finding is wrong or the criterion is met, "reopened" when it stands.\n\n${disputed.map(findingText).join('\n\n')}`));
   const open = findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED'].includes(f.status));
-  if (open.length) out.push(section('Already known', `Do not report these again.\n\n${bullets(open.map((f) => `${f.id} (${f.severity}): ${f.title}`))}`));
+  if (open.length || scope.pending.length) out.push(section('Already known', `Do not report these again. When a new finding replaces one of these or a fix to check, because the problem turned out to be a different one, name the old ID in its "supersedes" and do not answer the old one separately.\n\n${bullets(open.map((f) => `${f.id} (${f.severity}): ${f.title}`), 'No open findings. The fixes to check are listed above')}`));
   const accepted = findingsOf(d, item).filter((f) => f.status === 'ACCEPTED_RISK');
   if (accepted.length) out.push(section('Risks the user accepted', `The user accepted these as they are. Do not report them again, unless the change made them worse.\n\n${bullets(accepted.map((f) => `${f.id} (${f.severity}): ${f.title}`))}`));
   out.push(section('Test evidence', bullets(tested.map((t) => `${t.unit}: ${t.status}${t.evidence ? ` (${t.evidence})` : ''}. ${t.why ?? ''}`), 'No checks apply')));

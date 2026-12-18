@@ -56,6 +56,10 @@ devpilot doctor --restore-snapshot   continue from the last snapshot when the jo
 devpilot delivery amend <PR> T7 ask to add a verified task to an open pull request
 devpilot hold T7 [reason]       stop a task, --release to continue
 devpilot finding accept F-4 --reason "..."   ask to accept the remaining risk of a review finding
+devpilot blockers               open blockers with risks, who has to act, and STALE when nothing happened for a while
+devpilot blocker analyse B-2 --risk "..." --owner user --recommended "..."   record an analysis; it changes nothing else
+devpilot decisions              questions with what each option leads to, risks, who may decide and the state of each task
+devpilot decision add --question "..." --option A --option B --consequence "..." --consequence "..." --recommended A --risk "..." --authority "external:finance team"
 devpilot config set <key> <value>
 devpilot plan apply plan.json   use a plan you wrote yourself
 ```
@@ -63,3 +67,7 @@ devpilot plan apply plan.json   use a plan you wrote yourself
 Add `--json` for output that programs can read.
 
 A review finding can be left open only with your typed approval of `devpilot finding accept`. It stays on record as accepted risk. Failing checks, unmet acceptance criteria and problems the engine found cannot be accepted; they are corrected.
+
+A blocker names who has to act: `user`, `coordinator`, `agent:<role>` for a named agent role, or `external:<who>` for an outside party. Without an analysis it is worked out from the kind of blocker. An open blocker that nobody touched for `blockers.staleHours` (24 by default) is shown as stale, in `devpilot blockers`, the status and the report, and you are told once. Recording an analysis counts as touching it.
+
+A decision lists what each option leads to. `--consequence` is given once for each `--option`, in the same order. `--authority` says who may decide when it is not you; the question then says so, and you answer only if you speak for them.

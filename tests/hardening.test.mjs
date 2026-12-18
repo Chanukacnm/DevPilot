@@ -4,11 +4,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { defaults, launch, makeProject, start, task, tempDir, write } from './helpers.mjs';
+import { approveAll, defaults, launch, makeProject, start, task, tempDir, write } from './helpers.mjs';
 import { advance, applyInbox } from '../src/lib/engine.mjs';
 import { GIT_BUSY, agentLaunched, agentStarted, launchDecision, launchFailed, settleAgent } from '../src/lib/workers.mjs';
 import { continueSession, createContext, foreignState } from '../src/lib/context.mjs';
-import { addDecision } from '../src/lib/blockers.mjs';
+import { addBlocker, addDecision, analyseBlocker, applyDecision, blockerView, decisionView, resolveBlocker } from '../src/lib/blockers.mjs';
+import { finalReport, overview, statusText } from '../src/lib/report.mjs';
+import { notices } from '../src/lib/notify.mjs';
 import { withLock } from '../src/lib/store.mjs';
 import { findSecrets, redact } from '../src/lib/util.mjs';
 import { inspectCapability, linksOut } from '../src/lib/capabilities.mjs';
@@ -297,4 +299,56 @@ test("hooks: in the shared folder a shell command does not take a file another r
     const w = { cwd: root, session_id: 'session-1', agent_id: 'b1', agent_type: `devpilot:${a.agent}`, tool_name: 'Edit', tool_input: { file_path: path.join(root, 'SRC', 'Base.mjs') } };
     hook('pre-tool', w); hook('post-tool', { ...w, tool_response: {} }); assert.ok(ctx.state.items.T1.edited.includes('src/base.mjs'), ctx.state.items.T1.edited.join(', '));
   }
+});
+
+test('blockers name their risks and who has to act, go stale when nobody touches them, and an analysis changes nothing else', (t) => {
+  let clock = Date.parse('2026-03-02T09:00:00Z'); const { ctx } = makeProject(t, { now: () => clock }); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]);
+  const add = (b) => ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, b));
+  const tech = add({ item: 'T1', kind: 'technical', title: 'The build tool crashes', source: 'worker' });
+  assert.equal(tech.owner, 'coordinator'); assert.match(tech.risks.join(), /1 other task\(s\) wait while it is open: T2/);
+  assert.equal(add({ kind: 'decision', title: 'Which payment provider?' }).owner, 'user');
+  assert.equal(add({ kind: 'external', title: 'Pull request closed', source: 'delivery' }).owner, 'external:the pull request service or its reviewers');
+  assert.equal(add({ kind: 'technical', title: 'Needs a schema review', owner: 'agent:database-builder', risks: ['Data loss on upgrade'] }).risks[0], 'Data loss on upgrade');
+  assert.throws(() => add({ title: 'x', owner: 'somebody' }), /is not an owner/);
+  assert.equal(blockerView(ctx, ctx.state.blockers[tech.id]).stale, false);
+  clock += 25 * 3_600_000;
+  assert.equal(blockerView(ctx, ctx.state.blockers[tech.id]).stale, true, 'untouched for longer than blockers.staleHours');
+  assert.match(statusText(ctx), new RegExp(`${tech.id} \\(T1\\) STALE: The build tool crashes\\n\\s+Who has to act: coordinator\\. Risks: 1 other task`));
+  assert.ok(overview(ctx).blockers.some((b) => b.id === tech.id && b.stale && b.owner === 'coordinator'));
+  assert.match(finalReport(ctx), new RegExp(`${tech.id} \\(stale\\): The build tool crashes\\. Who has to act: coordinator`));
+  assert.ok(notices(ctx).some((n) => n.key.startsWith(`stale:${tech.id}:`)));
+  // The analysis records what was found and touches the blocker. It resolves nothing and releases no task.
+  assert.throws(() => ctx.store.transact((d, emit) => analyseBlocker(ctx, d, emit, tech.id, {})), /at least one/);
+  ctx.store.transact((d, emit) => analyseBlocker(ctx, d, emit, tech.id, { risks: ['A pinned old version stays insecure'], owner: 'user', recommended: 'Pin the previous version' }));
+  const b = blockerView(ctx, ctx.state.blockers[tech.id]);
+  assert.deepEqual([b.status, b.stale, b.owner, b.recommended, b.risks], ['open', false, 'user', 'Pin the previous version', ['A pinned old version stays insecure']]);
+  assert.equal(ctx.state.items.T1.hold?.blocker, tech.id);
+  // A blocker saved by an earlier version has none of the new fields and still shows them.
+  ctx.store.transact((d) => { delete d.blockers[tech.id].risks; delete d.blockers[tech.id].owner; });
+  assert.equal(blockerView(ctx, ctx.state.blockers[tech.id]).owner, 'coordinator');
+  ctx.store.transact((d, emit) => resolveBlocker(ctx, d, emit, tech.id, { resolution: 'Pinned' })); clock += 100 * 3_600_000;
+  assert.equal(blockerView(ctx, ctx.state.blockers[tech.id]).stale, false, 'a resolved blocker is never stale');
+});
+
+test('decisions carry risks, the consequences of each option, who may decide and the state of every affected task', (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1', { gates: [{ kind: 'decision', title: 'Provider chosen', decision: 'D-PAY' }] }), task('T2')]);
+  const q = ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { id: 'D-PAY', question: 'Which payment provider?', options: ['Stripe', 'Adyen'], recommended: 'Stripe', items: ['T2'], risks: ['Fees change yearly'], consequences: [{ option: 'Adyen', consequence: 'A contract is needed first' }], authority: 'external:finance team' }));
+  assert.deepEqual(q.consequences, [{ option: 'Stripe', consequence: '' }, { option: 'Adyen', consequence: 'A contract is needed first' }]);
+  assert.equal(q.authority, 'external:finance team'); assert.deepEqual(q.risks, ['Fees change yearly']);
+  const asked = ctx.state.approvals[q.approval].details.join('\n');
+  assert.match(asked, /If Adyen: A contract is needed first/); assert.match(asked, /Risks: Fees change yearly/); assert.match(asked, /Who may decide: external:finance team/);
+  let v = decisionView(ctx.state, ctx.state.decisions['D-PAY']);
+  const it = (id) => ctx.state.items[id];
+  assert.deepEqual(v.affected.map((a) => [a.item, a.implementation, a.verification, a.delivery, a.gate ?? null]), [['T2', it('T2').impl, it('T2').verification, it('T2').delivery, null], ['T1', it('T1').impl, it('T1').verification, it('T1').delivery, 'open']], 'the task it names and the task whose gate waits for it');
+  assert.equal(v.approvalEvidence, null);
+  approveAll(ctx); ctx.store.transact((d, emit) => applyDecision(ctx, d, emit, 'D-PAY'));
+  v = decisionView(ctx.state, ctx.state.decisions['D-PAY']);
+  assert.equal(v.approvalEvidence.approval, q.approval); assert.equal(v.approvalEvidence.source, 'user-prompt'); assert.equal(v.affected.find((a) => a.item === 'T1').gate, 'cleared');
+  assert.ok(overview(ctx).decisions.some((x) => x.id === 'D-PAY' && x.authority === 'external:finance team' && x.affected.length === 2));
+  // Plain texts in the order of the options work too, and an earlier record without the fields gets the defaults.
+  const r = ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { question: 'Which queue?', options: ['A', 'B'], recommended: 'A', consequences: ['Simple', 'Fast'] }));
+  assert.deepEqual(r.consequences.map((c) => c.consequence), ['Simple', 'Fast']); assert.equal(r.authority, 'user');
+  ctx.store.transact((d) => { for (const k of ['risks', 'consequences', 'authority']) delete d.decisions[r.id][k]; });
+  const old = decisionView(ctx.state, ctx.state.decisions[r.id]);
+  assert.deepEqual([old.risks, old.authority, old.consequences], [[], 'user', [{ option: 'A', consequence: '' }, { option: 'B', consequence: '' }]]);
 });

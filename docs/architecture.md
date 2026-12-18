@@ -56,7 +56,17 @@ A task is verified when its last review was clean and covered exactly the curren
 
 The first cycle sees the whole task. Each later cycle sees the difference between two snapshots, calculated by Git. A fix in a sensitive area, such as authentication or a database schema, also brings in the files that depend on it. When nothing changed, a cycle is a short confirmation with one focus.
 
+A finding is open, then fixed, then verified by an independent check, or reopened when the check fails. A finding the fixer calls wrong is disputed, then withdrawn or reopened by the next reviewer. You can accept the remaining risk of a review finding. When a later review finds that the problem is a different one, it reports a new finding that supersedes the old one. The old one is kept as superseded, names its replacement, and counts neither as open nor as verified; the new one carries the work. Only review findings that are still being worked on can be superseded, and a finding that blocks the task can only be replaced by one that blocks it too.
+
+## Blockers and decisions
+
+Each blocker records the affected tasks, its evidence, the options, the recommendation, its risks and who has to act. It is shown as stale when nobody touched it for `blockers.staleHours`. An analysis is recorded with `devpilot blocker analyse` and never carries out what it recommends.
+
+Each decision records the question, its context, the options with what each leads to, the recommendation and its reason, the risks and who may decide. Its answer keeps a reference to the typed approval. The state of each task it affects, by name or through a gate, is read from the tasks whenever it is shown, so it never goes out of date.
+
 ## Tests
+
+Each result in the evidence ledger names the task, the acceptance criteria of that task and the findings it was for: the failure of the check itself, findings that ask for that test, and fixes waiting for their check. Results of earlier versions have no such links and are read as having none.
 
 For each check the engine follows imports, named files and your mappings to find everything that can influence it. A result is valid for exactly that content, the command, the runtime version and the named environment variables. This includes the settings of the test runner, setup files named in the command and the project's own packages that a check needs. When something cannot be worked out, such as a module loaded by a calculated name, the check counts as affected by everything. A result for content that changed while the check ran is not kept. A file that Git ignores but the change imports becomes a finding.
 

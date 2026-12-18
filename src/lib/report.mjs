@@ -5,8 +5,9 @@ import { leaves } from './plan.mjs';
 import { rows } from './lifecycle.mjs';
 import { UNCHECKED, findingsOf, isBlocking } from './review.mjs';
 import { ACTIVE, capacity } from './workers.mjs';
-import { openBlockers } from './blockers.mjs';
+import { blockerView, decisionView, openBlockers } from './blockers.mjs';
 import { coverage } from './registry.mjs';
+import { evidenceLinks } from './testing.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
 
 const pct = (a, b) => (b ? Math.floor((a / b) * 1000) / 10 : 0); // rounded down, so 100 % always means all of it
@@ -42,7 +43,7 @@ export function metrics(ctx, d = ctx.state) {
   const by = (k) => reviews.filter((r) => r.mode === k).length;
   return {
     reviews: { total: reviews.length, full: by('full'), changeOnly: by('delta') + by('expanded'), confirmations: by('confirm'), contextBytes: reviews.reduce((s, r) => s + (r.packetBytes ?? 0), 0) },
-    findings: { total: f.length, open: f.filter((x) => ['OPEN', 'REOPENED', 'FIXED', 'DISPUTED'].includes(x.status)).length, verified: f.filter((x) => x.status === 'VERIFIED').length },
+    findings: { total: f.length, open: f.filter((x) => ['OPEN', 'REOPENED', 'FIXED', 'DISPUTED'].includes(x.status)).length, verified: f.filter((x) => x.status === 'VERIFIED').length, superseded: f.filter((x) => x.status === 'SUPERSEDED').length },
     tests: t, continuations: m.continuations ?? 0, manualContinues: m.manualContinues ?? 0, idleSeconds: Math.round((m.idleMs ?? 0) / 1000), workers: Object.values(d.workers).filter((w) => w.status === 'finished').length, interrupted: Object.values(d.workers).filter((w) => w.status === 'interrupted').length,
     tokens: 'not available: Claude Code does not report token use to plugins',
   };
@@ -68,14 +69,16 @@ export function overview(ctx, d = ctx.state) {
     coordinator: !c ? 'none' : c.released ? 'ended' : Date.parse(c.expires) > now ? 'active' : 'expired', coordinatorSeen: c?.renewedAt ?? null, runner: runnerAlive(ctx, d),
     progress: { ...p, rows: undefined }, capacity: cap, workers, tasks,
     stages: Object.values(d.stages).sort((a, b) => a.order - b.order).map((s) => ({ id: s.id, title: s.title, status: s.status, attempts: s.attempts })),
-    blockers: openBlockers(d).map(({ id, item, title, kind, options, recommended, affects, at }) => ({ id, item, title, kind, options, recommended, affects, at })),
-    approvals: pending, decisions: Object.values(d.decisions).map(({ id, question, status, recommended, answer, approval }) => ({ id, question, status, recommended, answer, approval })),
+    blockers: openBlockers(d).map((b) => blockerView(ctx, b)).map(({ id, item, title, kind, options, recommended, affects, at, risks, owner, stale, touchedAt }) => ({ id, item, title, kind, options, recommended, affects, at, risks, owner, stale, touchedAt })),
+    approvals: pending, decisions: Object.values(d.decisions).map((q) => decisionView(d, q)).map(({ id, question, status, recommended, answer, approval, risks, consequences, authority, approvalEvidence, affected }) => ({ id, question, status, recommended, answer, approval, risks, consequences, authority, approvalEvidence, affected })),
     delivery: { enabled: !!p.delivery, routes: ctx.config.delivery.routes.map((r) => ({ id: r.id, target: r.target, hold: d.routes[r.id]?.hold?.reason ?? null, error: d.routes[r.id]?.error ?? null, active: d.routes[r.id]?.active ?? null })), prs, queued: tasks.filter((t) => ['committed', 'queued'].includes(t.key)).map((t) => t.id) },
     capabilities: { enabled: ctx.config.capabilities.enabled, list: caps.map(({ id, name, type, version, status, uses, worked, failed, reason, at, versions, saved }) => ({ id, name, type, version, status, uses, worked, failed, reason, at, versions: (versions ?? []).map((v) => ({ version: v.version, status: v.status, hash: v.hash?.slice(0, 10) })), saved: saved ?? null })), patterns: Object.values(d.patterns ?? {}).map(({ id, name, count, capability, status }) => ({ id, name, count, capability, status })) },
     metrics: metrics(ctx, d), recent: ctx.store.recent(25).map(({ seq, ts, type, item, summary }) => ({ seq, ts, type, item, summary: summary ?? type })).reverse(), lastProgress: d.meta.lastProgress ?? null, at: new Date(now).toISOString(),
   };
 }
 
+/** Which criteria and findings a result was evidence for. */
+const linksText = (e) => { const l = evidenceLinks(e); return `${l.acceptance.length ? `, for ${e.item ? `${e.item} ` : ''}${l.acceptance.join(', ')}` : ''}${l.findings.length ? `, findings ${l.findings.join(', ')}` : ''}`; };
 const bar = (p) => { const n = Math.floor(p / 5); return `${'█'.repeat(n)}${'░'.repeat(20 - n)}`; };
 export function statusText(ctx, { p = null, plain = false } = {}) {
   const o = overview(ctx); p ??= o.progress; const out = [];
@@ -86,7 +89,7 @@ export function statusText(ctx, { p = null, plain = false } = {}) {
   if (p.delivery) out.push(`Delivered ${p.delivery.delivered}, in an open pull request ${p.delivery.inReview}, queued ${p.delivery.queued}`);
   out.push(`Workers: ${o.capacity.active} of ${o.capacity.limit}${o.workers.length ? `\n${o.workers.map((w) => `  ${w.id} ${w.agent}: ${w.item ?? 'other work'}${w.cycle ? `, review ${w.cycle}` : ''} (${w.status}, ${w.elapsed})`).join('\n')}` : ''}`);
   const open = o.delivery.prs.filter((x) => x.state === 'open'); if (open.length) out.push(`Pull requests${ctx.config.delivery.provider === 'simulated' ? ' (simulated on this computer, not a real service)' : ''}:\n${open.map((x) => `  ${x.url || x.id}: ${x.source} → ${x.target}, review ${x.review}, checks ${x.checks}`).join('\n')}`);
-  if (o.blockers.length) out.push(`Blockers:\n${o.blockers.map((b) => `  ${b.id}${b.item ? ` (${b.item})` : ''}: ${b.title}${b.recommended ? `\n     Recommended: ${b.recommended}` : ''}`).join('\n')}`);
+  if (o.blockers.length) out.push(`Blockers:\n${o.blockers.map((b) => `  ${b.id}${b.item ? ` (${b.item})` : ''}${b.stale ? ' STALE' : ''}: ${b.title}${b.recommended ? `\n     Recommended: ${b.recommended}` : ''}\n     Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`).join('\n')}`);
   if (o.approvals.length) out.push(`Waiting for you:\n${o.approvals.map((a) => `  ${a.title}. Answer: approve ${a.id}`).join('\n')}`);
   const PHASES = { RELOADING_RUNTIME: 'Activation: a plugin was turned off and stops after /reload-plugins or a new session', DISABLE_FAILED: 'Activation: a plugin could not be turned off, see the note', ADMINISTRATIVE_BLOCKER: 'Activation: a plugin is kept on by your organization. Ask your administrator if it should be off here' };
   if (!plain && o.activation?.phase && PHASES[o.activation.phase]) out.push(PHASES[o.activation.phase]);
@@ -122,17 +125,17 @@ ${work.map((i) => `| ${i.id}: ${i.title.replace(/\|/g, '\\|')} | ${p.rows.find((
 
 ## Reviews
 
-${m.reviews.total} reviews: ${m.reviews.full} complete, ${m.reviews.changeOnly} limited to changes, ${m.reviews.confirmations} confirmations without changes. ${m.findings.total} findings, ${m.findings.verified} fixed and checked, ${m.findings.open} open.
+${m.reviews.total} reviews: ${m.reviews.full} complete, ${m.reviews.changeOnly} limited to changes, ${m.reviews.confirmations} confirmations without changes. ${m.findings.total} findings, ${m.findings.verified} fixed and checked, ${m.findings.open} open${m.findings.superseded ? `, ${m.findings.superseded} replaced by later findings` : ''}.
 
 ## Tests
 
 ${m.tests.executed} checks were run, ${m.tests.reused} results were reused and ${m.tests.avoided} unaffected checks were not needed. Latest result for each check:
 
-${L([...last.values()].map((e) => `${e.unit}: ${e.status.toLowerCase()}${e.counts ? ` (${e.counts.passed} passed, ${e.counts.failed} failed)` : ''}, ${e.id}`))}
+${L([...last.values()].map((e) => `${e.unit}: ${e.status.toLowerCase()}${e.counts ? ` (${e.counts.passed} passed, ${e.counts.failed} failed)` : ''}, ${e.id}${linksText(e)}`))}
 
 ## Still open
 
-${L([...openBlockers(d).map((b) => `${b.id}: ${b.title}`), ...Object.values(d.findings).filter((f) => f.status === 'ACCEPTED_RISK').map((f) => `${f.id} (${f.item}) left open as accepted risk, approved in ${f.acceptedIn}: ${f.title}`), ...cov.rows.filter((r) => r.state === 'uncovered').map((r) => `${r.id} has no task: ${d.meta.notPlanned?.[r.id] ?? r.text.slice(0, 160)}`), ...p.gatedForProduction.map((x) => `${x} needs approval before it is used in production`), ...work.flatMap((i) => (i.gates ?? []).filter((g) => g.status !== 'cleared' && ['qa'].includes(g.kind)).map((g) => `${i.id}: ${g.title}`))])}
+${L([...openBlockers(d).map((b) => blockerView(ctx, b)).map((b) => `${b.id}${b.stale ? ' (stale)' : ''}: ${b.title}. Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`), ...Object.values(d.findings).filter((f) => f.status === 'ACCEPTED_RISK').map((f) => `${f.id} (${f.item}) left open as accepted risk, approved in ${f.acceptedIn}: ${f.title}`), ...cov.rows.filter((r) => r.state === 'uncovered').map((r) => `${r.id} has no task: ${d.meta.notPlanned?.[r.id] ?? r.text.slice(0, 160)}`), ...p.gatedForProduction.map((x) => `${x} needs approval before it is used in production`), ...work.flatMap((i) => (i.gates ?? []).filter((g) => g.status !== 'cleared' && ['qa'].includes(g.kind)).map((g) => `${i.id}: ${g.title}`))])}
 
 ## How it ran
 

@@ -14,12 +14,41 @@ export function dependantsOf(items, id) {
   return [...out];
 }
 
-export function addBlocker(ctx, d, emit, { item = null, kind = 'technical', title, evidence = '', source = 'engine', options = [], recommended = '', findings = [], decision = null, codes = [] }) {
+/** Who has to act: the user, the coordinator, a named agent role ("agent:<role>") or an outside party ("external:<who>"). */
+const OWNER = /^(?:user|coordinator|agent:[\w-]{1,60}|external:[^\n]{1,120})$/;
+const ownerOf = (owner) => { const o = String(owner ?? '').trim(); if (o && !OWNER.test(o)) fail('BAD_OWNER', `"${clip(o, 60)}" is not an owner. Use user, coordinator, agent:<role> or external:<who>.`); return o; };
+
+/** The owner when nobody named one. Approvals, security and files of the user are the user's; engine trouble is the coordinator's. */
+export function suggestedOwner(b) {
+  if (b.owner) return b.owner;
+  if (['decision', 'security'].includes(b.kind) || ['gate', 'import', 'outside', 'workspace'].includes(b.source)) return 'user';
+  if (b.kind === 'external') return b.source === 'delivery' ? 'external:the pull request service or its reviewers' : 'user';
+  return 'coordinator';
+}
+/** What waiting costs, when the analysis named nothing more specific. */
+export function blockerRisks(b) {
+  if (b.risks?.length) return b.risks;
+  const out = [];
+  if (b.affects?.length) out.push(`${b.affects.length} other task(s) wait while it is open: ${b.affects.slice(0, 5).join(', ')}`);
+  if (b.kind === 'security') out.push('Going on without the approval could release a security problem');
+  if (b.source === 'delivery') out.push('Verified work is not delivered until it is solved');
+  if (b.findings?.length) out.push(`More attempts without guidance are likely to fail the same way (${b.findings.join(', ')})`);
+  return out;
+}
+/** The last time anybody did something about the blocker. */
+export const touchedAt = (b) => [b.at, ...(b.history ?? []).map((h) => h.at)].filter(Boolean).sort().at(-1);
+/** An open blocker nobody touched for blockers.staleHours. Shown as stale, so it is looked at again instead of waited on. */
+export const isStale = (ctx, b) => b.status === 'open' && ctx.now() - Date.parse(touchedAt(b)) > (ctx.config.blockers?.staleHours ?? 24) * 3_600_000;
+/** A blocker as it is shown. Records from earlier versions get the same fields. */
+export const blockerView = (ctx, b) => ({ ...b, owner: suggestedOwner(b), risks: blockerRisks(b), stale: isStale(ctx, b), touchedAt: touchedAt(b) });
+
+export function addBlocker(ctx, d, emit, { item = null, kind = 'technical', title, evidence = '', source = 'engine', options = [], recommended = '', findings = [], decision = null, codes = [], risks = [], owner = '' }) {
   title = clip(title, 500); const same = openBlockers(d).find((b) => b.item === item && b.title === title);
   if (same) return same;
   const n = (d.meta.blockerSeq ?? 0) + 1; d.meta.blockerSeq = n;
   const at = nowIso(ctx.now());
   const b = { id: `B-${n}`, item, kind, title, evidence: clip(evidence, 2000), source, options, recommended, findings, decision, codes, affects: item && d.items[item] ? dependantsOf(d.items, item) : [], status: 'open', at, history: [{ at, event: 'opened' }] };
+  Object.assign(b, { risks: risks.map((r) => clip(r, 500)), owner: ownerOf(owner) }); b.risks = blockerRisks(b); b.owner = suggestedOwner(b);
   d.blockers[b.id] = b;
   // A hold of the user stays theirs. The blocker is open beside it and takes over when the hold is released.
   if (item && d.items[item] && !isVerified(d.items[item]) && !['on_hold', 'deferred'].includes(d.items[item].hold?.kind)) d.items[item].hold = { kind: 'blocked', reason: b.title, blocker: b.id, at };
@@ -50,6 +79,24 @@ export function resolveBlocker(ctx, d, emit, id, { resolution, evidence = '', by
   return b;
 }
 
+/**
+ * Record an analysis of an open blocker: risks, who has to act, the options and the recommendation. It changes nothing
+ * else, so an analysis never carries out what it recommends. Recording it counts as touching the blocker.
+ */
+export function analyseBlocker(ctx, d, emit, id, { risks = [], owner = '', options = [], recommended = '', note = '' }) {
+  const b = d.blockers[id];
+  if (!b) fail('UNKNOWN_BLOCKER', `There is no blocker ${id}.`);
+  if (b.status !== 'open') fail('NOT_OPEN', `${id} is ${b.status} already.`);
+  if (!risks.length && !owner && !options.length && !recommended && !note) fail('NO_ANALYSIS', 'Give at least one of --risk, --owner, --option, --recommended or --note.');
+  if (risks.length) b.risks = risks.map((r) => clip(r, 500));
+  if (owner) b.owner = ownerOf(owner);
+  if (options.length) b.options = options.map((o) => clip(o, 400));
+  if (recommended) b.recommended = clip(recommended, 1000);
+  b.history.push({ at: nowIso(ctx.now()), event: 'analysed', ...(note ? { note: clip(note, 1000) } : {}) });
+  emit('blocker.analysed', { item: b.item, summary: `${b.id} analysed: ${suggestedOwner(b)} has to act${b.recommended ? `. Recommended: ${clip(b.recommended, 160)}` : ''}` });
+  return b;
+}
+
 /** The hold an open blocker puts on a task, or none. Used when a blocker is resolved and when the user releases a task. */
 export function blockedBy(d, item, at = nowIso()) { const b = openBlockers(d).find((x) => x.item === item.id); return b ? { kind: 'blocked', reason: b.title, blocker: b.id, at } : null; }
 
@@ -65,14 +112,33 @@ function reopenForVerification(ctx, d, emit, item, b) {
   move(item, 'verification', fix ? 'fixing' : 'testing', `${b.id} resolved`, ctx.now());
 }
 
-export function addDecision(ctx, d, emit, { id = null, question, context = '', options = [], recommended = '', reason = '', items = [], sensitive = false, source = 'coordinator' }) {
+/**
+ * What each option leads to, in the order of the options. Given as { option, consequence } pairs or as plain texts in the
+ * same order. An option nobody described gets an empty text, shown as "not described".
+ */
+const consequencesOf = (options, given = []) => options.map((option, i) => {
+  const c = given.find((x) => x && typeof x === 'object' && x.option === option) ?? (typeof given[i] === 'string' ? { consequence: given[i] } : null);
+  return { option, consequence: clip(c?.consequence ?? '', 1000) };
+});
+/** A decision as it is shown: with defaults for records of earlier versions and the live state of every affected task. */
+export function decisionView(d, q) {
+  const gated = Object.values(d.items).filter((it) => (it.gates ?? []).some((g) => g.decision === q.id)).map((it) => it.id);
+  const affected = uniq([...(q.items ?? []), ...gated]).map((id) => {
+    const it = d.items[id]; if (!it) return { item: id, missing: true };
+    const gate = (it.gates ?? []).find((g) => g.decision === q.id);
+    return { item: id, implementation: it.impl, verification: it.verification, delivery: it.delivery, ...(gate ? { gate: gate.status } : {}), guided: !!q.applied && (q.items ?? []).includes(id) };
+  });
+  return { ...q, risks: q.risks ?? [], consequences: q.consequences ?? consequencesOf(q.options ?? []), authority: q.authority || 'user', approvalEvidence: q.approvalEvidence ?? null, affected };
+}
+
+export function addDecision(ctx, d, emit, { id = null, question, context = '', options = [], recommended = '', reason = '', items = [], sensitive = false, source = 'coordinator', risks = [], consequences = [], authority = '' }) {
   const list = Object.values(d.decisions); const exact = list.find((q) => q.question === question && ['pending', 'approved'].includes(q.status)); if (exact) { addItems(ctx, d, exact, items); return exact; }
   // The same question in other words, still open and with the same choices, is asked once. Both wordings are shown, because the
   // answer counts for both. A question that was answered is never taken as the answer to another one.
   const twin = list.find((q) => q.status === 'pending' && q.source !== 'registry' && source !== 'registry' && q.sensitive === sensitive && q.options.length > 0 && options.length > 0 && hashOf([...q.options].sort()) === hashOf([...options].sort()) && (q.recommended ?? '') === (recommended ?? '') && similar(q.question, question) > 0.7);
   if (twin) { twin.also = uniq([...(twin.also ?? []), question]); addItems(ctx, d, twin, items); ask(ctx, d, emit, twin); return twin; }
   const n = (d.meta.decisionSeq ?? 0) + 1; d.meta.decisionSeq = n;
-  const q = { id: id ?? `D-${n}`, question, context, options, recommended, reason, items, sensitive, source, status: 'pending', answer: null, at: nowIso(ctx.now()) };
+  const q = { id: id ?? `D-${n}`, question, context, options, recommended, reason, items, sensitive, source, risks: risks.map((r) => clip(r, 500)), consequences: consequencesOf(options, consequences), authority: clip(String(authority ?? '').trim(), 120) || 'user', status: 'pending', answer: null, at: nowIso(ctx.now()) };
   if (d.decisions[q.id]) fail('DUPLICATE_DECISION', `${q.id} already exists.`);
   d.decisions[q.id] = q;
   ask(ctx, d, emit, q);
@@ -84,10 +150,12 @@ function addItems(ctx, d, q, items) {
 }
 const advise = (ctx, it, q) => { it.guidance = [...(it.guidance ?? []), { at: nowIso(ctx.now()), text: `${q.question} Answer: ${q.answer}`, decision: q.id }].slice(-10); };
 /** Asked through the approval mechanism, so that the answer always comes from the user. */
-function ask(ctx, d, emit, { id, question, context, options, recommended, reason, also = [] }) {
+function ask(ctx, d, emit, { id, question, context, options, recommended, reason, also = [], risks = [], consequences = [], authority = 'user' }) {
+  // Only what was shown is bound. Questions of earlier versions without these fields keep the binding they had.
+  const more = risks.length || consequences.some((c) => c.consequence) || authority !== 'user' ? [risks, consequences, authority] : [];
   const a = requestApproval(ctx, d, emit, {
-    kind: 'decision', title: question, decision: id, binding: hashOf([question, options, recommended, ...also]),
-    details: [context, ...also.map((x) => `The answer also counts for: ${x}`), options.length ? `Options: ${options.join(' | ')}` : '', recommended ? `Recommended: ${recommended}${reason ? `. ${reason}` : ''}` : ''].filter(Boolean),
+    kind: 'decision', title: question, decision: id, binding: hashOf([question, options, recommended, ...also, ...more]),
+    details: [context, ...also.map((x) => `The answer also counts for: ${x}`), options.length ? `Options: ${options.join(' | ')}` : '', ...consequences.filter((c) => c.consequence).map((c) => `If ${c.option}: ${c.consequence}`), recommended ? `Recommended: ${recommended}${reason ? `. ${reason}` : ''}` : '', risks.length ? `Risks: ${risks.join('; ')}` : '', authority !== 'user' ? `Who may decide: ${authority}. Answer only if you speak for them` : ''].filter(Boolean),
   });
   d.decisions[id].approval = a.id;
 }

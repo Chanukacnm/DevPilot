@@ -4,7 +4,12 @@
 //   delta:    something changed. The reviewer sees that change, the findings it addresses and what it affects.
 //   expanded: the change touches a sensitive area, so the files that depend on it are included.
 //   confirm:  nothing changed. A short independent check with one focus, reusing valid evidence.
-import { clip, fail, findSecrets, matchesAny, nowIso, similar } from './util.mjs';
+//
+// Finding states: OPEN -> FIXED -> VERIFIED, or FIXED -> REOPENED when the check fails. OPEN -> DISPUTED -> WITHDRAWN or
+// REOPENED. OPEN, REOPENED or DISPUTED -> ACCEPTED_RISK with the user's approval. OPEN, REOPENED, FIXED or DISPUTED ->
+// SUPERSEDED when a later review reports a finding that replaces it. A superseded finding stays on record and names its
+// replacement in supersededBy; the replacement carries the work from then on.
+import { clip, fail, findSecrets, matchesAny, nowIso, similar, uniq } from './util.mjs';
 import { loadSchema, validate } from './schema.mjs';
 import { move } from './lifecycle.mjs';
 import { approvalCheck, earlyExitApproved, requestApproval } from './approvals.mjs';
@@ -15,6 +20,8 @@ export const FOCUS = ['requirements coverage and correct behaviour', 'security, 
 const OPEN = new Set(['OPEN', 'REOPENED']);
 /** Waiting for an independent check: a fix was made, or the fixer showed that the finding is wrong. */
 export const UNCHECKED = new Set(['FIXED', 'DISPUTED']);
+/** Still being worked on, so a later finding can take its place. */
+export const SUPERSEDABLE = new Set(['OPEN', 'REOPENED', 'FIXED', 'DISPUTED']);
 
 export const findingsOf = (d, item) => Object.values(d.findings).filter((f) => f.item === item.id);
 /** Failing checks, problems the engine found and unmet criteria always block, whatever the severity setting says. */
@@ -36,7 +43,8 @@ export function addFinding(ctx, d, emit, item, f) {
   return rec;
 }
 export function setFinding(ctx, f, status, note = '') {
-  if (f.status === status) return;
+  // A replaced finding is closed for good. Its replacement carries the work.
+  if (f.status === status || f.status === 'SUPERSEDED') return;
   f.status = status;
   f.history.push({ at: nowIso(ctx.now()), status, ...(note ? { note: clip(note, 500) } : {}) });
 }
@@ -58,6 +66,34 @@ export function acceptRisk(ctx, d, emit, a) {
   setFinding(ctx, f, 'ACCEPTED_RISK', `Accepted by the user in ${a.id}`); f.acceptedIn = a.id;
   emit('finding.accepted', { item: f.item, summary: `${f.id}: the user accepted the remaining risk (${a.id})` });
   return true;
+}
+
+/** Close a finding because a later one replaces it. Both stay on record and point to each other. */
+export function supersede(ctx, d, emit, f, by) {
+  if (!SUPERSEDABLE.has(f.status)) fail('NOT_OPEN', `${f.id} is ${f.status.toLowerCase()}, so there is nothing to replace.`);
+  setFinding(ctx, f, 'SUPERSEDED', `Replaced by ${by.id}`); f.supersededBy = by.id; by.supersedes = uniq([...(by.supersedes ?? []), f.id]);
+  emit('finding.superseded', { item: f.item, summary: `${f.id} is replaced by ${by.id}: ${clip(by.title, 120)}` });
+}
+
+/**
+ * Which earlier findings the new ones of a review replace, as a map from the old ID to the index of the new finding.
+ * Checked before anything changes, so a wrong claim refuses the whole result.
+ */
+function replacements(ctx, d, item, findings) {
+  const out = new Map(); const mine = new Map(findingsOf(d, item).map((f) => [f.id, f]));
+  findings.forEach((n, i) => {
+    for (const id of n.supersedes ?? []) {
+      const f = mine.get(id);
+      if (!f) fail('BAD_RESULT', `${id} is not a finding of ${item.id}, so it cannot be replaced.`);
+      if (!SUPERSEDABLE.has(f.status)) fail('BAD_RESULT', `${id} is ${f.status.toLowerCase()}, so there is nothing to replace.`);
+      // A failing check or a problem the engine found closes when the check passes, not because a reviewer says so.
+      if (f.source !== 'review') fail('BAD_RESULT', `${id} comes from a check or the engine. It closes when the problem is gone, not by a new finding.`);
+      if (isBlocking(ctx, f) && !isBlocking(ctx, n)) fail('BAD_RESULT', `${id} blocks the task, so the finding that replaces it must block it too.`);
+      if (out.has(id)) fail('BAD_RESULT', `${id} is replaced by more than one finding.`);
+      out.set(id, i);
+    }
+  });
+  return out;
 }
 
 /** What the next review has to look at. Calculated from snapshots, never from what an agent says it changed. */
@@ -97,27 +133,34 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
     if (missing.length) fail('INCOMPLETE_REVIEW', `This cycle must report on every acceptance criterion. Missing: ${missing.join(', ')}.`);
   }
   const checked = new Map((result.verified ?? []).map((v) => [v.finding, v]));
-  const unanswered = scope.pending.filter((f) => !checked.has(f.id));
+  const replaced = replacements(ctx, d, item, result.findings);
+  const both = scope.pending.filter((f) => checked.has(f.id) && replaced.has(f.id));
+  if (both.length) fail('BAD_RESULT', `A fix is either checked or replaced by a new finding, not both: ${both.map((f) => f.id).join(', ')}.`);
+  // A fix that a new finding replaces needs no separate answer.
+  const pending = scope.pending.filter((f) => !replaced.has(f.id));
+  const unanswered = pending.filter((f) => !checked.has(f.id));
   if (unanswered.length) fail('INCOMPLETE_REVIEW', `Every fixed finding must be checked individually. Missing: ${unanswered.map((f) => f.id).join(', ')}.`);
-  const wrong = scope.pending.filter((f) => checked.get(f.id).result === 'withdrawn' && f.status !== 'DISPUTED');
+  const wrong = pending.filter((f) => checked.get(f.id).result === 'withdrawn' && f.status !== 'DISPUTED');
   if (wrong.length) fail('BAD_RESULT', `Only a disputed finding can be withdrawn. Say "verified" or "reopened" for: ${wrong.map((f) => f.id).join(', ')}.`);
   // A focused cycle may leave a criterion unanswered. The last answer stands then, and the final cycle asks for all of them.
   if (scope.mode !== 'full' && !final) for (const [k, a] of answered) if (['NOT_VERIFIED', 'BLOCKED'].includes(a.result)) answered.delete(k);
   const blockingNew = result.findings.filter((f) => isBlocking(ctx, f));
   const notMet = [...answered.values()].filter((a) => a.result !== 'MET');
-  const reopened = scope.pending.filter((f) => checked.get(f.id).result === 'reopened');
+  const reopened = pending.filter((f) => checked.get(f.id).result === 'reopened');
   if (result.verdict === 'changes_requested' && !result.findings.length && !reopened.length && !notMet.length) fail('INCOMPLETE_REVIEW', 'Changes were requested without a finding that says what is wrong.');
 
   item.cycle = scope.cycle;
   const at = nowIso(ctx.now());
-  for (const f of scope.pending) {
+  for (const f of pending) {
     const v = checked.get(f.id);
     setFinding(ctx, f, v.result === 'reopened' ? 'REOPENED' : f.status === 'DISPUTED' ? 'WITHDRAWN' : 'VERIFIED', v.evidence);
     // The independent check shows the criterion is met after all, unless this review says something else about it.
     const a = f.status === 'WITHDRAWN' && item.acceptance.find((x) => x.id === f.requirement); if (a && !answered.has(a.id)) Object.assign(a, { result: 'MET', evidence: v.evidence, cycle: scope.cycle });
     f.verification = { cycle: scope.cycle, result: v.result, evidence: v.evidence, worker: worker.id };
   }
-  const created = result.findings.map((f) => addFinding(ctx, d, emit, item, { ...f, cycle: scope.cycle, worker: worker.id }));
+  const created = result.findings.map(({ supersedes, ...f }) => addFinding(ctx, d, emit, item, { ...f, cycle: scope.cycle, worker: worker.id }));
+  // Before the criteria are counted, so a criterion that only the replaced finding covered is not left without one.
+  for (const [id, i] of replaced) if (d.findings[id] !== created[i]) supersede(ctx, d, emit, d.findings[id], created[i]);
   for (const a of item.acceptance) {
     const r = answered.get(a.id);
     if (!r) continue;
@@ -131,7 +174,7 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
   const open = openBlocking(ctx, d, item);
   d.reviews[id] = {
     id, item: item.id, round: item.round ?? 0, cycle: scope.cycle, mode: scope.mode, focus: scope.focus, snapshot: item.snapshot, from: scope.from, to: scope.to, files: scope.files, worker: worker.id, agentId: agentId ?? null, runtime: !!runtime,
-    verdict: open.length ? 'changes_requested' : 'pass', stated: result.verdict, summary: result.summary, findings: created.map((f) => f.id), verified: scope.pending.filter((f) => f.status === 'VERIFIED').map((f) => f.id), reopened: reopened.map((f) => f.id),
+    verdict: open.length ? 'changes_requested' : 'pass', stated: result.verdict, summary: result.summary, findings: created.map((f) => f.id), verified: pending.filter((f) => f.status === 'VERIFIED').map((f) => f.id), reopened: reopened.map((f) => f.id), superseded: [...replaced.keys()],
     packetBytes: worker.packetBytes ?? null, startedAt: worker.startedAt ?? worker.createdAt, at,
   };
   emit('review.finished', { item: item.id, summary: `Review ${scope.cycle}/${ctx.config.review.cycles} (${scope.mode}): ${open.length ? `${open.length} finding(s) to fix` : 'clean'}` });

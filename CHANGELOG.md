@@ -64,7 +64,6 @@ Corrections from the fifth independent review:
 - Python: a module of the project anywhere is a reason for doubt unless the name is a declared package or part of the standard library; `pythonpath` over several lines in an ini file is followed. `npm run` in a template string over several lines and YAML comments at the start of a line are read correctly.
 - Sensitive areas by default also include names such as `auth-utils`, `user_auth`, `AuthService`, `authorisation`, `schemas/` and `user.schema.ts`, and a `spec` folder is no longer taken for tests.
 
-
 Corrections from the final acceptance audit:
 
 - Shell guard: quotes split inside a word, escapes, `$'…'`, variables set in the same command, `cmd /c`, `sh -c`, `powershell -Command` and `-EncodedCommand`, short 8.3 names and trailing dots are followed. `git clean -x` is refused. Starting another Claude Code session with `-p`, `--resume` or `--continue` is refused while the plugin is active. An agent cannot change `.devpilot/config.json`.
@@ -81,3 +80,7 @@ Corrections from the final acceptance audit:
 - `docs/commands.md` says where the commands that have no chat command of their own are.
 - Teams: `team.skills` names the workstreams a developer takes, and `devpilot team handoff T7 ben` offers a task to one developer.
 - Demonstrations: demo D waits for the approval of pull request 1, demo E shows the four operating modes, and the new demo F shows a blocker, a decision, pause and resume, status, the dashboard and the final report.
+- Findings: a later review can replace a finding with a new one (`supersedes`). The old one becomes superseded, names its replacement and is no longer counted as open; the metrics and the report count it separately.
+- Blockers: each one names its risks and who has to act (user, coordinator, a named agent role or an outside party). One that nobody touched for `blockers.staleHours` is shown as stale in `devpilot blockers`, the status and the report, and you are told. `devpilot blocker analyse` records an analysis and changes nothing else.
+- Decisions: each one names its risks, what each option leads to and who may decide, keeps a reference to the typed answer, and shows the state of every task it affects.
+- Evidence: each test result names the acceptance criteria and the findings it was for.
