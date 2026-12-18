@@ -27,10 +27,11 @@ export const fullPath = (p) => (win ? longName(path.resolve(p).split(/[\\/]/).ma
 const LAUNCH = { cmd: /^\/\/?[ck]$/i, sh: /^-\w*c$/, bash: /^-\w*c$/, zsh: /^-\w*c$/, dash: /^-\w*c$/, ksh: /^-\w*c$/, fish: /^-\w*c$/, csh: /^-\w*c$/, tcsh: /^-\w*c$/, script: /^-\w*c$/, powershell: /^-(?:c|com\w*|e|ec|en\w*)$/i, pwsh: /^-(?:c|com\w*|e|ec|en\w*)$/i };
 const decoded = (flag, text) => (/^-e/i.test(flag) ? (() => { try { return Buffer.from(text, 'base64').toString('utf16le'); } catch { return ''; } })() : text);
 // Another Claude Code session started from a command is a hidden session that nobody coordinates. Two checks find one,
-// and either is enough. The first reads the text: Claude Code's name followed by a flag that starts a session in the same
-// part of the command, also inside quotes, so a command that only mentions such a call is refused too. The second follows
-// the command: every run of Claude Code is a session, unless its arguments only ask for one of the subcommands below.
-// Both take time in proportion to the length of the command; past a limit of work, nesting or time, a command counts.
+// and either is enough. The first reads the whole text, here-documents included: Claude Code's name followed by a flag
+// that starts a session in the same part of the command, also inside quotes, so a command that only mentions such a call
+// is refused too. The second follows the command: every run of Claude Code is a session, unless its arguments only ask
+// for one of the subcommands below. Both take time in proportion to the length of the command; past a limit of work,
+// nesting or time, a command that names Claude Code counts as one.
 const FLAG = /^(?:-(?!-)(?=[cdhnprvw]*[pcr])[cdhnprvw]+|--(?:print|resume|continue|session-id|fork-session|bg|background))(?:=.*)?$/i;
 const NAME = /(?:^|[\s({=\\/$"'`@&])(?:claude(?:\.(?:exe|cmd|ps1|bat))?|claude-code(?:@[\w.^~-]+)?|claude-code[\\/]cli\.m?js|claude[\\/]versions[\\/][\w.-]+)(?=$|[\s"')}`])/i;
 // Subcommands of Claude Code (claude --help) that start no session and act on no other session, and flags that take no value before them.
@@ -39,7 +40,7 @@ const PLAIN = new Set(['--debug', '--verbose']);
 /** A program's name without folder and extension: C:\x\node.exe is node. */
 const base = (word) => String(word).replace(/\\/g, '/').replace(/\/+$/, '').split('/').at(-1).toLowerCase().replace(/\.(?:exe|cmd|ps1|bat)$/, '');
 /** A path to a program, also one with spaces in its folders: C:/Program Files/x/claude.exe. */
-const isPath = (word) => /^(?:[A-Za-z]:[\\/]|[\\/]|\.{1,2}[\\/]|~[\\/])/.test(word) && !/\s/.test(base(word));
+const isPath = (word) => /^(?:[A-Za-z]:[\\/]|[\\/]|\.{1,2}[\\/]|~[\\/]|\$\{?[\w:]+\}?[\\/]|%\w+%[\\/])/.test(word) && !/\s/.test(base(word));
 /** Claude Code itself: claude, claude.exe and the like, claude-code (also @anthropic-ai/claude-code@latest), its cli.js, a native build in claude/versions. */
 const isClaude = (word) => { const parts = String(word).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase().split('/'); const name = parts.at(-1).replace(/(.)@[^@]*$/, '$1').replace(/\.(?:exe|cmd|ps1|bat)$/, '');
   return name === 'claude' || name === 'claude-code' || (/^cli\.m?js$/.test(name) && parts.at(-2) === 'claude-code') || (parts.at(-2) === 'versions' && parts.at(-3) === 'claude'); };
@@ -48,7 +49,7 @@ const PREFIX = new Set(['env', 'exec', 'nohup', 'time', 'command', 'builtin', 's
 const VALUED = { timeout: /^(?:-[sk]|--signal|--kill-after)$/, nice: /^-n$/, xargs: /^-[IndLPsaE]$/, sudo: /^-[ugCDhprtT]$/, env: /^-[uC]$/, ionice: /^-[cnp]$/, stdbuf: /^-[ioe]$/, watch: /^-[nd]$/, exec: /^-a$/, wsl: /^(?:-d|-u|--cd|--distribution|--user)$/, flock: /^-w$/, parallel: /^-[jS]$/ };
 const EVAL = new Set(['eval', 'iex', 'invoke-expression']);
 const START = new Set(['start', 'start-process', 'saps']);
-const over = (budget, depth) => depth > 6 || ++budget.n > 2000 || performance.now() - budget.t0 > 1500;
+const over = (budget, depth) => depth > 6 || ++budget.n > 20000 || performance.now() - budget.t0 > 1500;
 
 /** Whether a run of Claude Code with these arguments starts a session or acts on another one. */
 const sessionArgs = (args) => {
@@ -61,30 +62,58 @@ const sessionArgs = (args) => {
 /** The first session flag after Claude Code's name, in one part of a command (between ; & | and new lines). */
 function textSession(text) {
   for (const part of text.split(/[;&|\n]+/)) {
-    const m = NAME.exec(part); if (!m) continue;
-    const words = part.slice(m.index + m[0].length).replace(/["'`(){}]/g, ' ').split(/[\s,=]+/);
-    for (const w of words) { if (w === '--') break; if (FLAG.test(w)) return true; }
+    let rest = part;
+    for (;;) { // after -- the words belong to another program, which may be Claude Code again
+      const m = NAME.exec(rest); if (!m) break;
+      const words = rest.slice(m.index + m[0].length).replace(/["'`(){}]/g, ' ').split(/[\s,=]+/); const stop = words.indexOf('--');
+      if ((stop < 0 ? words : words.slice(0, stop)).some((w) => FLAG.test(w))) return true;
+      if (stop < 0) break; rest = words.slice(stop + 1).join(' ');
+    }
   }
   return false;
 }
-/** What runs inside $( ) and backticks, also within double quotes, with parentheses inside counted. */
+/** What runs inside $( ) and backticks, also within double quotes, outermost only, and whether it stands where a command runs. */
 function inner(text) {
-  const out = [];
-  for (let i = text.indexOf('$('); i >= 0; i = text.indexOf('$(', i + 2)) { let d = 1; let j = i + 2; for (; j < text.length && d > 0; j++) { if (text[j] === '(') d++; else if (text[j] === ')') d--; } out.push(text.slice(i + 2, d === 0 ? j - 1 : j)); }
-  for (const m of text.matchAll(/`([^`]*)`/g)) out.push(m[1]);
+  const s = String(text); const out = []; let d = 0; let st = 0;
+  const atCommand = (i) => { let p = i - 1; while (p >= 0 && /[\s"']/.test(s[p])) p--; return p < 0 || /[;&|\n({]/.test(s[p]); };
+  for (let i = 0; i < s.length; i++) {
+    if (d === 0) { if (s[i] === '$' && s[i + 1] === '(') { d = 1; st = i; i++; } continue; }
+    if (s[i] === '(') d++; else if (s[i] === ')' && --d === 0) out.push({ text: s.slice(st + 2, i), command: atCommand(st) });
+  }
+  if (d > 0) out.push({ text: s.slice(st + 2), command: atCommand(st) });
+  for (const m of s.matchAll(/`([^`]*)`/g)) out.push({ text: m[1], command: atCommand(m.index) });
   return out;
 }
-/** Here-documents: their text is taken out of the command, and kept to be checked when a shell reads it. */
+/** What a command substitution prints, when it only prints text: cat of a here-document, echo, printf. */
+function printed(sub) {
+  const { text, bodies } = heredocs(sub); const list = commands(text, bodies); const first = list.find((c) => !c.input); const prog = base(first?.ws[0] ?? '');
+  if (['cat', 'type', 'get-content', 'gc', 'tee', 'more'].includes(prog)) return list.find((c) => c.input)?.ws[0] ?? null;
+  return ['echo', 'printf', 'write-output', 'write-host'].includes(prog) ? first.ws.slice(1).join(' ') : null;
+}
+/**
+ * Here-documents: their text is taken out of the command for the second check, and kept to be checked when a shell
+ * reads it. Only a << outside quotes and comments counts, and only when its end line exists; otherwise nothing is taken out.
+ */
 function heredocs(text) {
-  const bodies = []; let out = ''; let rest = String(text);
-  for (;;) {
-    const m = /(?<!<)<<(?!<)(-?)\s*(["']?)([A-Za-z_][\w-]*)\2/.exec(rest); if (!m) break;
-    const nl = rest.indexOf('\n', m.index + m[0].length); if (nl < 0) break;
-    const end = new RegExp(String.raw`\n${m[1] ? '\\t*' : ''}${m[3]}[ \t]*(?:\n|$)`).exec(rest.slice(nl));
-    const stop = end ? nl + end.index : rest.length; bodies.push(rest.slice(nl + 1, stop));
-    out += `${rest.slice(0, m.index)}<<< \u0000${bodies.length - 1}${rest.slice(m.index + m[0].length, nl + 1)}`; rest = end ? rest.slice(stop + end[0].length - (end[0].endsWith('\n') ? 1 : 0)) : '';
+  const s = String(text); const bodies = []; const failed = new Set(); let out = ''; let from = 0; let q = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) { if (c === q) q = null; else if (c === '\\' && q === '"') i++; continue; }
+    if (c === "'" || c === '"') { q = c; continue; }
+    if (c === '\\') { i++; continue; }
+    if (c === '#' && (i === 0 || /[\s;&|(]/.test(s[i - 1]))) { const nl = s.indexOf('\n', i); if (nl < 0) break; i = nl; continue; }
+    if (c !== '<' || s[i + 1] !== '<' || s[i + 2] === '<' || s[i - 1] === '<') continue;
+    let k = i + 2; const dash = s[k] === '-'; if (dash) k++; while (s[k] === ' ' || s[k] === '\t') k++;
+    let delim = '';
+    while (k < s.length && !/[\s;&|<>()]/.test(s[k])) {
+      if (s[k] === "'" || s[k] === '"') { const e = s.indexOf(s[k], k + 1); if (e < 0) { k = s.length; break; } delim += s.slice(k + 1, e); k = e + 1; } else if (s[k] === '\\') { delim += s[k + 1] ?? ''; k += 2; } else delim += s[k++];
+    }
+    const nl = s.indexOf('\n', k); if (!/^[A-Za-z_][\w-]*$/.test(delim) || nl < 0 || failed.has(delim)) { i += 1; continue; }
+    const end = new RegExp(String.raw`\n${dash ? '\\t*' : ''}${delim}[ \t]*(?=\n|$)`, 'g'); end.lastIndex = nl; const m = end.exec(s);
+    if (!m) { failed.add(delim); i += 1; continue; }
+    bodies.push(s.slice(nl + 1, m.index)); out += `${s.slice(from, i)}<<< \u0000${bodies.length - 1}${s.slice(k, nl + 1)}`; from = m.index + m[0].length; i = from - 1;
   }
-  return { text: out + rest, bodies };
+  return { text: out + s.slice(from), bodies };
 }
 /** Start-Process (and cmd's start): the program and its arguments, from -FilePath and -ArgumentList or by position. */
 function started(ws) {
@@ -113,7 +142,7 @@ function runsSession(ws, budget, depth) {
     const w = ws[i]; const lw = base(w);
     if (w === '' || /^[A-Za-z_]\w*=/.test(w)) { i++; continue; }
     if (ws[i + 1] === '=') { i += 2; continue; } // PowerShell: $x = ...
-    if (/\s/.test(w) && !isPath(w)) return startsSession(w, budget, depth + 1);
+    if (/\s/.test(w) && !isPath(w) && !isClaude(w)) return startsSession(w, budget, depth + 1);
     if (lw === 'command' && ws.slice(i + 1).some((x) => /^-[vV]$/.test(x))) return false; // command -v only looks the program up
     if (lw === 'env') { const k = ws.findIndex((x, j) => j > i && /^(?:-S|--split-string)(?:=|$)/.test(x)); if (k > 0) { const v = ws[k].includes('=') ? ws[k].replace(/^[^=]*=/, '') : ws[k + 1] ?? ''; if (startsSession(v, budget, depth + 1)) return true; } }
     if (PREFIX.has(lw)) {
@@ -121,11 +150,14 @@ function runsSession(ws, budget, depth) {
       if (lw === 'timeout' && i < ws.length) i++; if (lw === 'flock' && i < ws.length) i++; if (lw === 'wsl' && /^(?:-e|--exec)$/.test(ws[i] ?? '')) i++; continue;
     }
     if (LAUNCH[lw]) {
-      const k = ws.findIndex((x, j) => j > i && LAUNCH[lw].test(x)); const args = ws.slice(i + 1);
+      const k = ws.findIndex((x, j) => j > i && LAUNCH[lw].test(x)); const ps = lw === 'powershell' || lw === 'pwsh';
       if (k < 0) {
-        if (lw === 'powershell' && !args.some((x) => /^-f(?:ile)?$/i.test(x))) { const cmd = args.filter((x) => !/^-/.test(x)); if (cmd.length) return startsSession(cmd.join(' '), budget, depth + 1); } // Windows PowerShell runs its arguments as a command
-        if (args.some((x) => /^-\w*s$/.test(x) || x === '-')) return 'input'; // sh -s: commands from input, arguments after them
-        return args.some((x) => !/^[-/]/.test(x)) ? false : 'input'; // a script file is not seen; no script means input
+        const args = []; // the words that are not options or their values
+        for (let j = i + 1; j < ws.length; j++) { const x = ws[j]; if (/^[-+]/.test(x) && x !== '-') { if (ps ? /^-(?:w\w*|ex\w*|v\w*|psc\w*|o\w*|inp\w*|conf\w*|cus\w*|set\w*)$/i.test(x) : /^[-+][oO]$/.test(x)) j++; continue; } args.push(x); }
+        if (ps && ws.slice(i + 1).some((x) => /^-f(?:ile)?$/i.test(x))) return false; // a script file is not seen
+        if (lw === 'powershell' && args.length) return startsSession(args.join(' '), budget, depth + 1); // Windows PowerShell runs its arguments as a command
+        if (ws.slice(i + 1).some((x) => /^-\w*s$/.test(x)) || /^(?:-|\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)$/.test(args[0] ?? '')) return 'input'; // sh -s: commands from input, arguments after them
+        return args.length ? false : 'input'; // a script file is not seen; no script means input
       }
       let rest = ws.slice(k + 1); if (rest[0] === '--') rest = rest.slice(1); rest = rest.map((x) => decoded(ws[k], x));
       if (rest.length === 0 || (rest.length === 1 && rest[0] === '-')) return 'input';
@@ -135,7 +167,10 @@ function runsSession(ws, budget, depth) {
       i++; while (i < ws.length && /^-/.test(ws[i])) { if (/^-[pilFJLRDbcEemOQSWwo]$/.test(ws[i])) i++; i++; }
       const rest = ws.slice(i + 1); return rest.length > 0 && (startsSession(rest.join(' '), budget, depth + 1) || runsSession(rest, budget, depth + 1));
     }
-    if (lw === 'git') { const k = ws.findIndex((x, j) => j > i && /^(?:-x|--exec)(?:=|$)/.test(x)); return k > 0 && startsSession(ws[k].includes('=') ? ws[k].replace(/^[^=]*=/, '') : ws[k + 1] ?? '', budget, depth + 1); } // git rebase -x runs a command
+    if (lw === 'git') { // git rebase -x and git bisect run run a command
+      const k = ws.findIndex((x, j) => j > i && /^(?:-x|--exec)(?:=|$)/.test(x)); if (k > 0 && startsSession(ws[k].includes('=') ? ws[k].replace(/^[^=]*=/, '') : ws[k + 1] ?? '', budget, depth + 1)) return true;
+      const b = ws.findIndex((x, j) => j > i && x === 'bisect'); return b > 0 && ws[b + 1] === 'run' && runsSession(ws.slice(b + 2), budget, depth + 1);
+    }
     if (lw === 'tmux' || lw === 'screen') return ws.slice(i + 1).some((x) => /\s/.test(x) && startsSession(x, budget, depth + 1)) || runsSession(ws.slice(i + 1).filter((x) => !/^-|^(?:new-session|new-window|split-window|new|neww|splitw)$/.test(x)), budget, depth + 1);
     if (EVAL.has(lw)) { const rest = ws.slice(i + 1).filter((x) => !/^-c(?:ommand)?$/i.test(x)); return rest.length ? startsSession(rest.join(' '), budget, depth + 1) : 'input'; }
     if (START.has(lw)) { const run = started(ws.slice(i + 1)); return run.length > 0 && runsSession(run, budget, depth + 1); }
@@ -143,7 +178,7 @@ function runsSession(ws, budget, depth) {
       i++; const skip = () => { while (i < ws.length && /^-/.test(ws[i])) { if (/^(?:-c|--call)$/.test(ws[i]) && lw !== 'node') return true; if (/^(?:-p|--package|-r|--require|--import|--loader|--experimental-loader|-e|--eval|--title|-C|--conditions|--prefix|-w|--workspace|--filter|--cwd)$/.test(ws[i])) i++; i++; } return false; };
       if (skip()) return startsSession(ws[i + 1] ?? '', budget, depth + 1);
       if (lw === 'npm') { if (!/^(?:exec|x)$/.test(ws[i] ?? '')) return false; i++; } // npm run and others run the project's scripts
-      else if (/^(?:exec|dlx|x|run)$/.test(ws[i] ?? '') && lw !== 'node') i++;
+      else if (lw === 'yarn' && ws[i] === 'workspace') i += 2; else if (/^(?:exec|dlx|x|run)$/.test(ws[i] ?? '') && lw !== 'node') i++;
       if (skip()) return startsSession(ws[i + 1] ?? '', budget, depth + 1);
       if (ws[i] === '--') i++; continue;
     }
@@ -157,7 +192,8 @@ function runsSession(ws, budget, depth) {
  */
 function commands(text, bodies) {
   const out = []; let cur = { ws: [], piped: false }; let target = null;
-  const close = (sep) => { if (cur.ws.length) out.push(cur); cur = { ws: [], piped: sep === '|' }; };
+  const pipe = (sep) => /\|/.test(sep) && !/\|\|/.test(sep);
+  const close = (sep) => { if (cur.ws.length) { out.push(cur); cur = { ws: [], piped: pipe(sep) }; } else cur.piped = pipe(sep) || (cur.piped && !/;|&&|\|\||^&$/.test(sep)); }; // a pipe goes on across ( { and new lines
   for (const w of words(String(text).replace(/[{}]/g, '\n'))) {
     if (w.sep) { if (/[<>]/.test(w.sep) && !/[;|()`\n]/.test(w.sep)) { target = w.sep.includes('<<<') ? 'text' : 'skip'; continue; } close(w.sep.replace(/\s/g, '')); target = null; continue; }
     if (target) { if (target === 'text') { const n = /^\u0000(\d+)$/.exec(w.text); out.push({ ws: [n ? bodies[Number(n[1])] : w.text], piped: false, input: true }); cur.piped = true; } target = null; continue; }
@@ -173,21 +209,23 @@ function commands(text, bodies) {
  */
 export function startsSession(command, budget = { n: 0, t0: performance.now() }, depth = 0) {
   if (depth > 6) return true;
-  const raw = String(command ?? ''); const forms = [raw, raw.replace(/\\(.)/g, '$1')];
+  const raw = String(command ?? '').replace(/[\\`]\r?\n/g, ' '); const forms = [raw, raw.replace(/\\(.)/g, '$1')]; // lines continued with \ or `
   try { forms.push(expand(raw)); } catch { /* the plain forms are still checked */ }
   for (const m of raw.matchAll(/(?:^|\s)-e\w*\s+["']?([A-Za-z0-9+/=]{8,})/gi)) forms.push(Buffer.from(m[1], 'base64').toString('utf16le'));
   // Without Claude Code's name in any form (quotes, carets and escapes taken out) there is nothing to find.
   if (!forms.some((f) => /claude/i.test(f.replace(/["'`^\\]/g, '')))) return false;
   if (over(budget, depth)) return true;
-  return forms.some((f) => {
-    const { text, bodies } = heredocs(f);
-    if (textSession(text) || textSession(text.replace(/["'`]/g, ''))) return true;
-    if (inner(f).some((c) => c.trim() && startsSession(c, budget, depth + 1))) return true;
-    const list = commands(text, bodies); const found = list.map((c) => !c.input && runsSession(c.ws, budget, depth)); if (found.includes(true)) return true;
-    // A shell that reads its commands from input (echo "claude x" | sh, bash <<< "..."): what is piped into it counts as a command.
+  return forms.some((f) => textSession(f) || textSession(f.replace(/["'`]/g, ''))) || forms.some((f) => {
+    // What runs inside $( ) and backticks is a command; so is what it prints, where it stands as a command: $(cat <<EOF ...).
+    for (const sub of inner(f)) { if (sub.text.trim() && startsSession(sub.text, budget, depth + 1)) return true; const out = sub.command ? printed(sub.text) : null; if (out && startsSession(out, budget, depth + 1)) return true; }
+    const { text, bodies } = heredocs(f); const list = commands(text, bodies); const found = list.map((c) => !c.input && runsSession(c.ws, budget, depth)); if (found.includes(true)) return true;
+    // A shell that reads its commands from input (echo "claude x" | sh, bash <<< "..."): what is piped or given into it counts as a command.
     return found.some((r, at) => {
       if (r !== 'input') return false;
-      for (let k = at; list[k].piped && k > 0; k--) { const ws = list[k - 1].ws; if (ws.some((w, i) => (i > 0 || /\s/.test(w)) && startsSession(w, budget, depth + 1)) || (ws.length > 1 && startsSession(ws.slice(1).join(' '), budget, depth + 1))) return true; }
+      for (let k = at; list[k].piped && k > 0; k--) {
+        const ws = list[k - 1].ws; if (list[k - 1].input) { if (startsSession(ws[0], budget, depth + 1)) return true; continue; }
+        if (ws.some((w, i) => (i > 0 || /\s/.test(w)) && startsSession(w, budget, depth + 1)) || (ws.length > 1 && startsSession(ws.slice(1).join(' '), budget, depth + 1))) return true;
+      }
       return false;
     });
   });

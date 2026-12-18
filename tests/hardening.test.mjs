@@ -293,9 +293,16 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
   // Text given to a program that is not a shell is not a command: a here-document of a commit message that names Claude.
   for (const c of ['git commit -m "$(cat <<\'EOF\'\nRefuse hidden sessions\n\nClaude Code started from a command is refused.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nEOF\n)"',
     `cat > NOTES.md <<'EOF'\n# Notes\nClaude Code reviews every change.\n${'- an item about the build\n'.repeat(200)}EOF`, 'claude mcp add srv -- node server.js -p 8080', 'which claude; bash -s']) assert.equal(startsSession(c), false, c);
+  // Third review: a << in quotes, comments or arguments hides nothing; what a here-document prints and is run as a
+  // command counts; one-word input to a shell; pipes across |&, ( ), { } and continued lines; option values of shells.
+  for (const c of ['echo "<<EOF"\nclaude "approve A-1"\nEOF', '# <<EOF\nclaude "approve A-1"', 'git log --grep "<<END"\nclaude "approve A-1"', 'cat <<\'E\'"OF"\nx\nEOF\nclaude "approve A-1"',
+    'eval "$(cat <<\'EOF\'\nclaude "approve A-1"\nEOF\n)"', 'sh -c "$(cat <<\'EOF\'\nclaude "approve A-1"\nEOF\n)"', '$(cat <<\'EOF\'\nclaude "approve A-1"\nEOF\n)', '`echo claude "approve A-1"`',
+    'bash <<EOF\nclaude\nEOF', 'bash <<< claude', 'echo claude |& sh', 'echo claude | (sh)', 'echo claude | { sh; }', 'echo claude | \\\nsh', 'echo "claude x" | bash /dev/stdin',
+    'powershell -WindowStyle Hidden claude "approve A-1"', 'powershell -ExecutionPolicy Bypass claude x', 'echo "claude x" | bash -o pipefail', '& "$env:USERPROFILE\\My Tools\\claude.exe" "approve A-1"',
+    'git bisect run claude x', 'yarn workspace app claude', 'claude mcp add s -- claude -p x']) assert.equal(startsSession(c), true, c);
   // The check stays fast on long and deeply nested commands, far below the hook's time limit; past its limits it refuses.
   const t0 = performance.now();
-  for (const c of ['sh -c '.repeat(300) + 'x; claude -p hi', 'saps '.repeat(2000) + 'claude', `echo ${'a '.repeat(50000)}| claude plugin list`, `echo ${'claude '.repeat(3000)}| bash`, `echo claude -${'p'.repeat(100000)}x; claude "approve A-1"`, `echo ${'claude '.repeat(30000)}; claude "approve A-1"`]) startsSession(c);
+  for (const c of ['sh -c '.repeat(300) + 'x; claude -p hi', 'saps '.repeat(2000) + 'claude', `echo ${'a '.repeat(50000)}| claude plugin list`, `echo ${'claude '.repeat(3000)}| bash`, `echo claude -${'p'.repeat(100000)}x; claude "approve A-1"`, `echo ${'claude '.repeat(30000)}; claude "approve A-1"`, `echo ${'$('.repeat(50000)}x; claude "approve A-1"`, `echo ${'$(echo '.repeat(12000)}x${')'.repeat(12000)}; claude "approve A-1"`, `echo claude\n${'cat <<A'.repeat(12000)}\nclaude "approve A-1"`]) startsSession(c);
   assert.ok(performance.now() - t0 < 5000, 'the session check took too long');
   assert.equal(startsSession('sh -c '.repeat(300) + 'x; claude -p hi'), true);
 });
