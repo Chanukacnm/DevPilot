@@ -25,6 +25,8 @@ import { progress, runnerAlive } from './report.mjs';
 import { desktopNotices } from './notify.mjs';
 
 export const running = (d) => (d.meta.run?.state ?? 'running') === 'running';
+/** A project that was set up but not started waits for /devpilot:start or /devpilot:execute, which run "devpilot next". */
+const STARTS = 'the user starts the work with /devpilot:start or /devpilot:execute';
 
 /** Apply answers the user has given. Each is applied once. */
 function applyAnswers(ctx, d, emit) {
@@ -320,6 +322,7 @@ export async function testTask(ctx, id) {
 /** One quick pass. Returns what the coordinator has to do now. */
 export async function advance(ctx, { takeover = false } = {}) {
   claimCoordinator(ctx, { takeover });
+  if (ctx.state.meta.run?.state === 'ready') setRun(ctx, 'running');
   if (ctx.config.team.enabled && scopeApproval(ctx).current.length) { try { await syncTeam(ctx); } catch (e) { if (e.name !== 'DevPilotError') throw e; ctx.store.transact((d) => { d.meta.team = { ...d.meta.team, error: e.message, sharedRemaining: 0 }; }); } adoptFinished(ctx); }
   applyInbox(ctx);
   reconcile(ctx); settle(ctx); commitVerified(ctx, { quick: true });
@@ -373,7 +376,8 @@ function waiting(ctx, d) {
 export function wakeConditions(ctx, d = ctx.state) {
   const all = activeWorkers(d); const w = all.filter((x) => x.status === 'running').length; const launched = all.filter((x) => x.status === 'reserved' && x.toolUseId).length; const handed = all.length - w - launched;
   const a = Object.values(d.approvals).filter((x) => x.status === 'pending'); const p = progress(ctx, d); const out = []; const add = (key, what, endsWhen, refs = []) => out.push({ key, what, endsWhen, refs, wait: true });
-  if (!running(d)) add('run', `the user, because work is ${d.meta.run.state}${d.meta.run.reason ? ` (${d.meta.run.reason})` : ''}`, 'the user resumes the work with /devpilot:resume');
+  if (d.meta.run?.state === 'ready') add('run', 'the user, because the project is set up but the work was not started', STARTS);
+  else if (!running(d)) add('run', `the user, because work is ${d.meta.run.state}${d.meta.run.reason ? ` (${d.meta.run.reason})` : ''}`, 'the user resumes the work with /devpilot:resume');
   const c = d.meta.continuation; if (c?.stoppedAt && c.mark === progressMark(d)) add('no-progress', 'a change, because the last automatic continuations made no progress', 'a task, review, check or approval moves on, or the user asks to continue');
   if (w) add('agents', `${w} agent(s) working`, 'an agent finishes, or goes silent and is taken back', all.filter((x) => x.status === 'running').map((x) => x.id));
   if (launched) add('launched', `${launched} agent(s) launched and about to start`, 'the agents report their first step');

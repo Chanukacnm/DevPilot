@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { createContext, claimCoordinator } from '../../src/lib/context.mjs';
 import { activate } from '../../src/lib/activation.mjs';
 import { acceptPlan, afterPlanning, applyStage, initProject, skipStages } from '../../src/lib/bootstrap.mjs';
-import { advance, run } from '../../src/lib/engine.mjs';
+import { advance, run, setRun } from '../../src/lib/engine.mjs';
 import { agentStarted, completeWorker, launchDecision } from '../../src/lib/workers.mjs';
 import { resolveApproval } from '../../src/lib/approvals.mjs';
 import { findingsOf } from '../../src/lib/review.mjs';
@@ -39,7 +39,7 @@ export function makeProject(t, { files = {}, settings = {}, remote = false, sess
 export const task = (id, extra = {}) => ({ id, kind: 'task', title: `Add ${id}`, files: [`src/${id.toLowerCase()}.mjs`, `tests/${id.toLowerCase()}.test.mjs`], tests: [`tests/${id.toLowerCase()}.test.mjs`], acceptance: [`${id} returns its name`], ...extra });
 
 export function start(ctx, items, { approve = true, env = { CLAUDE_CONFIG_DIR: path.join(ctx.root, '.no-config'), DEVPILOT_MANAGED_DIR: path.join(ctx.root, '.no-managed') } } = {}) {
-  activate(ctx, { env }); claimCoordinator(ctx);
+  activate(ctx, { env }); claimCoordinator(ctx); setRun(ctx, 'running'); // as /devpilot:start does with its first "devpilot next"
   ctx.store.transact((d, emit) => { acceptPlan(ctx, d, emit, { items }, [], { strict: false }); skipStages(d, emit, 'test plan'); afterPlanning(ctx, d, emit); });
   if (approve) approveAll(ctx);
 }

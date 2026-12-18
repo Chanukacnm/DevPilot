@@ -169,7 +169,7 @@ export const ticketIn = (text) => /DEVPILOT-TICKET:\s*(W-\d{1,7})\b/.exec(String
 export function launchDecision(ctx, { prompt, agentType, toolUseId, parentAgentId = null }) {
   return ctx.store.transact((d, emit) => {
     const id = ticketIn(prompt);
-    if (d.meta.run?.state && d.meta.run.state !== 'running') return { allow: false, reason: `DevPilot Flow is ${d.meta.run.state}. Resume it with /devpilot:resume before starting agents.` };
+    if (d.meta.run?.state && d.meta.run.state !== 'running') return { allow: false, reason: d.meta.run.state === 'ready' ? 'DevPilot Flow is set up, but the work was not started. Start it with /devpilot:start or /devpilot:execute.' : `DevPilot Flow is ${d.meta.run.state}. Resume it with /devpilot:resume before starting agents.` };
     if (!id) {
       const cap = capacity(ctx, d);
       if (cap.free <= 0) return { allow: false, reason: `All ${cap.limit} workers are in use. Wait for one to finish.` };

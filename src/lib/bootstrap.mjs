@@ -59,7 +59,7 @@ export function initProject(root, { name = '', idea = '', type = null, requireme
   store.transact((d, emit) => {
     if (d.meta.createdAt) return;
     markOwnState({ root, git }, d);
-    const at = nowIso(); Object.assign(d.meta, { createdAt: at, idea: clip(idea, 20_000), detected: { ...found, tests: undefined }, run: { state: 'running', since: at }, branch: { name: git.branch(), baseline: git.head(), lastSeen: git.head(), hold: null } });
+    const at = nowIso(); Object.assign(d.meta, { createdAt: at, idea: clip(idea, 20_000), detected: { ...found, tests: undefined }, run: { state: 'ready', since: at }, branch: { name: git.branch(), baseline: git.head(), lastSeen: git.head(), hold: null } });
     setStages(d, config, { idea, compact });
     const stack = path.join(root, file('TECH_STACK.md'));
     if (profile?.stack?.length && d.stages.stack && fs.existsSync(stack)) Object.assign(d.stages.stack, { status: 'done', doneAt: at, note: `From the profile ${profile.name}`, summary: `The stack comes from the profile ${profile.name}`, hash: sha256(fs.readFileSync(stack)) });

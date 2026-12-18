@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { approveAll, defaults, drive, finish, launch, makeProject, start, task, tempDir, write } from './helpers.mjs';
-import { advance, run, runnerNeeded, setRun } from '../src/lib/engine.mjs';
+import { advance, run, runnerNeeded, setRun, wakeConditions } from '../src/lib/engine.mjs';
 import { claimCoordinator, createContext, hostId, processStart, releaseCoordinator } from '../src/lib/context.mjs';
 import { capacity, touchWorker } from '../src/lib/workers.mjs';
 import { replan } from '../src/lib/bootstrap.mjs';
@@ -12,6 +12,7 @@ import { nowIso } from '../src/lib/util.mjs';
 import { briefing, stopDecision } from '../src/lib/continuation.mjs';
 import { runnerAlive, statusText } from '../src/lib/report.mjs';
 import { commitTask } from '../src/lib/commit.mjs';
+import { activate } from '../src/lib/activation.mjs';
 
 const ROOT = path.resolve('.');
 const hook = (event, input, env = {}) => { const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), event], { input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: input.cwd, DEVPILOT_MANAGED_DIR: input.cwd, ...env } }); assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
@@ -118,6 +119,14 @@ test('a session whose agents work or whose process runs keeps the project, howev
   process.env.CLAUDE_PID = String(living(t).pid); claimCoordinator(ctx); time += 120 * 60_000; process.env.CLAUDE_PID = String(process.pid);
   await assert.rejects(advance(second), /Another Claude Code session/); assert.equal(ctx.state.workers[w.id].status, 'running', 'its agent is not interrupted');
   assert.equal(claimCoordinator(second, { takeover: true }).session, 'session-2', 'only the user takes over');
+});
+
+test('a project that was only set up does not push the session on, and its first "devpilot next" starts it', async (t) => {
+  const { ctx } = makeProject(t); activate(ctx, { env: { CLAUDE_CONFIG_DIR: path.join(ctx.root, '.no-config'), DEVPILOT_MANAGED_DIR: path.join(ctx.root, '.no-managed') } }); claimCoordinator(ctx);
+  assert.equal(ctx.state.meta.run.state, 'ready');
+  for (let i = 0; i < 3; i++) assert.equal(stopDecision(ctx).block, false, 'no automatic continuation after /devpilot:init');
+  assert.match(wakeConditions(ctx, ctx.state).map((c) => c.endsWhen).join(' '), /\/devpilot:start or \/devpilot:execute/);
+  await advance(ctx); assert.equal(ctx.state.meta.run.state, 'running');
 });
 
 test('a process number that another program got after a crash does not keep the project', async (t) => {
