@@ -60,7 +60,9 @@ When tasks were combined with newer commits, the branch is checked once with all
 
 ## More than one session
 
-One session coordinates. It holds a lease with a number that grows with each change of coordinator. Work from an earlier coordinator is refused, so two sessions cannot both change the state. After `/clear`, the same Claude Code process goes on coordinating with its new conversation. A session that crashes loses its lease as soon as its process is gone. If that cannot be seen, for example on another computer, it ends after 20 minutes, or at once with `/devpilot:resume takeover`.
+One session coordinates. It holds a lease with a number that grows with each change of coordinator. Work from an earlier coordinator is refused, so two sessions cannot both change the state. After `/clear`, the same Claude Code process goes on coordinating with its new conversation. While its Claude Code process runs, a session keeps the lease, also while only its agents are working: another session takes over only when you choose `/devpilot:resume takeover`, which interrupts those agents. A session that crashes loses its lease as soon as its process is gone. If the process cannot be seen, for example on another computer or without `CLAUDE_PID`, the lease ends 20 minutes after the session, its agents or its background process were last active, or at once with `/devpilot:resume takeover`.
+
+The background process counts as running while its process exists on this computer, even when a long Git call holds up its heartbeat, so a second one is not started. One that finds another background process recorded in its place ends itself.
 
 ## Beside other plugins
 

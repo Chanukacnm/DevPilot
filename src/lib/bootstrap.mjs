@@ -12,7 +12,7 @@ import { loadSchema, validate } from './schema.mjs';
 import { classify, coverage, importSource } from './registry.mjs';
 import { addBlocker, addDecision, openBlockers, resolveBlocker } from './blockers.mjs';
 import { requestScopeApproval, scopeApproval } from './approvals.mjs';
-import { activeWorkers, reserve } from './workers.mjs';
+import { activeWorkers, capacity, reserve } from './workers.mjs';
 import { FOREIGN, foreignState, markOwnState } from './context.mjs';
 import { resultBlock } from './packets.mjs';
 import { writeDocuments } from './documents.mjs';
@@ -139,7 +139,7 @@ export function nextStage(d) {
 
 export function dispatchStage(ctx, d, emit) {
   const s = nextStage(d); if (!s) return null;
-  if (activeWorkers(d).length >= ctx.config.concurrency.maxWorkers) return null;
+  if (capacity(ctx, d).free <= 0) return null; // the same limit as every other agent: external workers and the team's share count
   if (s.attempts >= MAX_ATTEMPTS) { s.status = 'blocked'; addBlocker(ctx, d, emit, { kind: 'technical', title: `${s.title} was not finished after ${s.attempts} attempts`, source: 'stage', recommended: 'Look at the findings, give guidance, then run: devpilot stage retry' }); return null; }
   importConfigured(ctx, d, emit);
   s.status = 'running'; s.startedAt = nowIso(ctx.now());

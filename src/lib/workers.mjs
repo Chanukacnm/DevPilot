@@ -17,6 +17,7 @@ import { addBlocker } from './blockers.mjs';
 import { modelFor } from './config.mjs';
 import { isCapability, scoped } from './spaces.mjs';
 import { restricted } from './activation.mjs';
+import { renewLease } from './context.mjs';
 import { inspectCapability, matchCapabilities, recordProcedures, recordUse, requestCapability } from './capabilities.mjs';
 
 const RESERVED_MINUTES = 10;
@@ -249,7 +250,7 @@ export function agentStarted(ctx, { agentId, agentType }) {
 export function touchWorker(ctx, agentId) {
   const w = Object.values(ctx.state.workers).find((x) => x.agentId === agentId && x.status === 'running');
   if (!w || ctx.now() - Date.parse(w.lastSeen) < 60_000) return; // at most one write a minute for each worker
-  ctx.store.transact((d) => { if (d.workers[w.id]) d.workers[w.id].lastSeen = nowIso(ctx.now()); });
+  ctx.store.transact((d) => { const x = d.workers[w.id]; if (!x) return; x.lastSeen = nowIso(ctx.now()); renewLease(ctx, d, x.session); });
 }
 
 /** Find the result in an agent's last message: a JSON block that names its ticket. */

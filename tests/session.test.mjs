@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { approveAll, defaults, drive, finish, launch, makeProject, start, task, tempDir, write } from './helpers.mjs';
-import { advance, run, setRun } from '../src/lib/engine.mjs';
-import { claimCoordinator, createContext } from '../src/lib/context.mjs';
+import { advance, run, runnerNeeded, setRun } from '../src/lib/engine.mjs';
+import { claimCoordinator, createContext, hostId, releaseCoordinator } from '../src/lib/context.mjs';
+import { capacity, touchWorker } from '../src/lib/workers.mjs';
+import { replan } from '../src/lib/bootstrap.mjs';
+import { nowIso } from '../src/lib/util.mjs';
 import { stopDecision } from '../src/lib/continuation.mjs';
 import { commitTask } from '../src/lib/commit.mjs';
 
@@ -78,4 +81,54 @@ void run;
 test('a session whose process is gone does not hold the project, a living one does', async (t) => {
   const { root, ctx } = makeProject(t); const old = process.env.CLAUDE_PID; t.after(() => { if (old === undefined) delete process.env.CLAUDE_PID; else process.env.CLAUDE_PID = old; }); const { claimCoordinator, createContext } = await import('../src/lib/context.mjs'); const { spawn } = await import('node:child_process'); const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); process.env.CLAUDE_PID = String(child.pid); claimCoordinator(ctx); const next = createContext(root, { session: 'next' }); process.env.CLAUDE_PID = String(process.pid); assert.throws(() => claimCoordinator(next), /Another Claude Code session/);
   const gone = new Promise((r) => child.on('exit', r)); child.kill(); await gone; assert.equal(claimCoordinator(next).session, 'next'); assert.doesNotMatch(JSON.stringify(next.state.meta.coordinator), new RegExp((await import('node:os')).hostname(), 'i'));
+});
+
+// A process that stays alive until the test ends, standing in for a Claude Code session or a background process.
+const living = (t) => { const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); t.after(() => c.kill()); return c; };
+const keepEnv = (t, name) => { const old = process.env[name]; t.after(() => { if (old === undefined) delete process.env[name]; else process.env[name] = old; }); };
+// Runs the background process until it ends by itself, or stops it and says so. It looks again only when the journal
+// grows, so the journal is made to grow while it runs.
+const ends = (ctx, ms = 30_000) => {
+  const stop = new AbortController(); const r = run(ctx, { sleep: () => new Promise((ok) => setTimeout(ok, 20)), signal: stop.signal });
+  const poke = setInterval(() => ctx.store.transact((d) => { d.meta.poke = (d.meta.poke ?? 0) + 1; }), 300); let timer;
+  return Promise.race([r, new Promise((ok) => { timer = setTimeout(() => { stop.abort(); ok('still running'); }, ms); })]).finally(() => { clearTimeout(timer); clearInterval(poke); });
+};
+
+test('a session whose agents work or whose process runs keeps the project, however long it is quiet', async (t) => {
+  let time = Date.now(); const { root, ctx } = makeProject(t, { now: () => time }); keepEnv(t, 'CLAUDE_PID'); start(ctx, [task('T1')]); const [w] = (await advance(ctx)).started; const agent = launch(ctx, w);
+  const second = createContext(root, { session: 'session-2', now: () => time });
+  // Without a process number: the agent's steps renew the lease.
+  for (let m = 0; m < 25; m++) { time += 60_000; touchWorker(ctx, agent); }
+  await assert.rejects(advance(second), /Another Claude Code session/); assert.equal(ctx.state.workers[w.id].status, 'running');
+  // With one: the lease holds while the process runs, with no activity at all.
+  process.env.CLAUDE_PID = String(living(t).pid); claimCoordinator(ctx); time += 120 * 60_000; process.env.CLAUDE_PID = String(process.pid);
+  await assert.rejects(advance(second), /Another Claude Code session/); assert.equal(ctx.state.workers[w.id].status, 'running', 'its agent is not interrupted');
+  assert.equal(claimCoordinator(second, { takeover: true }).session, 'session-2', 'only the user takes over');
+});
+
+test('a background process whose process lives is not replaced, also when its heartbeat is late, and one that was replaced ends', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1')]); launch(ctx, (await advance(ctx)).started[0]); const other = living(t);
+  const record = (age) => ctx.store.transact((d) => { d.meta.runner = { pid: other.pid, host: hostId(), id: 'other', fence: d.meta.coordinator.fence, at: nowIso(Date.now() - age), since: nowIso(Date.now() - age) }; });
+  record(0); await assert.rejects(run(ctx, { watch: false }), /already running/);
+  record(4 * 60_000); await assert.rejects(run(ctx, { watch: false }), /already running/, 'a long Git call holds up the heartbeat, not the process'); assert.equal(runnerNeeded(ctx), false);
+  ctx.store.transact((d) => { d.meta.runner = null; }); const mine = ends(ctx); record(0);
+  assert.equal(await mine, 'another background process took over'); assert.equal(ctx.state.meta.runner.id, 'other', 'the record of the new one is kept');
+});
+
+test('fencing: work under an earlier coordinator number is refused, also when the same session claims again', async (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1'), task('T2')]); const [w1, w2] = (await advance(ctx)).started; assert.ok(w2); launch(ctx, w1);
+  // A ticket issued under another number than the coordinator's own is not started.
+  ctx.store.transact((d) => { d.workers[w2.id].fence = 0; }); assert.throws(() => launch(ctx, w2), /earlier coordinator/); ctx.store.transact((d) => { d.workers[w2.id].fence = d.meta.coordinator.fence; }); launch(ctx, w2);
+  const old = createContext(root, { session: 'session-1' }); const runner = ends(old);
+  // The session stops and claims again: a new number, while the process of the old one still runs.
+  const again = createContext(root, { session: 'session-1' }); releaseCoordinator(again); assert.equal(claimCoordinator(again).fence, 2);
+  await assert.rejects(advance(old), /earlier coordinator/, 'changes of the old process are refused');
+  assert.equal(await runner, 'another session took over, or this one has ended');
+});
+
+test('a planning stage waits for a free worker like every other agent', async (t) => {
+  const { ctx } = makeProject(t, { settings: { concurrency: { maxWorkers: 4, reviewers: 1, testRunners: 1, externalWorkers: 3 } } }); start(ctx, [task('T1')]);
+  for (const w of (await advance(ctx)).started) launch(ctx, w); assert.equal(capacity(ctx, ctx.state).free, 0);
+  ctx.store.transact((d, emit) => replan(d, emit, ctx.config, { idea: 'Also add a settings page', from: 'requirements' }));
+  assert.deepEqual((await advance(ctx)).started, [], 'the one worker this project may use is busy');
 });

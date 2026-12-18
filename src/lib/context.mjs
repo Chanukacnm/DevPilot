@@ -49,14 +49,25 @@ const cloneId = (ctx) => { try { return fs.readFileSync(cloneFile(ctx), 'utf8').
 export function foreignState(ctx) { const own = ctx.state.meta.copy; return !own || own !== cloneId(ctx); }
 export const FOREIGN = 'The saved state in .devpilot did not come from this copy of the project, so its approvals and settings do not count here. Look at it, delete .devpilot/state and set the project up again with /devpilot:start.';
 
-/** The Claude Code process this command belongs to, when it says so. The computer is stored as a hash, not by name. */
-function claudeProcess() { const pid = Number(process.env.CLAUDE_PID); return Number.isInteger(pid) && pid > 0 ? { pid, host: sha256(os.hostname()).slice(0, 12) } : {}; }
-/** True only when the coordinator ran on this computer and its process no longer exists, for example after a crash. */
-function processGone(c) {
-  if (!c.pid || c.host !== sha256(os.hostname()).slice(0, 12)) return false;
-  try { process.kill(c.pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
+/** This computer, stored as a hash, not by name. A process number means something only on the computer that gave it. */
+export const hostId = () => sha256(os.hostname()).slice(0, 12);
+/** The Claude Code process this command belongs to, when it says so. */
+function claudeProcess() { const pid = Number(process.env.CLAUDE_PID); return Number.isInteger(pid) && pid > 0 ? { pid, host: hostId() } : {}; }
+/** Whether the coordinator's process still runs: true or false on the computer it ran on, null where it cannot be seen. */
+function processRuns(c) {
+  if (!c.pid || c.host !== hostId()) return null;
+  try { process.kill(c.pid, 0); return true; } catch (e) { return e.code === 'ESRCH' ? false : e.code === 'EPERM' ? true : null; }
 }
-export const leaseHeld = (ctx, d) => { const c = d.meta.coordinator; return !!c && !c.released && Date.parse(c.expires) > ctx.now() && !processGone(c); };
+/**
+ * A session whose process runs keeps the lease however long it has been quiet: its agents may work for a long time, and
+ * taking over would interrupt them. A crashed one loses it at once. Only where the process cannot be seen does it expire.
+ */
+export const leaseHeld = (ctx, d) => { const c = d.meta.coordinator; if (!c || c.released) return false; const runs = processRuns(c); return runs ?? Date.parse(c.expires) > ctx.now(); };
+/** Agents of the coordinating session at work show that it is still there, so they renew its lease too. */
+export function renewLease(ctx, d, session) {
+  const c = d.meta.coordinator; if (!c || c.released || c.session !== session) return;
+  c.renewedAt = nowIso(ctx.now()); c.expires = nowIso(ctx.now() + ctx.config.continuation.leaseMinutes * 60_000);
+}
 
 const holds = (c, session) => c.session === session || (c.earlier ?? []).includes(session);
 export const isCoordinator = (ctx, d = ctx.state) => { const c = d.meta.coordinator; return !!c && c.session === ctx.session && !c.released; };
@@ -77,7 +88,7 @@ export function claimCoordinator(ctx, { takeover = false } = {}) {
   return ctx.store.transact((d, emit) => {
     const c = d.meta.coordinator;
     if (c && c.session === ctx.session && !c.released) { ctx.fence ??= c.fence; ctx.assertCoordinator(d); return c; }
-    if (leaseHeld(ctx, d) && !takeover) fail('COORDINATED_ELSEWHERE', `Another Claude Code session is coordinating this project (active until ${c.expires}). Use that session, or take over with /devpilot:resume takeover.`);
+    if (leaseHeld(ctx, d) && !takeover) fail('COORDINATED_ELSEWHERE', `Another Claude Code session is coordinating this project (last active ${c.renewedAt}). Use that session, or take over with /devpilot:resume takeover.`);
     const next = { ...claudeProcess(), session: ctx.session, fence: (c?.fence ?? 0) + 1, since: nowIso(ctx.now()), renewedAt: nowIso(ctx.now()), expires: nowIso(ctx.now() + ctx.config.continuation.leaseMinutes * 60_000), previous: c?.session ?? null };
     d.meta.coordinator = next; ctx.fence = next.fence;
     interruptSession(ctx, d, emit, { keep: ctx.session });

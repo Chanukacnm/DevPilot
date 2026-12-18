@@ -13,7 +13,7 @@ import { closeWorkspace, dropDrafts, restoreWorkspace, takeSnapshot, taskDir } f
 import { addBlocker, applyDecision, askAboutGates, clearGate, openBlockers, openDecidedGates, pruneBlockers, resolveBlocker } from './blockers.mjs';
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
-import { claimCoordinator } from './context.mjs';
+import { claimCoordinator, hostId } from './context.mjs';
 import { afterPlanning, applyRejectedScope, applyStage, dispatchStage, importConfigured, nextStage } from './bootstrap.mjs';
 import { restricted } from './activation.mjs';
 import { isCapability, scoped } from './spaces.mjs';
@@ -374,12 +374,13 @@ export function noteIdle(ctx, idle) {
  * Returns why it ended.
  */
 export async function run(ctx, { provider = null, signal = null, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = () => {}, watch = true } = {}) {
+  const me = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
   ctx.store.transact((d) => {
     ctx.assertCoordinator(d);
     if (runnerAlive(ctx, d) && d.meta.runner.pid !== process.pid) fail('RUNNER_ACTIVE', 'The background process is already running.');
-    ctx.fence ??= d.meta.coordinator.fence; d.meta.runner = { pid: process.pid, fence: d.meta.coordinator.fence, at: nowIso(ctx.now()), since: nowIso(ctx.now()) };
+    ctx.fence ??= d.meta.coordinator.fence; d.meta.runner = { pid: process.pid, host: hostId(), id: me, fence: d.meta.coordinator.fence, at: nowIso(ctx.now()), since: nowIso(ctx.now()) };
   });
-  const beat = setInterval(() => { try { ctx.store.transact((d) => { if (d.meta.runner?.pid === process.pid) { ctx.assertCoordinator(d); d.meta.runner.at = nowIso(ctx.now()); } }); } catch { /* the next beat tries again */ } }, 45_000); beat.unref?.();
+  const beat = setInterval(() => { try { ctx.store.transact((d) => { if (d.meta.runner?.id === me) { ctx.assertCoordinator(d); d.meta.runner.at = nowIso(ctx.now()); } }); } catch { /* the next beat tries again */ } }, 45_000); beat.unref?.();
   const before = new Set(Object.values(ctx.state.approvals).filter((a) => a.status === 'pending').map((a) => a.id)); const blocked = new Set(openBlockers(ctx.state).map((b) => b.id));
   try {
     for (let seen = -1, full = 0; ;) {
@@ -387,7 +388,7 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
       const size = fs.statSync(ctx.store.journalFile).size; const nothingNew = size === seen && Date.now() - full < 60_000 && !deliveryDue(ctx, ctx.state);
       if (nothingNew) { await sleep(2000); continue; }
       full = Date.now();
-      const ended = over(ctx); if (ended) return ended;
+      const ended = over(ctx, me); if (ended) return ended;
       applyInbox(ctx); reconcile(ctx); settle(ctx); for (const c of commitVerified(ctx)) log(`${c.item} committed (${c.sha.slice(0, 10)})`);
       const tests = pendingTests(ctx.state);
       if (tests.length) {
@@ -396,7 +397,7 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
           let r; try { r = await testTask(ctx, t.id); } catch (e) { contained(ctx, t.id, 'testing', e); log(`${t.id}: ${e.message}`); return; }
           log(`${t.id} tested: ${r?.next ?? 'content changed, again'}`); if (!r) await sleep(3000); // somebody is still writing in the same folder
         }));
-        if (over(ctx)) continue;
+        if (over(ctx, me)) continue;
         settle(ctx); commitVerified(ctx);
         if (startable(ctx).length) return 'work is ready';
         continue;
@@ -422,14 +423,15 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
     }
   } finally {
     clearInterval(beat); desktopNotices(ctx);
-    ctx.store.transact((d) => { if (d.meta.runner?.pid === process.pid) d.meta.runner = null; });
+    ctx.store.transact((d) => { if (d.meta.runner?.id === me) d.meta.runner = null; });
   }
 }
 
-/** Why the background process has to end, or null: paused, turned off, or the session has stepped back. */
-function over(ctx) {
+/** Why the background process has to end, or null: paused, turned off, replaced, or the session has stepped back. */
+function over(ctx, me) {
   const d = ctx.state; if (!running(d)) return d.meta.run.state;
   if (d.meta.activation?.status === 'INACTIVE') return 'DevPilot Flow was turned off for this project';
+  if (d.meta.runner?.id !== me) return 'another background process took over';
   const c = d.meta.coordinator; return !c || c.released || c.fence !== ctx.fence ? 'another session took over, or this one has ended' : null;
 }
 
