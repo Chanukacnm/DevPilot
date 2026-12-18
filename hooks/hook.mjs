@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { clip, nowIso, redact, toPosix } from '../src/lib/util.mjs';
-import { continueSession, createContext, findRoot, foreignState, isCoordinator, releaseCoordinator } from '../src/lib/context.mjs';
+import { continueSession, createContext, findRoot, foreignState, isCoordinator, legacyState, releaseCoordinator } from '../src/lib/context.mjs';
 import { activate } from '../src/lib/activation.mjs';
 import { looksLikeAnswer, parseAnswer, resolveApproval, typed, unclear } from '../src/lib/approvals.mjs';
 import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
@@ -30,11 +30,17 @@ const STATE = /(^|\/)\.devpilot\/(?!docs\/)/i;
 // Saved state is changed by the engine only, and hooks are started by Claude Code only. This stops mistakes and plain
 // attempts. It cannot stop a program that hides what it does, because agents run with the rights of the user.
 // The second form sees spellings that put the words together only when the shell runs: quotes, escapes and variables.
-const flat = (c) => String(c).replace(/["'`\\^]/g, '').replace(/\/\.(?=\/)/g, '');
-const FORGED_FLAT = /hooks\/+hook\b|^(?=[\s\S]*\b(?:node|hook)\b)(?=[\s\S]*\b(?:session-start|user-prompt|pre-tool|post-tool|agent-start|agent-stop|pre-compact|config-change|session-end)\b)|^(?=[\s\S]*\.devpilot\b)(?=[\s\S]*\b(?:state|inbox|journal|snapshot)\b)/i;
-const forged = (c) => FORGED.test(String(c ?? '')) || FORGED_FLAT.test(flat(c ?? ''));
+// Working copies and documents of the plugin are ordinary work, so they are left out first.
+const flat = (c, slash) => String(c).replace(/\\/g, slash ? '/' : '').replace(/["'`^]/g, '').replace(/\/\.(?=\/)/g, '').replace(/\.devpilot\/+(?:worktrees|docs)\/[^\s;|&]*/gi, ' ');
+const EVENT = '(?:session-start|user-prompt|pre-tool|post-tool|agent-start|agent-stop|pre-compact|config-change|session-end)';
+const FORGED_FLAT = new RegExp(String.raw`hooks/+hook(?:\.mjs)?(?![\w.])|^(?=[\s\S]*\b(?:node|hook)\b)(?=[\s\S]*(?:^|[\s=;|&(])${EVENT}(?=$|[\s;|&)]))|\.devpilot/+(?:state|inbox)\b|\$?(\w+)\s*=\s*\.devpilot\b[\s\S]*\$\{?\1\}?/+(?:state|inbox)\b`, 'i');
+const forged = (c) => FORGED.test(String(c ?? '')) || FORGED_FLAT.test(flat(c ?? '', false)) || FORGED_FLAT.test(flat(c ?? '', true));
 const FORGED = /\bhook\.mjs\b[^|;&\n]*\b(?:session-start|user-prompt|pre-tool|post-tool|agent-start|agent-stop|pre-compact|stop|config-change|session-end)\b|\.devpilot[\\/]+(?:state|inbox)\b|devpilot-id\b/i;
 
+/** An agent of the plugin whose start was not reported is matched to its ticket at its first step. */
+function lateStart(ctx, e) {
+  if (e.agent_id && active(ctx) && /^devpilot:/.test(String(e.agent_type ?? '')) && !Object.values(ctx.state.workers).some((x) => x.agentId === e.agent_id) && isCoordinator(ctx)) agentStarted(ctx, { agentId: e.agent_id, agentType: e.agent_type });
+}
 const last = (ctx, agent) => Object.values(ctx.state.workers).filter((x) => x.agentId === agent).at(-1) ?? null;
 const WITHDRAWN = (w) => `Your assignment ${w.id} is over (${w.status}${w.note ? `: ${clip(w.note, 200)}` : ''}). Its work may have been handed to another agent, so change nothing more. Stop and say so in one sentence.`;
 
@@ -73,13 +79,13 @@ const handlers = {
 
   'pre-tool'(ctx, e) {
     const tool = e.tool_name; const input = e.tool_input ?? {}; const agent = e.agent_id ?? null;
-    if (agent && active(ctx) && /^devpilot:/.test(String(e.agent_type ?? '')) && !Object.values(ctx.state.workers).some((x) => x.agentId === agent) && isCoordinator(ctx)) agentStarted(ctx, { agentId: agent, agentType: e.agent_type });
-    if (agent && tool === 'Read' && input.file_path) { settleAgent(ctx, agent, path.resolve(e.cwd ?? ctx.root, String(input.file_path))); return; }
+    lateStart(ctx, e);
     if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
       const file = input.file_path ?? input.notebook_path; if (!file) return;
       const rel = toPosix(path.relative(ctx.root, path.resolve(e.cwd ?? ctx.root, file)));
       if (STATE.test(`/${rel}`) && !/^\.devpilot\/(worktrees\/|config\.json$)/i.test(rel)) return deny('DevPilot Flow keeps its records here and changes them only itself. Use the "devpilot" command.');
       const w = agent ? settleAgent(ctx, agent, path.resolve(e.cwd ?? ctx.root, file)) ?? last(ctx, agent) : null;
+      if ((!w || w.untracked) && /^devpilot:/.test(String(e.agent_type ?? '')) && active(ctx)) return deny('This agent has no current assignment of DevPilot Flow, so it changes nothing. Stop and say so in one sentence.');
       if (!w || w.untracked) return;
       if (w.status !== 'running') return deny(WITHDRAWN(w));
       if (w.role === 'reviewer') return deny('A reviewer does not change files. Report a finding instead.');
@@ -102,15 +108,18 @@ const handlers = {
     }
     if (['Bash', 'PowerShell'].includes(tool) && forged(input.command)) return deny('Saved state and hooks of DevPilot Flow are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
     if (['Bash', 'PowerShell'].includes(tool) && agent) {
-      const c = String(input.command ?? ''); const w = settleAgent(ctx, agent, c) ?? last(ctx, agent); if (!w || w.untracked) return;
-      if (w.status !== 'running') return deny(WITHDRAWN(w));
+      const c = String(input.command ?? ''); const w = settleAgent(ctx, agent, c) ?? last(ctx, agent); const ours = /^devpilot:/.test(String(e.agent_type ?? ''));
+      if ((!w || w.untracked) && !(ours && active(ctx))) return;
+      if (w && !w.untracked && w.status !== 'running') return deny(WITHDRAWN(w));
       if (GIT_CHANGE.test(c)) return deny('DevPilot Flow makes commits and pushes itself after verification. Leave your changes in the working folder.');
       if (/\bdevpilot\b(?!\s+(capability\s+run|status|show|help))/.test(c.replace(/\.devpilot|devpilot-/g, ''))) return deny('Only the coordinator runs this command. Report your result in your final message.');
     }
   },
 
   'post-tool'(ctx, e) {
-    if (e.agent_id) touchWorker(ctx, e.agent_id);
+    if (e.agent_id) { lateStart(ctx, e); touchWorker(ctx, e.agent_id); }
+    // Reading its packet shows which ticket an agent holds. Reading other files shows nothing about that.
+    if (e.agent_id && e.tool_name === 'Read' && e.tool_input?.file_path) { settleAgent(ctx, e.agent_id, path.resolve(e.cwd ?? ctx.root, String(e.tool_input.file_path)), { packetOnly: true }); return; }
     if (['Agent', 'Task'].includes(e.tool_name)) { if (active(ctx)) agentLaunched(ctx, { toolUseId: e.tool_use_id, agentId: e.tool_response?.agentId ?? null }); return; }
     if (e.tool_name !== 'AskUserQuestion') return;
     const answers = e.tool_response?.answers ?? {}; const told = [];
@@ -160,12 +169,12 @@ try {
   if (root && handlers[event]) { const ctx = createContext(root, { session: e.session_id }); ctx.store.lockWaitMs = WAIT[event] ?? 8_000; if (ctx.store.exists) {
     // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
     if (!foreignState(ctx)) handlers[event](ctx, e);
-    else if (event === 'session-start') out({ systemMessage: 'DevPilot Flow: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
+    else if (event === 'session-start') out({ systemMessage: legacyState(ctx) ? 'DevPilot Flow: saved state of an earlier version was found. Run /devpilot:resume to continue with it.' : 'DevPilot Flow: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
   } }
 } catch (err) {
   try { if (root) { const f = path.join(root, '.devpilot', 'logs', 'hooks.log'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.appendFileSync(f, `${nowIso()} ${event}: ${redact(clip(err.stack ?? err.message, 1500)).replace(/\n\s*/g, ' | ')}\n`); } } catch { /* nothing else can be done here */ }
   process.stderr.write(`DevPilot Flow hook "${event}" failed: ${redact(err.message)}\n`);
   // An agent of the plugin whose ticket could not be checked does not change anything. Other tools and the user's own work go on.
-  if (event === 'pre-tool' && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny(`DevPilot Flow could not check this step (${clip(redact(err.message), 200)}). Try again in a moment.`);
+  if (event === 'pre-tool' && err.code === 'LOCKED' && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny(`DevPilot Flow could not check this step (${clip(redact(err.message), 200)}). Try again in a moment.`);
   else process.exitCode = 1; // shown to the user, does not block
 }

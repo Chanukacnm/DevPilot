@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { loadTerms } from './identity.mjs';
 import { openBlockers } from './blockers.mjs';
 import { runnerAlive } from './report.mjs';
-import { FOREIGN, foreignState } from './context.mjs';
+import { FOREIGN, foreignState, legacyState } from './context.mjs';
 
 export async function doctor(ctx, { repair = false, restore = false } = {}) {
   const out = []; const add = (name, ok, text) => out.push({ name, ok, text });
@@ -21,7 +21,7 @@ export async function doctor(ctx, { repair = false, restore = false } = {}) {
   if (!s.ok && repair && s.problems.every((p) => /snapshot|cut off/.test(p))) { ctx.store.rebuildSnapshot(); ctx.store.transact((d, emit) => emit('state.repaired', { summary: 'The snapshot was rebuilt from the journal' })); s = ctx.store.verify(); }
   add('Saved state', s.ok, s.ok ? `${s.entries} entries, all intact` : `${s.problems.join('; ')}${s.problems.every((p) => /snapshot|cut off/.test(p)) ? '. Repair with: devpilot doctor --repair' : ''}`);
   // State that came with a copied or cloned repository is ignored by every command. It is a problem to look at, not a working setup.
-  try { if (foreignState(ctx)) add('Copy of the project', false, FOREIGN); } catch { /* not a repository */ }
+  try { if (legacyState(ctx)) add('Copy of the project', null, 'The state was saved by an earlier version. The next "devpilot next" or /devpilot:resume takes it over'); else if (foreignState(ctx)) add('Copy of the project', false, FOREIGN); } catch { /* not a repository */ }
   let d; try { d = ctx.state; } catch { return out; }
   add('Repository', ctx.git.isRepo() && !!ctx.git.head(), ctx.git.branch() ? `branch ${ctx.git.branch()}` : 'not on a branch');
   if (d.meta.branch && ctx.git.branch() !== d.meta.branch.name) add('Branch', false, `Work belongs to "${d.meta.branch.name}". Switch back, or commits wait`);

@@ -64,7 +64,7 @@ function askToCommit(ctx, d, emit) {
     // A commit by the user counts as the task's commit only when it changes exactly the reviewed files to exactly the reviewed content.
     const last = snap.files.length && snap.base !== ctx.git.head() ? ctx.git.text(['log', '-n', '1', '--format=%H', 'HEAD', '--', snap.files[0]]) : null;
     const sha = last && ctx.git.resolve(`${last}^`) && !ctx.git.changedBetween(snap.commit, last, snap.files).length && [...new Set(ctx.git.changedBetween(`${last}^`, last))].sort().join('\n') === [...snap.files].sort().join('\n') ? last : null;
-    if (sha) { move(i, 'delivery', 'committed', `by the user: ${sha.slice(0, 10)}`, ctx.now()); i.commit = sha; d.commits[sha] = { ...d.commits[sha], sha, item: i.id, snapshot: snap.id, files: snap.files, status: 'verified', at: nowIso(ctx.now()), n: d.commits[sha]?.n ?? Object.keys(d.commits).length + 1 }; for (const a of Object.values(d.approvals)) if (a.kind === 'commit-task' && a.item === i.id && a.status === 'pending') Object.assign(a, { status: 'superseded', closedAt: nowIso(ctx.now()) }); emit('commit.adopted', { item: i.id, summary: `${i.id} was committed by the user as ${sha.slice(0, 10)}` }); continue; }
+    if (sha) { move(i, 'delivery', 'committed', `by the user: ${sha.slice(0, 10)}`, ctx.now()); i.commit = sha; d.commits[sha] = { ...d.commits[sha], sha, item: i.id, snapshot: snap.id, files: snap.files, status: 'verified', at: nowIso(ctx.now()), n: d.commits[sha]?.n ?? Object.keys(d.commits).length + 1 }; for (const a of Object.values(d.approvals)) if (a.status === 'pending' && ((a.kind === 'commit-task' && a.item === i.id) || (a.kind === 'commit' && a.decision === sha))) Object.assign(a, { status: 'superseded', closedAt: nowIso(ctx.now()) }); emit('commit.adopted', { item: i.id, summary: `${i.id} was committed by the user as ${sha.slice(0, 10)}` }); continue; }
     requestApproval(ctx, d, emit, { kind: 'commit-task', title: `Commit ${i.id}: ${i.title}`, item: i.id, binding: i.snapshot, details: [`Reviewed ${i.cycle} times. Files: ${snap.files.slice(0, 12).join(', ')}${snap.files.length > 12 ? ` and ${snap.files.length - 12} more` : ''}`, 'Tasks that build on it wait for this commit'] });
   }
 }
@@ -156,16 +156,17 @@ export function settle(ctx) {
 }
 
 /** Commit every verified task. A task that conflicts with newer commits goes back to a fixer with the conflict marked. */
-export function commitVerified(ctx) {
+export function commitVerified(ctx, { quick = false } = {}) {
   const made = []; if (restricted(ctx.state, 'commits')) return made;
   for (const it of leaves(ctx.state.items).filter((i) => i.moving)) { try { moveOntoHead(ctx, it.id); } catch (e) { contained(ctx, it.id, 'commit', e); } } // an earlier run was interrupted here
   const may = (i) => ctx.config.commits.auto || isCapability(i) || (i.commitAnswer?.status === 'approved' && i.commitAnswer.snapshot === i.snapshot);
   for (const it of leaves(ctx.state.items).filter((i) => isVerified(i) && i.delivery === 'none' && may(i) && !heldBy(ctx.state, i)).sort((a, b) => (a.history.at(-1).at < b.history.at(-1).at ? -1 : 1))) {
     try {
-      const sha = commitTask(scoped(ctx, it), it.id); if (sha) made.push({ item: it.id, sha });
+      const sha = commitTask(scoped(ctx, it), it.id, quick ? { timeoutMs: 3_000 } : {}); if (sha) made.push({ item: it.id, sha });
       if (openBlockers(ctx.state).some((b) => b.source === 'commit' && b.item === it.id)) ctx.store.transact((d, emit) => { for (const b of openBlockers(d)) if (b.source === 'commit' && b.item === it.id) resolveQuietly(ctx, d, emit, b, 'Committed'); });
     } catch (e) {
       if (!(e instanceof DevPilotError)) throw e;
+      if (quick && e.code === 'LOCKED') break; // the runner commits it when Git is free
       if (e.code === 'CONFLICT') { try { moveOntoHead(ctx, it.id, e.details); } catch (x) { contained(ctx, it.id, 'commit', x); } continue; }
       // A commit hook that formats files is normal. What it made is reviewed like any other change, and then committed.
       if (e.code === 'NOT_VERIFIED' || (e.code === 'COMMIT_MISMATCH' && (it.hookRounds ?? 0) < 2)) {
@@ -220,12 +221,22 @@ export async function checkBranch(ctx) {
  */
 export async function checkWhole(ctx) {
   const d0 = ctx.state; const head = ctx.git.head(); const base = d0.meta.branch?.baseline;
-  if (deliveryEnabled(ctx, d0) || ctx.config.tests.deliveryScope !== 'all' || !base || !head || head === base || d0.meta.wholeChecked?.head === head) return false;
+  if (deliveryEnabled(ctx, d0) || ctx.config.tests.deliveryScope !== 'all' || !base || !head || head === base) {
+    // A blocker of this check ends when the check no longer applies; delivery or the user's choice decides then.
+    if (openBlockers(d0).some((b) => b.source === 'whole')) ctx.store.transact((d, emit) => { for (const b of openBlockers(d)) if (b.source === 'whole') resolveQuietly(ctx, d, emit, b, 'The check of the whole branch no longer applies'); });
+    return false;
+  }
+  if (d0.meta.wholeChecked?.head === head) return false;
   if (activeWorkers(d0).length || pendingTests(d0).length || !Object.values(d0.commits).some((c) => c.item && !isCapability(d0.items[c.item] ?? {}))) return false;
   if (!ctx.config.tests.units.length && !ctx.config.tests.discover.length) return false;
   let r; try { r = await checkCombined(ctx, { base, head, purpose: 'branch', scope: 'delivery' }); } catch (e) { r = { failed: [{ unit: 'checks', evidence: null, note: e.message }] }; }
+  // Checks that already failed before the work started are not this work's fault. They are reported, not blamed on a task.
+  let before = d0.meta.baselineFailed ?? null;
+  if (r.failed.length && !before) { try { before = (await checkCombined(ctx, { base, head: base, purpose: 'baseline', scope: 'delivery' })).failed.map((f) => f.unit); } catch { before = []; } }
+  const already = r.failed.filter((f) => (before ?? []).includes(f.unit)); r.failed = r.failed.filter((f) => !(before ?? []).includes(f.unit));
   ctx.store.transact((d, emit) => {
-    ctx.assertCoordinator(d); d.meta.wholeChecked = { head, at: nowIso(ctx.now()), failed: r.failed.map((f) => f.unit) };
+    ctx.assertCoordinator(d); if (before) d.meta.baselineFailed = before; d.meta.wholeChecked = { head, at: nowIso(ctx.now()), failed: r.failed.map((f) => f.unit), alreadyFailing: already.map((f) => f.unit) };
+    if (already.length) emit('branch.checked', { summary: `Still failing as before the work started: ${already.map((f) => f.unit).slice(0, 5).join(', ')}` });
     const open = openBlockers(d).find((b) => b.source === 'whole');
     if (!r.failed.length) { if (open) resolveQuietly(ctx, d, emit, open, 'All checks pass on the branch now'); emit('branch.checked', { summary: `All ${r.results?.length ?? 0} checks pass on the branch` }); return; }
     if (open) { open.head = head; return; }
@@ -254,7 +265,7 @@ export async function advance(ctx, { takeover = false } = {}) {
   claimCoordinator(ctx, { takeover });
   if (ctx.config.team.enabled && scopeApproval(ctx).current.length) { try { await syncTeam(ctx); } catch (e) { if (e.name !== 'DevPilotError') throw e; ctx.store.transact((d) => { d.meta.team = { ...d.meta.team, error: e.message, sharedRemaining: 0 }; }); } adoptFinished(ctx); }
   applyInbox(ctx);
-  reconcile(ctx); settle(ctx); commitVerified(ctx);
+  reconcile(ctx); settle(ctx); commitVerified(ctx, { quick: true });
   const d0 = ctx.state; let started = []; let skipped = [];
   if (running(d0)) {
     const stage = nextStage(d0) && !restricted(d0, 'agents') ? ctx.store.transact((d, emit) => { ctx.assertCoordinator(d); return dispatchStage(ctx, d, emit); }) : null;

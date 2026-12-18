@@ -39,7 +39,7 @@ function sameContent(ctx, snap, sha) {
 }
 const mismatch = (item, sha) => fail('COMMIT_MISMATCH', `The commit for ${item.id} differs from the reviewed content. A commit hook may have changed files.`, { sha });
 
-export function commitTask(ctx, itemId) {
+export function commitTask(ctx, itemId, { timeoutMs } = {}) {
   return gitLock(ctx, () => {
     const state = ctx.state; ctx.assertCoordinator(state); const item = state.items[itemId];
     if (item.verification !== 'verified' || item.delivery !== 'none') return null;
@@ -80,7 +80,7 @@ export function commitTask(ctx, itemId) {
     const closed = closeWorkspace(ctx, ctx.state.items[itemId]);
     if (item.workspace && closed.removed) ctx.store.transact((d) => { d.items[itemId].workspace = ''; });
     return sha;
-  });
+  }, { timeoutMs });
 }
 
 /** File names go in through a file, because a command line is limited, and literally, because "[id]" is also a pattern. */

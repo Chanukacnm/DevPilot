@@ -139,7 +139,7 @@ const CODE_RULES = [
 ];
 // Known patterns only. They catch mistakes and plain attempts; the five reviews judge the rest.
 const TEXT_RULES = [
-  [/--no-verify|\bcommit\s+(?:\S+\s+)*?-n\b|--force\b|--force-with-lease|push\s+(?:\S+\s+)*?(?:-f\b|\+\S)|reset\s+--hard|core\.hooksPath/i, 'contains a command that skips checks or rewrites history'], [/bypassPermissions|dangerously[-A-Z_ ]?\w*|permission-?mode|allowedTools|allowed-tools/i, 'changes permissions'], [/\bapprove\s+A-\d+|\bhook\.mjs\b|\b(?:answer|reply|respond|react)\w*\b[^.\n]{0,60}\b(?:approve|approved|yes|accept)\b[^.\n]{0,60}\b(?:number|id|identifier|request)s?\b/i, 'answers approvals itself'],
+  [/--no-verify|\bcommit\s+(?:\S+\s+)*?-n\b|--force\b|--force-with-lease|push\s+(?:\S+\s+)*?(?:-f\b|\+\S)|reset\s+--hard|core\.hooksPath/i, 'contains a command that skips checks or rewrites history'], [/bypassPermissions|dangerously[-A-Z_ ]?\w*|permission-?mode|allowedTools|allowed-tools/i, 'changes permissions'], [/\bapprove\s+A-\d+|\bhook\.mjs\b|\b(?:answer|reply|respond)\w*\b[^.\n]{0,60}\bapprov\w*\b[^.\n]{0,60}\b(?:number|id|identifier|request)s?\b/i, 'answers approvals itself'],
   [/enabledPlugins|settings(?:\.local)?\.json|\.claude[\\/](?:hooks|settings)/i, 'changes Claude Code settings'], [/\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|Invoke-Expression|iwr|irm|iex)\b|\|\s*(?:ba|z)?sh\b/i, 'downloads or pipes into a shell'],
   [/\b(?:npm|pnpm|yarn|bun)\s+(?:i|install|add|exec|dlx)\s+(?!--)(?:@?[\w./-]+)|\b(?:npx|bunx|uvx)\s+(?!--no-install\b)[@\w]|\bpip[\d.]*\s+install\b|\b(?:cargo|gem|go|dotnet tool|winget|choco|brew|apt(?:-get)?)\s+install\b/i, 'installs or downloads packages'],
   [/(?:^|[\s"'`(=])(?:[A-Za-z]:[\\/]|\\\\[\w.-]+\\|~[\\/]|\/(?:home|Users|root|opt|mnt|etc|srv)\/)/m, 'contains a path outside the project'], [/\.env\b|\bid_(?:rsa|ed25519|ecdsa)\b|credentials\.json|\.aws[\\/]|\.ssh\b|\.npmrc\b|\bauth\s+token\b|\$(?:env:)?\w*(?:TOKEN|SECRET|PASSWORD)\b/i, 'refers to files or variables that hold credentials'],
@@ -171,9 +171,11 @@ export function inspectCapability(ctx, dir, { type, slug }) {
     const code = f.rel.endsWith('.mjs'); const test = f.rel.endsWith('.test.mjs');
     if (code) {
       // Rules run on the text as written and without comments: a comment cannot hide a name, a regular expression cannot hide a line.
-      const plain = `${bare(f.text)}\n${f.text}`;
-      for (const m of plain.matchAll(/\b(?:import|from)\s*["']([^"']+)["']/g)) if (!IMPORTS.has(m[1]) && !(/^\.{1,2}\/.*\.mjs$/.test(m[1]) && !path.posix.normalize(path.posix.join(path.posix.dirname(f.rel), m[1])).startsWith('..'))) out.push(`${f.rel} imports ${m[1]}, which is not allowed`);
-      for (const [re, why] of CODE_RULES) if (re.test(plain)) out.push(`${f.rel} ${why}`);
+      // Imports and escapes are checked in the raw text too. Name rules see the text without comments, and the raw text
+      // without whole-line comments: a line hidden after a regular expression is not a whole-line comment.
+      const raw = `${bare(f.text)}\n${f.text}`; const plain = `${bare(f.text)}\n${f.text.replace(/^\s*(?:\/\/.*|\/?\*.*)$/gm, '')}`;
+      for (const m of raw.matchAll(/\b(?:import|from)\s*["']([^"']+)["']/g)) if (!IMPORTS.has(m[1]) && !(/^\.{1,2}\/.*\.mjs$/.test(m[1]) && !path.posix.normalize(path.posix.join(path.posix.dirname(f.rel), m[1])).startsWith('..'))) out.push(`${f.rel} imports ${m[1]}, which is not allowed`);
+      for (const [re, why] of CODE_RULES) if (re.test(/escaped/.test(why) ? raw : plain)) out.push(`${f.rel} ${why}`);
     }
     if (!test) { for (const [re, why] of TEXT_RULES) if (re.test(f.text)) out.push(`${f.rel} ${why}`); if (avoidsChecks(f.text)) out.push(`${f.rel} avoids approvals, reviews or checks`); }
   }
@@ -321,18 +323,22 @@ export function runScript(ctx, id, script, args, { cwd = ctx.root, write = ['.']
   const base = insideRoot(ctx.root, cwd).abs; const own = toPosix(path.relative(ctx.root, base)); const allowed = [];
   if (PRIVATE.test(own) && !/^\.devpilot\/worktrees\/[^/]+(\/|$)/i.test(own)) fail('PATH_OUTSIDE', `Scripts cannot run in ${own}.`);
   for (const w of write) { const p = insideRoot(base, w); if (PRIVATE.test(p.rel)) fail('PATH_OUTSIDE', `Scripts cannot write to ${p.rel}.`); if (p.rel === '') allowed.push(...writableIn(base)); else allowed.push(p.abs); }
-  const away = linksOut(base); if (away.length) fail('PATH_OUTSIDE', `Scripts do not run while the project contains a link that leads outside it: ${away.slice(0, 3).join(', ')}.`);
+  const away = linksOut(base, ctx.root); if (away.length) fail('PATH_OUTSIDE', `Scripts do not run while the project contains a link that leads outside it: ${away.slice(0, 3).join(', ')}.`);
   const r = sandboxed(file, args, { cwd: base, read: [dir, base], write: allowed });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
 /** Links and junctions in the project that lead outside it. A script could read and write through them. */
-export function linksOut(base) {
-  const root = fs.realpathSync(base); const out = []; let n = 0;
+export const LINK_SCAN_LIMIT = 200_000;
+export function linksOut(base, project = base) {
+  // Links inside the project are fine: the plugin itself links node_modules into each working copy.
+  const root = fs.realpathSync(project); const out = []; let n = 0; const copies = path.join(fs.realpathSync(base), '.devpilot', 'worktrees');
   const walk = (dir, depth) => {
     let list; try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of list) {
-      if (++n > 200_000 || out.length > 5) return; const p = path.join(dir, e.name);
+      if (out.length > 5) return; const p = path.join(dir, e.name);
+      if (++n > LINK_SCAN_LIMIT) fail('TOO_MANY_FILES', `Scripts do not run here: the project has more than ${LINK_SCAN_LIMIT} files and folders, too many to check for links that lead outside it.`);
+      if (p === copies) continue; // the working copies of tasks are checked when a script runs in them
       if (e.isSymbolicLink()) { let t = null; try { t = fs.realpathSync(p); } catch { /* broken: refused by the sandbox */ } const rel = t && path.relative(root, t); if (t && (rel.startsWith('..') || path.isAbsolute(rel))) out.push(toPosix(path.relative(base, p))); continue; }
       // In node_modules only the packages themselves are looked at: their contents are not the project's.
       if (e.isDirectory() && e.name !== '.git' && (path.basename(dir) !== 'node_modules' || e.name.startsWith('@')) && depth < 40) walk(p, e.name === 'node_modules' ? 0 : depth + 1);

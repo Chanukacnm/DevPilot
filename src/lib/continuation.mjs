@@ -32,8 +32,9 @@ export function stopDecision(ctx) {
 }
 
 export function waitingFor(ctx, d = ctx.state) {
-  const w = activeWorkers(d).length; const a = Object.values(d.approvals).filter((x) => x.status === 'pending'); const p = progress(ctx, d); const out = [];
+  const w = activeWorkers(d).filter((x) => x.status === 'running').length; const handed = activeWorkers(d).length - w; const a = Object.values(d.approvals).filter((x) => x.status === 'pending'); const p = progress(ctx, d); const out = [];
   if (w) out.push(`${w} agent(s) working`);
+  if (handed) out.push(`${handed} agent(s) handed out but not started: run "devpilot next" and start them`);
   if (runnerAlive(ctx, d) && slowWork(ctx, d)) out.push('tests or delivery in the background');
   if (a.length) out.push(`your answer to ${a.map((x) => x.id).join(', ')}`);
   if (openBlockers(d).length) out.push(`${openBlockers(d).length} blocker(s)`);
@@ -41,7 +42,7 @@ export function waitingFor(ctx, d = ctx.state) {
   if (no?.status === 'rejected') out.push(`a changed plan, because the user rejected ${no.id}${no.note ? ` ("${no.note}")` : ''}. Ask what should be different`);
   const gates = [...new Set(list.filter((i) => !isVerified(i) && !heldBy(d, i)).flatMap((i) => openGates(d, i)).map((g) => `${g.id} (${g.title})`))]; if (gates.length && !a.length && !w) out.push(`gates: ${gates.slice(0, 5).join(', ')}`);
   const own = list.filter((i) => isVerified(i) && i.delivery === 'none' && i.commitAnswer?.status === 'rejected').map((i) => i.id); if (own.length && !p.finished) out.push(`a commit of ${own.join(', ')}, which the user declined`);
-  if (!w && startable(ctx, d).length) out.unshift(`nothing: ${startable(ctx, d).length} task(s) can start. Run "devpilot next"`);
+  if (!w && !handed && startable(ctx, d).length) out.unshift(`nothing: ${startable(ctx, d).length} task(s) can start. Run "devpilot next"`);
   if (!out.length) out.push(p.finished ? 'nothing: all approved work is finished' : p.total ? 'nothing can start yet' : 'a goal or a plan');
   return out.join(', ');
 }

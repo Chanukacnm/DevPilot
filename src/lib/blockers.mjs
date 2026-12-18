@@ -69,7 +69,7 @@ export function addDecision(ctx, d, emit, { id = null, question, context = '', o
   const list = Object.values(d.decisions); const exact = list.find((q) => q.question === question && ['pending', 'approved'].includes(q.status)); if (exact) { addItems(ctx, d, exact, items); return exact; }
   // The same question in other words, still open and with the same choices, is asked once. Both wordings are shown, because the
   // answer counts for both. A question that was answered is never taken as the answer to another one.
-  const twin = list.find((q) => q.status === 'pending' && q.source !== 'registry' && source !== 'registry' && q.sensitive === sensitive && q.options.length > 0 && options.length > 0 && hashOf([...q.options].sort()) === hashOf([...options].sort()) && similar(q.question, question) > 0.7);
+  const twin = list.find((q) => q.status === 'pending' && q.source !== 'registry' && source !== 'registry' && q.sensitive === sensitive && q.options.length > 0 && options.length > 0 && hashOf([...q.options].sort()) === hashOf([...options].sort()) && (q.recommended ?? '') === (recommended ?? '') && similar(q.question, question) > 0.7);
   if (twin) { twin.also = uniq([...(twin.also ?? []), question]); addItems(ctx, d, twin, items); ask(ctx, d, emit, twin); return twin; }
   const n = (d.meta.decisionSeq ?? 0) + 1; d.meta.decisionSeq = n;
   const q = { id: id ?? `D-${n}`, question, context, options, recommended, reason, items, sensitive, source, status: 'pending', answer: null, at: nowIso(ctx.now()) };

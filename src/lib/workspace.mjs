@@ -158,9 +158,28 @@ export function changedFiles(ctx, item) {
  * the test selection (imports that are not part of the commit).
  */
 function strayed(ctx, item, f) {
-  if (!item.opened || !(item.reported ?? []).includes(f) || item.before?.[f] === contentOf(ctx.root, f)) return false;
+  if (!item.opened || !(item.reported ?? []).includes(f) || item.before?.[f] !== undefined) return false;
+  return !ownedByBusy(ctx, item, f);
+}
+function ownedByBusy(ctx, item, f) {
   const d = ctx.state; const busy = (o) => Object.values(d.workers).some((w) => w.item === o.id && ['builder', 'fixer'].includes(w.role) && (ACTIVE.has(w.status) || w.endedAt >= item.opened));
-  return !owners(d).some((o) => o.id !== item.id && isCapability(o) === isCapability(item) && matchesAny(f, o.files) && busy(o));
+  return owners(d).some((o) => o.id !== item.id && isCapability(o) === isCapability(item) && matchesAny(f, o.files) && busy(o));
+}
+
+/**
+ * In the shared folder: files that changed while the task ran but are not part of it. `mixed` were named by the agent but
+ * hold the user's earlier changes too; `unnamed` are tracked files the agent did not name. Each becomes a finding, so
+ * nothing the change needs is silently left out and nothing of the user's is taken.
+ */
+export function leftBehind(ctx, item) {
+  if (item.workspace || !item.opened) return { mixed: [], unnamed: [] };
+  const mixed = []; const unnamed = [];
+  for (const { file: f, code } of ctx.git.dirty()) {
+    if (!outsideState(f) || matchesAny(f, item.files) || ownedByBusy(ctx, item, f)) continue;
+    const was = item.before?.[f]; if (was !== undefined && was === contentOf(ctx.root, f)) continue;
+    if ((item.reported ?? []).includes(f)) { if (was !== undefined) mixed.push(f); } else if (code !== '??' && was === undefined) unnamed.push(f);
+  }
+  return { mixed: mixed.sort(), unnamed: unnamed.sort() };
 }
 
 export function currentTree(ctx, item) {

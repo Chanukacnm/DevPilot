@@ -283,7 +283,7 @@ async function follow(ctx, provider, route, key) {
   const rec = ctx.state.prs[key]; const pr = await provider.getPullRequest(rec.id);
   if (pr.state === 'open') {
     const changed = record(ctx, key, pr); const notes = [];
-    if (pr.headSha && pr.headSha !== rec.head && rec.pushes) notes.push(['source', 'Someone pushed to the branch of the open pull request. DevPilot Flow leaves it as it is and checks the content again after the merge']);
+    if (pr.headSha && pr.headSha !== rec.head && pr.headSha !== rec.amending?.tip && rec.pushes) notes.push(['source', 'Someone pushed to the branch of the open pull request. DevPilot Flow leaves it as it is and checks the content again after the merge']);
     if (pr.review === 'changes_requested') notes.push(['changes', 'A reviewer asked for changes. Add a task for them. When it is verified, run: devpilot delivery amend ' + key]);
     if (pr.mergeable === false) notes.push(['conflict', `The pull request conflicts with ${route.target}. A person has to decide how to combine them`]);
     if (pr.checks === 'failed') notes.push(['checks', 'A required check of the pull request fails. Read its log, then add a task to correct it']);

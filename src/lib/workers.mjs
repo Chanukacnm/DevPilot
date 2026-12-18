@@ -9,7 +9,7 @@ import { PRIORITY, criticalPath, effectiveDeps, filesConflict, leaves } from './
 import { isVerified, move, readiness, satisfiesDependents } from './lifecycle.mjs';
 import { approvalCheck } from './approvals.mjs';
 import { UNCHECKED, addFinding, findingsOf, isBlocking, readyToVerify, recordReview, reviewScope, setFinding } from './review.mjs';
-import { openWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
+import { leftBehind, openWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { gitLock } from './commit.mjs';
 import { writePacket } from './packets.mjs';
 import { addBlocker } from './blockers.mjs';
@@ -121,14 +121,16 @@ function fill(ctx, d, { open, begin, skip = () => {} }) {
   }
 }
 
+export const GIT_BUSY = 'Git work is running (a commit or fetch), so its working copy is made in the next step';
 /** Fill the free capacity. Returns the agents to start. */
 export function dispatch(ctx) {
   // Making a working copy can take long in a large repository. It happens on a draft first, without holding the state lock.
-  const places = new Map(); const draft = ctx.state; let n = 0;
+  const places = new Map(); const draft = ctx.state; let n = 0; let busy = false;
   fill(ctx, draft, {
     open(item) {
       // Commits and tests in the background hold the Git lock for a while. This task then waits for the next step.
-      try { places.set(item.id, { fields: gitLock(ctx, () => openWorkspace(scoped({ ...ctx, state: draft }, item), item), { timeoutMs: 3_000 }) }); } catch (e) { if (e.code === 'LOCKED' && e.details?.lock !== 'State') return 'busy'; if (e.name !== 'DevPilotError' || ['LOCKED', 'FENCED', 'NOT_COORDINATOR'].includes(e.code)) throw e; places.set(item.id, { error: e }); return e.message; }
+      if (busy) { places.set(item.id, { busy: true }); return 'busy'; }
+      try { places.set(item.id, { fields: gitLock(ctx, () => openWorkspace(scoped({ ...ctx, state: draft }, item), item), { timeoutMs: 3_000 }) }); } catch (e) { if (e.code === 'LOCKED' && e.details?.lock !== 'State') { busy = true; places.set(item.id, { busy: true }); return 'busy'; } if (e.name !== 'DevPilotError' || ['LOCKED', 'FENCED', 'NOT_COORDINATOR'].includes(e.code)) throw e; places.set(item.id, { error: e }); return e.message; }
       Object.assign(item, places.get(item.id).fields); return null;
     },
     begin(item, role) { draft.workers[`draft-${++n}`] = { id: `draft-${n}`, role, item: item.id, workstream: item.workstream, status: 'reserved' }; },
@@ -139,7 +141,7 @@ export function dispatch(ctx) {
     fill(ctx, d, {
       skip: (item, why) => skipped.push({ item: item.id, why }),
       open(item) {
-        const p = places.get(item.id); if (!p) return 'its working copy is prepared in the next step';
+        const p = places.get(item.id); if (!p) return 'its working copy is prepared in the next step'; if (p.busy) return GIT_BUSY;
         if (p.error) { const b = addBlocker(ctx, d, emit, { item: item.id, kind: p.error.code === 'DIRTY_FILES' ? 'external' : 'technical', title: p.error.message, source: 'workspace' }); if (p.error.details?.files) b.dirty = p.error.details.files; return p.error.message; }
         Object.assign(item, p.fields); return null;
       },
@@ -208,9 +210,9 @@ export function launchFailed(ctx, toolUseId) {
   });
 }
 /** The first file or command of an agent names the working copy or packet of another ticket of the same type: then that one is its own. */
-export function settleAgent(ctx, agentId, text) {
+export function settleAgent(ctx, agentId, text, { packetOnly = false } = {}) {
   const d0 = ctx.state; const w = Object.values(d0.workers).find((x) => x.agentId === agentId && x.status === 'running'); if (!w || w.bound || w.untracked) return w ?? null;
-  const t = String(text).replace(/\\+/g, '/').toLowerCase(); const named = (x) => t.includes(`/packets/${x.id}.`.toLowerCase()) || (x.item && d0.items[x.item]?.workspace && `${t}/`.includes(`/${d0.items[x.item].workspace}/`.toLowerCase()));
+  const t = String(text).replace(/\\+/g, '/').toLowerCase(); const named = (x) => t.includes(`/packets/${x.id}.`.toLowerCase()) || (!packetOnly && x.item && d0.items[x.item]?.workspace && `${t}/`.includes(`/${d0.items[x.item].workspace}/`.toLowerCase()));
   const hits = activeWorkers(d0).filter((x) => x.agent === w.agent && x.toolUseId && !(x.bound && x !== w) && named(x)); if (hits.length !== 1) return w;
   ctx.store.transact((d) => { const x = d.workers[hits[0].id]; if (x && ACTIVE.has(x.status)) bind(ctx, d, x, agentId); });
   return Object.values(ctx.state.workers).find((x) => x.agentId === agentId && x.status === 'running') ?? null;
@@ -221,7 +223,7 @@ export function agentStarted(ctx, { agentId, agentType }) {
   return ctx.store.transact((d, emit) => {
     if (Object.values(d.workers).some((w) => w.agentId === agentId && ACTIVE.has(w.status))) return null;
     const bare = String(agentType ?? '').replace(/^devpilot:/, '');
-    const w = Object.values(d.workers).filter((x) => x.status === 'reserved' && x.toolUseId && !x.agentId && x.agent === bare).sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))[0];
+    const w = Object.values(d.workers).filter((x) => x.status === 'reserved' && (x.toolUseId || x.launches > 0) && !x.agentId && x.agent === bare).sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))[0];
     const at = nowIso(ctx.now());
     if (w) {
       Object.assign(w, { status: 'running', agentId, startedAt: at, lastSeen: at });
@@ -339,7 +341,7 @@ export function workerLost(ctx, agentId, why) {
 /** The files an agent says it changed, as paths inside its working folder. Only used to notice files that Git ignores. */
 function named(ctx, item, result) {
   const dir = taskDir(ctx, item);
-  return (result.files ?? []).map((f) => toPosix(path.relative(dir, path.resolve(dir, String(f))))).filter((f) => f && !f.startsWith('..') && !path.isAbsolute(f)).slice(0, 300);
+  return [...(result.files ?? []), ...(result.fixes ?? []).flatMap((x) => x.files ?? [])].map((f) => toPosix(path.relative(dir, path.resolve(dir, String(f))))).filter((f) => f && !f.startsWith('..') && !path.isAbsolute(f)).slice(0, 300);
 }
 
 function recordWork(ctx, d, emit, item, w, result) {
@@ -361,7 +363,7 @@ function recordWork(ctx, d, emit, item, w, result) {
     }
     if (result.status === 'partial') fail('PARTIAL', 'The work is only partly done. Finish it, or report it as blocked with the reason.');
     item.reported = named(ctx, item, result);
-    const snap = takeSnapshot(ctx, d, item, `built by ${w.id}`);
+    const snap = takeSnapshot(ctx, d, item, `built by ${w.id}`); noteLeftBehind(ctx, d, emit, item);
     acceptOutside(ctx, d, emit, item, snap);
     if (item.impl === 'assigned') move(item, 'impl', 'in_progress', '', at);
     move(item, 'impl', 'implemented', `${snap.files.length} file(s)`, at);
@@ -375,7 +377,7 @@ function recordWork(ctx, d, emit, item, w, result) {
   if (unknown.length) fail('INCOMPLETE_FIX', `Report on every open finding. Missing: ${unknown.map((f) => f.id).join(', ')}.`);
   const before = d.snapshots[item.snapshot];
   item.reported = uniq([...(item.reported ?? []), ...named(ctx, item, result)]).slice(-300);
-  const snap = takeSnapshot(ctx, d, item, `fixed by ${w.id}`);
+  const snap = takeSnapshot(ctx, d, item, `fixed by ${w.id}`); noteLeftBehind(ctx, d, emit, item);
   const changed = snap.tree !== before.tree;
   acceptOutside(ctx, d, emit, item, snap);
   const delta = changed ? ctx.git.changedBetween(before.commit, snap.commit) : [];
@@ -408,8 +410,14 @@ function acceptOutside(ctx, d, emit, item, snap) {
     return;
   }
   snap.outsideAccepted = true;
-  item.files = [...item.files, ...snap.outside];
+  item.files = uniq([...item.files, ...snap.outside]);
   emit('task.files-added', { item: item.id, summary: `${item.id} also changed ${snap.outside.slice(0, 5).join(', ')}. The reviewer will check why` });
+}
+
+function noteLeftBehind(ctx, d, emit, item) {
+  const { mixed, unnamed } = leftBehind(scoped({ ...ctx, state: d }, item), item); const open = new Set(findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED', 'DISPUTED'].includes(f.status)).map((f) => f.key));
+  for (const f of mixed) if (!open.has(`mixed:${f}`)) addFinding(ctx, d, emit, item, { key: `mixed:${f}`, severity: 'high', title: `${f} holds uncommitted changes of the user from before the task`, file: f, expected: 'The task commits only its own work', actual: 'The file mixes the user\'s earlier changes with this task\'s change, so it is not committed', correction: `Undo your change to ${f}, or do the work in another file. The user's draft stays as it is`, evidence: 'Content at the start of the task' });
+  for (const f of unnamed) if (!open.has(`unnamed:${f}`)) addFinding(ctx, d, emit, item, { key: `unnamed:${f}`, severity: 'high', title: `${f} changed while the task ran, but the result does not name it`, file: f, expected: 'Every file the change needs is named and committed', actual: 'It is left out of the commit, so the commit may not work without it', correction: `If your change needs ${f}, name it in "files" of your result. If you did not change it, say so: an independent reviewer checks`, evidence: 'git status of the project folder' });
 }
 
 export function escalate(ctx, d, emit, item, { reason, findings = [] }) {

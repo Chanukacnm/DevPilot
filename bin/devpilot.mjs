@@ -22,6 +22,7 @@ import { coverage, importSource } from '../src/lib/registry.mjs';
 import { syncTeam } from '../src/lib/team.mjs';
 import { scanRepository } from '../src/lib/identity.mjs';
 import { askToAcceptRisk, findingsOf, reviewsOf } from '../src/lib/review.mjs';
+import { GIT_BUSY } from '../src/lib/workers.mjs';
 import { writeDocuments } from '../src/lib/documents.mjs';
 import { exportProfile, loadProfile, shippedProfiles } from '../src/lib/profiles.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
@@ -42,7 +43,7 @@ const write = (s) => process.stdout.write(`${s}\n`);
 const print = (s) => write(redact(s));
 const json = (v) => write(JSON.stringify(redactDeep(v), null, 2));
 const show = (v, text) => (flags.json ? json(v) : print(text));
-const project = () => { const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot Flow yet. Run /devpilot:start or /devpilot:init.'); const ctx = createContext(root); if (!ctx.store.exists) fail('NOT_INITIALISED', 'This folder has settings but is not set up on this computer yet. Run /devpilot:start or /devpilot:init.'); if (foreignState(ctx)) fail('FOREIGN_STATE', FOREIGN); return ctx; };
+const project = (adopt = false) => { const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot Flow yet. Run /devpilot:start or /devpilot:init.'); const ctx = createContext(root); if (!ctx.store.exists) fail('NOT_INITIALISED', 'This folder has settings but is not set up on this computer yet. Run /devpilot:start or /devpilot:init.'); if (foreignState(ctx, { adopt })) fail('FOREIGN_STATE', FOREIGN); return ctx; };
 /** Active by itself only the first time. What the user turned off stays off until they turn it on. */
 const ensureActive = (ctx) => { const a = ctx.state.meta.activation; if (a?.status === 'INACTIVE') fail('INACTIVE', 'DevPilot Flow was turned off for this project. The user can turn it on with /devpilot:activate.'); if (a?.status !== 'ACTIVE') activate(ctx); };
 const need = (v, what) => v || fail('USAGE', `${what} is missing. See: devpilot help`);
@@ -61,7 +62,7 @@ function nextText(ctx, r) {
   if (r.approvals.length) out.push(`THE USER HAS TO ANSWER. Show this and how to answer, then do not ask again:\n${r.approvals.map((a) => `${a.id}: ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}\n  Answer: approve ${a.id}   or: reject ${a.id}`).join('\n')}`);
   if (r.blockers.length) out.push(`BLOCKERS (other work goes on):\n${r.blockers.map((b) => `${b.id}${b.item ? ` ${b.item}` : ''}: ${b.title}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}`).join('\n')}`);
   const p = progress(ctx);
-  if (!r.started.length && !r.runner) out.push(p.finished ? 'ALL APPROVED WORK IS FINISHED. Run "devpilot report" and tell the user the result.' : `Nothing to start now. Waiting for: ${waitingFor(ctx)}. You can end the turn: a finished agent or the runner wakes you.`);
+  if (!r.started.length && !r.runner) out.push(p.finished ? 'ALL APPROVED WORK IS FINISHED. Run "devpilot report" and tell the user the result.' : r.skipped?.some((s) => s.why === GIT_BUSY) ? 'Git work of DevPilot Flow is running (a commit or fetch), so the next agents start after it. You can end the turn: the runner or a finished agent wakes you.' : `Nothing to start now. Waiting for: ${waitingFor(ctx)}. You can end the turn: a finished agent or the runner wakes you.`);
   if (p.total) out.push(`Progress: ${p.verified} of ${p.total} tasks verified. Workers: ${r.capacity.active} of ${r.capacity.limit}.`);
   return out.join('\n\n');
 }
@@ -75,7 +76,7 @@ const commands = {
     claimCoordinator(ctx, {});
     show({ ...r, activation: a }, `${r.fresh ? 'Set up' : 'Already set up'}: ${r.config.project.name} (${r.config.project.type})\nFound: ${r.detected.codeFiles} code files${r.detected.stack.length ? `, ${r.detected.stack.join(', ')}` : ''}\nChecks: ${[...r.config.tests.discover.map((t) => t.pattern), ...r.config.tests.units.map((u) => u.id)].join(', ') || 'none yet'}\nMode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}${r.detected.requirements.length && !r.config.sources.requirements.length ? `\nPossible requirement documents: ${r.detected.requirements.join(', ')}. Import them with: devpilot import <file>` : ''}`);
   },
-  async next() { const ctx = project(); ensureActive(ctx); const r = await advance(ctx, { takeover: !!flags.takeover }); show({ ...r, started: r.started.map(({ id, agent, item: i, stage, model, prompt, cycle, mode }) => ({ id, agent: `devpilot:${agent}`, item: i, stage, model, prompt, cycle, mode })) }, nextText(ctx, r)); },
+  async next() { const ctx = project(true); ensureActive(ctx); const r = await advance(ctx, { takeover: !!flags.takeover }); show({ ...r, started: r.started.map(({ id, agent, item: i, stage, model, prompt, cycle, mode }) => ({ id, agent: `devpilot:${agent}`, item: i, stage, model, prompt, cycle, mode })) }, nextText(ctx, r)); },
   async run() { const ctx = project(); const stop = new AbortController(); process.on('SIGINT', () => stop.abort()); process.on('SIGTERM', () => stop.abort()); ctx.assertCoordinator(ctx.state); const why = await run(ctx, { signal: stop.signal, watch: !flags.once, log: print }); print(`Runner ended: ${why}. Run "devpilot next".`); },
   status() { const ctx = project(); show(overview(ctx), flags.wait ? waitingFor(ctx) : statusText(ctx)); },
   report() { const ctx = project(); const text = finalReport(ctx); writeDocuments(ctx); const f = path.join(ctx.root, '.devpilot', 'docs', 'REPORT.md'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, redact(text)); print(`${text}\nSaved as ${f}`); },
@@ -98,9 +99,9 @@ const commands = {
   stage() { const ctx = project(); claimCoordinator(ctx); need(words[0] === 'retry' || words[0] === 'accept', '"retry" or "accept"'); ctx.store.transact((d, emit) => retryStage(ctx, d, emit, { accept: words[0] === 'accept', guidance: str(flags.guidance) || words.slice(1).join(' ') })); print('Done. Run: devpilot next'); },
   async pause() { const ctx = project(); setRun(ctx, 'paused', words.join(' ')); print('Paused. Running agents finish their current step and their results are kept. Nothing new starts.'); },
   async stop() { const ctx = project(); setRun(ctx, 'stopped', words.join(' ')); if (ctx.config.team.enabled) { try { await syncTeam(ctx, { release: true }); } catch { /* the claims expire by themselves */ } } releaseCoordinator(ctx, 'stopped by the user'); print('Stopped. Everything is saved. /devpilot:resume continues from here.'); },
-  resume() { const ctx = project(); ensureActive(ctx); claimCoordinator(ctx, { takeover: !!flags.takeover }); setRun(ctx, 'running'); print(`${briefing(ctx, 'resume')}\n\nRun: devpilot next`); },
+  resume() { const ctx = project(true); ensureActive(ctx); claimCoordinator(ctx, { takeover: !!flags.takeover }); setRun(ctx, 'running'); print(`${briefing(ctx, 'resume')}\n\nRun: devpilot next`); },
   activate() { const ctx = project(); const a = activate(ctx, { disable: [...many(flags.disable), ...(words[0] === 'disable' ? words.slice(1) : [])] }); show(a, `Active. Mode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}`); },
-  deactivate() { const ctx = project(); const r = deactivate(ctx, { restore: !flags['keep-settings'] }); print(`DevPilot Flow is off for this project. All data is kept.${r.restored.length ? ` Restored: ${r.restored.join(', ')}. They load again in the next session.` : ''}${r.kept.length ? ` Left as they are, because someone changed them since: ${r.kept.join(', ')}.` : ''}`); },
+  deactivate() { const ctx = project(true); const r = deactivate(ctx, { restore: !flags['keep-settings'] }); print(`DevPilot Flow is off for this project. All data is kept.${r.restored.length ? ` Restored: ${r.restored.join(', ')}. They load again in the next session.` : ''}${r.kept.length ? ` Left as they are, because someone changed them since: ${r.kept.join(', ')}.` : ''}`); },
   plugins() { const ctx = project(); const r = inspectPlugins(ctx); show(r, r.plugins.map((p) => `${p.id}: ${p.enabled ? 'on' : 'off'} (${p.managed ? 'set by your organization' : p.scope}), ${p.relation}: ${p.basis}`).join('\n') || 'No other plugins are configured'); },
   restrict() { const ctx = project(); if (words[0] === 'clear') { unrestrict(ctx, need(words[1], 'An operation')); return print('Available again'); } restrict(ctx, { operation: words[0], evidence: str(flags.evidence) || words.slice(1).join(' ') }); return print('Recorded. Other work continues'); },
   blockers() { const ctx = project(); const l = openBlockers(ctx.state); show(l, l.map((b) => `${b.id} ${b.item ?? ''} [${b.kind}] ${b.title}${b.evidence ? `\n  Evidence: ${clip(b.evidence, 300)}` : ''}${b.options?.length ? `\n  Options: ${b.options.join(' | ')}` : ''}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}${b.affects?.length ? `\n  Also waiting: ${b.affects.join(', ')}` : ''}`).join('\n') || 'No blockers'); },

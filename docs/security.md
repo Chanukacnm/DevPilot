@@ -16,6 +16,7 @@
 | Files outside the project | Paths are resolved and must stay inside |
 | Other websites reading the dashboard | It listens on this computer only, has no controls, checks host and origin, and shows all data as text |
 | Generated skills or scripts | See [own skills and agents](capabilities.md) |
+| Approvals that came with a copied repository | Saved state belongs to the copy of the repository it was made in. State from a clone, an archive or another computer is ignored, with its approvals. State saved here by an earlier version is taken over once, by `devpilot next` or `/devpilot:resume`, when Git never carried it and the repository is older than the state |
 | Tampering with the saved state | Entries are chained by hash. `devpilot doctor` finds a changed journal and does not repair it silently. This shows mistakes and accidents. It does not stop someone who can write to your disk and recalculates everything |
 
 ## What leaves your machine

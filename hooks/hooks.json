@@ -33,7 +33,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Agent|Task|Edit|Write|MultiEdit|NotebookEdit|Read|Bash|PowerShell|AskUserQuestion|CronCreate|ScheduleWakeup|SendMessage|RemoteTrigger",
+        "matcher": "Agent|Task|Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|AskUserQuestion|CronCreate|ScheduleWakeup|SendMessage|RemoteTrigger",
         "hooks": [
           {
             "type": "command",

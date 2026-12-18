@@ -120,7 +120,7 @@ const SECRET_PATTERNS = [
   ['storage or bus key', /\b(?:AccountKey|SharedAccessKey|SharedAccessSignature)\s*=\s*[A-Za-z0-9+/%=]{20,}/gi],
   ['source-host token', /(?<![A-Za-z0-9])(?:[A-Za-z0-9]{76}AZDO[A-Za-z0-9]{4})(?![A-Za-z0-9])/g],
   // Personal access tokens of Azure DevOps (52 characters) and other tokens kept under a name that says so.
-  ['access token', /(?<![A-Za-z0-9])[A-Za-z0-9_.-]{0,40}(?:PAT|TOKEN|pat|token)["'`]?\s*(?::=|=>|[:=])\s*["'`]?(?<value>(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,})(?![A-Za-z0-9])/g],
+  ['access token', /(?<![A-Za-z0-9])[A-Za-z0-9_.-]{0,40}(?:[Pp][Aa][Tt]|[Tt][Oo][Kk][Ee][Nn])["'`]?\s*(?::=|=>|[:=])\s*["'`]?(?<value>(?!(?:test|dummy|fake|example|sample|mock))(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,})(?![A-Za-z0-9])/g],
   ['chat token', /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g],
   ['signed token', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
   ['credentials in a URL', /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@'"]+:[^\s/@'"]{3,}@/gi],

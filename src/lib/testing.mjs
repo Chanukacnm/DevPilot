@@ -243,7 +243,8 @@ const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch
 function outsideImports(ctx, item, graph, files) {
   if (!files.length) return [];
   const tracked = new Set(ctx.git.at(taskDir(ctx, item)).zlist(['ls-files', '-z']).map(toPosix)); const mine = new Set(files); const out = new Set();
-  for (const f of files) for (const x of graph.direct(f).deps) if (!tracked.has(x) && !mine.has(x) && !x.startsWith('.devpilot/')) out.add(x);
+  const others = (x) => Object.values(ctx.state.items).some((o) => o.id !== item.id && o.files?.length && matchesAny(x, o.files) && !['committed', 'merged'].includes(o.delivery));
+  for (const f of files) for (const x of graph.direct(f).imports) if (!tracked.has(x) && !mine.has(x) && !x.startsWith('.devpilot/') && item.before?.[x] === undefined && !others(x)) out.add(x);
   return [...out].sort();
 }
 

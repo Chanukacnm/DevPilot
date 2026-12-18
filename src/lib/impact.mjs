@@ -104,6 +104,12 @@ function templates(code) {
 const pathLike = (x) => /[/\\]|\.\w+$/.test(x) && x.length <= 240 && !/[\n<>|"':;=,!#&]/.test(x) && (!/\s/.test(x) || /\.\w+$/.test(x));
 const literal = (a) => /^(['"`])((?:(?!\1)[^\\$]|\\.)*)\1$/.exec(a)?.[2] ?? null;
 
+/** Runner settings as text with quoted names: <rootDir>, YAML values, list items and flow lists. */
+const unq = (x) => x.trim().replace(/^(['"])(.*)\1$/, '$2');
+const settingsText = (src) => src.replace(/<rootDir>\/?/g, './')
+  .replace(/^([ \t]*-?[ \t]*[\w-]+[ \t]*:[ \t]*)\[([^\]\n]*)\][ \t]*$/gm, (m, k, l) => `${k}${l.split(',').map((x) => `"${unq(x)}"`).join(', ')}`)
+  .replace(/^([ \t]*-?[ \t]*[\w-]+[ \t]*:[ \t]*)([^'"\s[{][^\n#]*)$/gm, '$1"$2"')
+  .replace(/^([ \t]*-[ \t]+)([^'"\s][^\n#:]*)$/gm, '$1"$2"');
 /** Names of files in strings: whole paths, paths put together from parts, and paths with a changing part as a pattern. */
 function fileNames(code, { python = false } = {}) {
   const names = new Set(); const patterns = new Set(); let everything = false;
@@ -111,7 +117,7 @@ function fileNames(code, { python = false } = {}) {
   // kind, and such names are mostly made for writing. They are left to the full run before delivery.
   const specific = (x) => x.split('/').some((s) => s && !/[*?]/.test(s) && !/^\.{1,2}$/.test(s)) || /^[^*?.][^*?]*[*?]/.test(x.split('/').at(-1));
   const add = (v) => { const x = v.replace(/\\\\/g, '/'); if (!/[*?]/.test(x)) names.add(x); else if (specific(x)) patterns.add(x); };
-  for (const m of code.matchAll(/(['"])((?:(?!\1)[^\\\n]|\\.){2,240})\1/g)) if (/[./\\]/.test(m[2]) && !/[<>|{}]/.test(m[2])) add(m[2]);
+  for (const m of code.matchAll(/(['"])((?:(?!\1)[^\\\n]|\\.){2,240})\1/g)) if (/[./\\]/.test(m[2]) && !/[<>|{}]/.test(m[2])) { add(m[2]); if (/\s/.test(m[2])) for (const w of m[2].split(/\s+/)) if (pathLike(w) && /\w/.test(w)) add(w); }
   if (!python) for (const x of templates(code)) if (pathLike(x) && /\w/.test(x)) add(x);
   if (python) for (const m of code.matchAll(/\b[fF](['"])((?:(?!\1)[^\\\n]|\\.){2,240})\1/g)) { const x = m[2].replace(/\{[^}]*\}/g, '*'); if (pathLike(x) && /\w/.test(x)) add(x); }
   // Names kept in a constant of the same file count like the text itself.
@@ -260,7 +266,8 @@ export class ImpactGraph {
       }
     }
     // Not found: a third-party package, covered by the dependency files, unless the project has something of that name.
-    const own = rest.length && roots.some((r) => this.files.has(path.posix.join(r, `${rest[0]}.py`)) || this.folders.has(path.posix.join(r, rest[0])));
+    // The first part is the project's own when some Python file of the project has that folder or module name.
+    const own = rest.length && this.pyNames.has(rest[0]);
     return !out.size && rest.length && (dots || own) ? 'unknown' : [...out];
   }
 
@@ -282,11 +289,11 @@ export class ImpactGraph {
   /** Files that `f` uses directly, and whether anything about it could not be worked out. */
   direct(f) {
     if (this.parsed.has(f)) return this.parsed.get(f);
-    const res = { deps: new Set(), uncertain: null };
+    const res = { deps: new Set(), imports: new Set(), uncertain: null };
     this.parsed.set(f, res);
     const isJs = JS.test(f); const isPy = PY.test(f);
     // Runner settings in JSON or YAML name setup files too. Of package.json only the sections of test runners count.
-    if (RUNNER.test(f) && !isJs) { let src = this.text(f) ?? ''; if (/(^|\/)package\.json$/.test(f)) { try { const j = JSON.parse(src); src = JSON.stringify(['jest', 'mocha', 'ava', 'vitest', 'c8', 'nyc'].map((k) => j[k] ?? null), null, 1); } catch { src = ''; } } const p = fileNames(src.replace(/^(\s*-?\s*[\w-]+\s*:\s*)([^'"\s][^\n#]*)$/gm, '$1"$2"')); for (const s of p.names) this.named(f, s).forEach((x) => res.deps.add(x)); return res; }
+    if (RUNNER.test(f) && !isJs) { let src = this.text(f) ?? ''; if (/(^|\/)package\.json$/.test(f)) { try { const j = JSON.parse(src); src = JSON.stringify(['jest', 'mocha', 'ava', 'vitest', 'c8', 'nyc'].map((k) => j[k] ?? null), null, 1); } catch { src = ''; } } const p = fileNames(settingsText(src)); for (const s of p.names) this.named(f, s).forEach((x) => res.deps.add(x)); return res; }
     if (OPAQUE.test(f)) res.uncertain = `what ${f} uses is not analysed`;
     const shell = SHELL.test(f);
     if (!isJs && !isPy && !shell && !MARKUP.test(f)) return res; // data files name nothing. Other languages are handled in closure()
@@ -299,14 +306,19 @@ export class ImpactGraph {
     for (const s of p.specs) {
       const r = isJs ? this.resolveJs(f, s) : this.resolvePy(f, s);
       if (r === 'unknown') res.uncertain ??= `${f} imports "${s}", which could not be found`;
-      else r.forEach((x) => res.deps.add(x));
+      else r.forEach((x) => { res.deps.add(x); res.imports.add(x); });
     }
     for (const s of p.imported ?? []) { const r = this.matching(f, path.posix.join(path.posix.dirname(f), s), { exact: true }); if (r?.length) r.forEach((x) => res.deps.add(x)); else res.uncertain ??= `${f} loads modules by a computed name`; }
     for (const s of p.names) this.named(f, s).forEach((x) => res.deps.add(x));
+    // "npm run cli" runs what package.json says, so the files of that script count.
+    for (const m of (isJs || isPy ? src : '').matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)/g)) for (const pkg of this.packagesAbove(f)) { let j = null; try { j = JSON.parse(this.text(pkg) ?? 'null'); } catch { /* not JSON */ } const cmd = j?.scripts?.[m[1]]; if (typeof cmd === 'string') for (const w of cmd.split(/\s+/)) if (pathLike(w) && /\w/.test(w)) this.named(pkg, w).forEach((x) => res.deps.add(x)); }
     for (const s of p.patterns) { const r = this.matching(f, s); if (r === null) res.uncertain ??= `${f} reads files by the pattern "${s}"`; else r.forEach((x) => res.deps.add(x)); }
     if (isPy) { let d = path.posix.dirname(f); for (;;) { const c = path.posix.join(d, 'conftest.py'); if (this.files.has(c) && c !== f) res.deps.add(c); if (d === '.') break; d = path.posix.dirname(d); } }
     return res;
   }
+
+  /** package.json files in the folders above a file, nearest first. */
+  packagesAbove(f) { const out = []; let d = path.posix.dirname(f); for (;;) { const p = d === '.' ? 'package.json' : `${d}/package.json`; if (this.files.has(p)) out.push(p); if (d === '.') break; d = path.posix.dirname(d); } return out; }
 
   /** The project's own packages that a package needs, also indirectly. */
   localNeeds(dir, seen = new Set()) {
