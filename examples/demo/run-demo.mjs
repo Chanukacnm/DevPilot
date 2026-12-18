@@ -101,6 +101,7 @@ const DEMOS = {
     await drive(ctx, { builder(a) { look(); if (a.item.id === 'T2' && !blocked) { blocked = true; return { status: 'blocked', summary: 'The exchange-rate service needs a key that the project does not have', blockers: ['The exchange-rate service needs an access key that the project does not have'] }; } return defaults.builder(a); }, reviewer(a) { look(); return defaults.reviewer(a); } });
     const b = openBlockers(ctx.state).find((x) => x.item === 'T2'); assert.ok(b, 'T2 is blocked'); assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.equal(ctx.state.items.T3.delivery, 'committed');
     say(`A real blocker: ${b.id}, ${b.title}. The other tasks went on and are committed`);
+    assert.ok(seen.workers > 1 && /T1|T2|T3/.test(status), 'a status was taken while several agents worked');
     say(`Status while agents worked (${seen.workers} at once, review cycles ${[...seen.cycles].sort().join(', ')} seen):`); for (const l of status.split('\n').slice(0, 6)) say(`  ${l}`);
     const q = ctx.store.transact((d, emit) => { const x = addDecision(ctx, d, emit, { question: 'How does T2 get exchange rates until the key arrives?', options: ['Use fixed sample rates for now', 'Wait for the key'], recommended: 'Use fixed sample rates for now', reason: 'The rest of the work can be checked, and the real service is added as its own task', items: ['T2'] }); d.blockers[b.id].decision = x.id; return x; });
     say(`Recommended to the user: ${q.recommended}. ${q.reason}`); approveAll(ctx); say(`The user approves ${q.approval}`);

@@ -17,7 +17,7 @@ It runs on your machine, stores its data in your project and has no dependencies
 
 ## Requirements
 
-- Claude Code in the terminal or VS Code (tested with 2.1.223)
+- Claude Code in the terminal or VS Code (tested with 2.1.223 in the terminal and 2.1.351, the version VS Code ships)
 - Node.js 20.11 or later
 - Git 2.40 or later
 

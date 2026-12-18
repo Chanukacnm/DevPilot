@@ -158,7 +158,9 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
     const a = f.status === 'WITHDRAWN' && item.acceptance.find((x) => x.id === f.requirement); if (a && !answered.has(a.id)) Object.assign(a, { result: 'MET', evidence: v.evidence, cycle: scope.cycle });
     f.verification = { cycle: scope.cycle, result: v.result, evidence: v.evidence, worker: worker.id };
   }
-  const created = result.findings.map(({ supersedes, ...f }) => addFinding(ctx, d, emit, item, { ...f, cycle: scope.cycle, worker: worker.id }));
+  // A finding of a cycle about security, or of the security reviewer, is a security finding whatever its title says.
+  const dimension = worker.agent === 'security-reviewer' || /security/.test(scope.focus ?? '') ? 'security' : null;
+  const created = result.findings.map(({ supersedes, ...f }) => addFinding(ctx, d, emit, item, { ...f, ...(dimension && !f.dimension ? { dimension } : {}), cycle: scope.cycle, worker: worker.id }));
   // Before the criteria are counted, so a criterion that only the replaced finding covered is not left without one.
   for (const [id, i] of replaced) if (d.findings[id] !== created[i]) supersede(ctx, d, emit, d.findings[id], created[i]);
   for (const a of item.acceptance) {

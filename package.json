@@ -1,6 +1,6 @@
 {
   "name": "devpilot-flow",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "DevPilot Flow: a Claude Code plugin that takes a project from idea or existing code to reviewed, tested and delivered changes.",
   "type": "module",

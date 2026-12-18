@@ -120,6 +120,16 @@ test('a session whose agents work or whose process runs keeps the project, howev
   assert.equal(claimCoordinator(second, { takeover: true }).session, 'session-2', 'only the user takes over');
 });
 
+test('a process number that another program got after a crash does not keep the project', async (t) => {
+  const { root, ctx } = makeProject(t); keepEnv(t, 'CLAUDE_PID'); start(ctx, [task('T1')]); const other = living(t);
+  process.env.CLAUDE_PID = String(other.pid); const mine = createContext(root, { session: 'session-9' }); claimCoordinator(mine, { takeover: true });
+  const c = mine.state.meta.coordinator; assert.equal(c.pid, other.pid); assert.ok(c.start, 'the start time of the process is kept');
+  delete process.env.CLAUDE_PID; const second = createContext(root, { session: 'session-2' });
+  assert.throws(() => claimCoordinator(second), /Another Claude Code session/, 'its process still runs');
+  mine.store.transact((d) => { d.meta.coordinator.start = 'an earlier process'; });
+  assert.equal(claimCoordinator(createContext(root, { session: 'session-2' })).session, 'session-2', 'a crashed session loses the project at once');
+});
+
 test('a background process whose process lives is not replaced, also when its heartbeat is late, and one that was replaced ends', async (t) => {
   const { ctx } = makeProject(t); start(ctx, [task('T1')]); launch(ctx, (await advance(ctx)).started[0]); const other = living(t);
   const record = (age) => ctx.store.transact((d) => { d.meta.runner = { pid: other.pid, host: hostId(), id: 'other', fence: d.meta.coordinator.fence, at: nowIso(Date.now() - age), since: nowIso(Date.now() - age) }; });

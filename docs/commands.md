@@ -15,6 +15,7 @@
 | `/devpilot:blockers` | What is stuck and how to solve it |
 | `/devpilot:delivery` | Pull requests |
 | `/devpilot:capabilities` | Skills, agents and scripts made for this project |
+| `/devpilot:prototype [idea]` | A clickable prototype with made-up data, to show an idea before it is built |
 | `/devpilot:configure [setting] [value]` | Change settings |
 | `/devpilot:pause`, `/devpilot:stop`, `/devpilot:resume` | Control the work |
 | `/devpilot:activate`, `/devpilot:deactivate` | Turn the plugin on or off for this project |
@@ -39,7 +40,6 @@ A few commands are kept out of the chat list so that it stays short. What they w
 | urgent | `devpilot urgent T7` moves a task and what it needs to the front |
 | checkpoint | `devpilot checkpoint` checks the saved state and records a safe point |
 | architect | The architecture is planned and reviewed as part of `/devpilot:start` for a new project, and changed with `/devpilot:plan` |
-| prototype | `/devpilot:prototype` |
 
 ## On the command line
 

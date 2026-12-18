@@ -1,5 +1,17 @@
 # Changes
 
+## 0.2.1
+
+Corrections from the second audit of the requirements:
+
+- A high finding of a review about security, or of the security reviewer, is told at once, whatever its title says. Reviewers are asked for a category for each finding.
+- Coordinator lease: the start time of the Claude Code process is kept with the lease. When a crashed session's process number goes to another program, the lease is no longer held, and another session can take over without being told to.
+- Hybrid projects: the stack and architecture stages keep every layer that exists and design only the missing ones.
+- Azure DevOps: the author's own vote on a pull request no longer counts as an approval.
+- `docs/updating.md`: going back also works with `claude plugin update`, as seen with Claude Code 2.1.351. `docs/verification-status.md` says which capabilities were seen in a native run, including a generated skill and agent found by a new session.
+- `/devpilot:prototype` is listed with the chat commands. The README names the Claude Code versions it was tested with.
+- Demo F checks that a status was taken while several agents worked.
+
 ## 0.2.0
 
 Corrections and additions from the final acceptance audit:
@@ -33,9 +45,6 @@ Corrections and additions from the final acceptance audit:
 - Background process: it counts as running while its process exists, even when a long Git call holds up its heartbeat, and one that was replaced ends itself.
 - Coordinator lease: a session whose Claude Code process runs, or whose agents are working, keeps the lease; another session takes over only when you choose it.
 - Planning stages respect the worker limit, external workers and the team's share included.
-- Hybrid projects: the stack and architecture stages keep every layer that exists and design only the missing ones.
-- `docs/updating.md`: going back also works with `claude plugin update`.
-- Azure DevOps: the author's own vote on a pull request no longer counts as an approval.
 
 ## 0.1.0
 

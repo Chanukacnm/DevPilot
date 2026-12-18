@@ -356,6 +356,20 @@ test('a later review can replace a finding: it is superseded, names its replacem
   await bad({ severity: 'low' }, /must block it too/);
 });
 
+test('a high finding of a security review is told at once, even when its title does not say security', async (t) => {
+  let n = 0; const fixer = (a) => { write(a.dir, 'src/t1.mjs', `export const t1 = () => 't1'; // fix ${++n}\n`); return defaults.fixer(a); };
+  const told = {}; let packet = '', root = ''; const reviewer = (a) => { if (a.w.cycle === 1) packet = read(root, a.w.packet); const r = defaults.reviewer(a); if (a.w.cycle === 1 || a.w.cycle === 3) { r.verdict = 'changes_requested'; r.findings = [finding({ title: `Wrong value in cycle ${a.w.cycle}`, requirement: '' })]; } return r; };
+  const p = makeProject(t); const { ctx } = p; root = p.root; start(ctx, [task('T1')]);
+  await drive(ctx, { reviewer, fixer }, { onRound: () => { for (const x of notices(ctx)) told[x.key] = x.text; } });
+  const all = findingsOf(ctx.state, ctx.state.items.T1); const first = all.find((f) => f.cycle === 1); const sec = all.find((f) => f.cycle === 3);
+  assert.ok(first && sec, JSON.stringify(all.map((f) => [f.id, f.cycle])));
+  assert.equal(reviewsOf(ctx.state, ctx.state.items.T1).find((r) => r.cycle === 3).focus, 'security, privacy and permissions');
+  assert.equal(sec.dimension, 'security'); assert.equal(first.dimension, undefined);
+  assert.match(told[`finding:${sec.id}`] ?? '', /High security finding in T1: Wrong value in cycle 3/);
+  assert.equal(told[`finding:${first.id}`], undefined, 'a high finding about something else waits for the status');
+  assert.match(packet, /"category": "security \| correctness/);
+});
+
 test('each evidence record names the acceptance criteria and the findings it was for', async (t) => {
   const { finalReport } = await import('../src/lib/report.mjs');
   const { ctx } = makeProject(t); start(ctx, [task('T1', { acceptance: ['returns its name', 'is tested'] })]);

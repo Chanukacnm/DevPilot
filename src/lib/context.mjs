@@ -3,6 +3,7 @@
 // One Claude Code session coordinates a project at a time. It holds a lease that it renews by working. Every new holder
 // gets a higher fencing number, and work started under an older number is refused, so a session that wakes up late
 // cannot overwrite what its successor did.
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -53,14 +54,37 @@ export const FOREIGN = 'The saved state in .devpilot did not come from this copy
 export const hostId = () => sha256(os.hostname()).slice(0, 12);
 /** The Claude Code process this command belongs to, when it says so. */
 function claudeProcess() { const pid = Number(process.env.CLAUDE_PID); return Number.isInteger(pid) && pid > 0 ? { pid, host: hostId() } : {}; }
+const starts = new Map();
+/**
+ * When a process started, as the system gives it, or null where that cannot be read. After a crash its number may go to
+ * another program; the start time tells the two apart. Read once for each process number.
+ */
+export function processStart(pid) {
+  if (starts.has(pid)) return starts.get(pid);
+  const run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', windowsHide: true, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
+  let v = null;
+  try {
+    if (process.platform === 'linux') v = fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop().split(' ')[19] ?? null;
+    else if (process.platform !== 'win32') v = run('ps', ['-o', 'lstart=', '-p', String(pid)]).trim() || null;
+    else {
+      try { v = run('wmic', ['process', 'where', `processid=${pid}`, 'get', 'CreationDate', '/value']).match(/CreationDate=(\S+)/)?.[1] ?? null; }
+      catch { v = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc()`]).trim() || null; }
+    }
+  } catch { v = null; }
+  starts.set(pid, v); return v;
+}
 /** Whether the coordinator's process still runs: true or false on the computer it ran on, null where it cannot be seen. */
 function processRuns(c) {
   if (!c.pid || c.host !== hostId()) return null;
-  try { process.kill(c.pid, 0); return true; } catch (e) { return e.code === 'ESRCH' ? false : e.code === 'EPERM' ? true : null; }
+  try { process.kill(c.pid, 0); } catch (e) { return e.code === 'ESRCH' ? false : e.code === 'EPERM' ? true : null; }
+  // The number runs, but a process that started at another time is not the coordinator's.
+  if (c.start) { const now = processStart(c.pid); if (now && now !== c.start) return false; }
+  return true;
 }
 /**
  * A session whose process runs keeps the lease however long it has been quiet: its agents may work for a long time, and
- * taking over would interrupt them. A crashed one loses it at once. Only where the process cannot be seen does it expire.
+ * taking over would interrupt them. A crashed one loses it at once, also when a later program got its process number.
+ * Only where the process cannot be seen does it expire.
  */
 export const leaseHeld = (ctx, d) => { const c = d.meta.coordinator; if (!c || c.released) return false; const runs = processRuns(c); return runs ?? Date.parse(c.expires) > ctx.now(); };
 /** Agents of the coordinating session at work show that it is still there, so they renew its lease too. */
@@ -85,11 +109,12 @@ export function continueSession(ctx) {
 /** Become the coordinator, or renew. Taking over a live lease needs the user's explicit choice. */
 export function claimCoordinator(ctx, { takeover = false } = {}) {
   continueSession(ctx);
+  const me = claudeProcess(); if (me.pid) me.start = processStart(me.pid);
   return ctx.store.transact((d, emit) => {
     const c = d.meta.coordinator;
     if (c && c.session === ctx.session && !c.released) { ctx.fence ??= c.fence; ctx.assertCoordinator(d); return c; }
     if (leaseHeld(ctx, d) && !takeover) fail('COORDINATED_ELSEWHERE', `Another Claude Code session is coordinating this project (last active ${c.renewedAt}). Use that session, or take over with /devpilot:resume takeover.`);
-    const next = { ...claudeProcess(), session: ctx.session, fence: (c?.fence ?? 0) + 1, since: nowIso(ctx.now()), renewedAt: nowIso(ctx.now()), expires: nowIso(ctx.now() + ctx.config.continuation.leaseMinutes * 60_000), previous: c?.session ?? null };
+    const next = { ...me, session: ctx.session, fence: (c?.fence ?? 0) + 1, since: nowIso(ctx.now()), renewedAt: nowIso(ctx.now()), expires: nowIso(ctx.now() + ctx.config.continuation.leaseMinutes * 60_000), previous: c?.session ?? null };
     d.meta.coordinator = next; ctx.fence = next.fence;
     interruptSession(ctx, d, emit, { keep: ctx.session });
     // Tickets of this session that were not started yet carry the old number, so they are handed out again.

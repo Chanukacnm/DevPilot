@@ -125,7 +125,7 @@ test('a worker that has been silent too long is shown as having no recent activi
   assert.match(statusText(ctx, { plain: true }), /no recent activity/);
 });
 
-test('a prototype is shown as one, holds made-up data only and never counts as work', async (t) => {
+test('the prototype skill asks for a page marked as a prototype with made-up data only, and a prototype never counts as work', async (t) => {
   const skill = fs.readFileSync(path.join(import.meta.dirname, '..', 'skills', 'prototype', 'SKILL.md'), 'utf8');
   assert.match(skill, /Prototype with made-up data\. Nothing here is saved\./); assert.match(skill, /never part of the product, does not count as progress/); assert.match(skill, /\.devpilot\/docs\/prototype\/index\.html/); assert.match(skill, /ask for no password/);
   const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const { progress } = await import('../src/lib/report.mjs'); const before = progress(ctx);
