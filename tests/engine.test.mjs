@@ -191,7 +191,8 @@ test('a commit by the user counts for a task only when it is exactly the reviewe
     const ask = () => Object.values(ctx.state.approvals).find((x) => x.kind === 'commit-task'); assert.equal(ask()?.status, 'pending'); const snap = ctx.state.snapshots[ctx.state.items.T1.snapshot];
     git(root, 'checkout', snap.commit, '--', ...snap.files); if (extra) write(root, 'other.txt', 'x'); git(root, 'add', ...snap.files, ...(extra ? ['other.txt'] : [])); git(root, 'commit', '-q', '-m', 'mine');
     await advance(ctx);
-    if (extra) { assert.equal(ctx.state.items.T1.delivery, 'none'); assert.equal(ask().status, 'pending'); } else { assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.equal(ctx.state.items.T1.commit, git(root, 'rev-parse', 'HEAD')); assert.equal(ask().status, 'superseded'); }
+    if (extra) { assert.equal(ctx.state.items.T1.delivery, 'none'); assert.equal(ask().status, 'pending'); } else { assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.equal(ctx.state.items.T1.commit, git(root, 'rev-parse', 'HEAD')); assert.equal(ask().status, 'superseded');
+      await advance(ctx); const sha = ctx.state.items.T1.commit; assert.ok(!Object.values(ctx.state.approvals).some((x) => x.kind === 'commit' && x.decision === sha && x.status === 'pending'), 'the adopted commit is not asked about again'); assert.equal(ctx.state.commits[sha].status, 'verified'); }
   }
 });
 

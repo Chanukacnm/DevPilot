@@ -133,7 +133,17 @@ test('an extension that stopped after its push goes on with the commits already 
   ctx.store.transact = (fn) => { if (once && /r\.amending = null/.test(String(fn))) { once = false; throw new Error('stopped'); } return transact(fn); };
   await assert.rejects(amendNow(ctx, rec().key, ['T2']), /stopped/); ctx.store.transact = transact;
   const pushed = git(root, 'ls-remote', 'origin', rec().branch).split('\t')[0]; assert.equal(rec().head, before); assert.equal(rec().amending.tip, pushed);
+  const seen = ctx.store.readJournal().entries.length; later(); const r = await deliverOnce(ctx); assert.ok(r.routes.some((x) => x.route === 'main' && !x.error), JSON.stringify(r)); assert.doesNotMatch(JSON.stringify(ctx.store.readJournal().entries.slice(seen)), /Someone pushed/, 'the own pushed extension is not taken for a stranger');
   await amendNow(ctx, rec().key, ['T2']); assert.equal(rec().head, pushed, 'no second, different push'); assert.deepEqual(rec().items, ['T1', 'T2']); assert.equal(rec().amending, null);
+});
+
+test('a commit of the user that is exactly a task is delivered, not asked about as an unknown commit', async (t) => {
+  const { root, ctx } = setup(t, { more: { commits: { auto: false } } }); start(ctx, [task('T1')]); await drive(ctx);
+  const snap = ctx.state.snapshots[ctx.state.items.T1.snapshot]; git(root, 'checkout', snap.commit, '--', ...snap.files); git(root, 'add', ...snap.files); git(root, 'commit', '-q', '-m', 'mine'); const sha = git(root, 'rev-parse', 'HEAD');
+  await drive(ctx); await drive(ctx);
+  assert.equal(ctx.state.items.T1.commit, sha); assert.notEqual(ctx.state.commits[sha].status, 'excluded');
+  assert.ok(!Object.values(ctx.state.approvals).some((a) => a.kind === 'commit' && a.decision === sha && a.status === 'pending'), JSON.stringify(ctx.state.approvals));
+  assert.ok(prs(ctx).some((r) => r.commits.includes(sha)), 'it goes into a pull request');
 });
 
 void defaults;
