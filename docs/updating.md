@@ -2,7 +2,7 @@
 
 ## Install from a release file
 
-1. Compare the checksum with the one you were given. PowerShell: `Get-FileHash devpilot-flow-0.2.1.zip`. macOS and Linux: `shasum -a 256 devpilot-flow-0.2.1.zip`.
+1. Compare the checksum with the one you were given. PowerShell: `Get-FileHash devpilot-flow-0.2.2.zip`. macOS and Linux: `shasum -a 256 devpilot-flow-0.2.2.zip`.
 2. Unpack it into a folder that stays, for example `devpilot-flow`.
 3. In Claude Code: `/plugin marketplace add <folder>`, then `/plugin install devpilot@devpilot-local`.
 4. Start a new session and run `/devpilot:doctor`.

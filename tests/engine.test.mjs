@@ -302,7 +302,7 @@ test('when one of two tasks that use each other is refused at its commit, the ot
   assert.doesNotMatch(git(root, 'ls-tree', '--name-only', '-r', 'HEAD'), /src\/t[12]\.mjs/);
 });
 
-test('two tasks that use each other are committed together or not at all, so a broken half is never committed', async (t) => {
+test('two tasks that use each other wait for each other, so a half that would break is not committed first', async (t) => {
   const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' } } }); start(ctx, [task('T1'), task('T2')]);
   const spec = (n) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { ${n} } from '../src/${n}.mjs';\ntest('${n}', () => assert.ok(${n}()));\n`;
   const mark = (id, ...files) => ctx.store.transact((d) => { d.items[id].edited = [...new Set([...(d.items[id].edited ?? []), ...files])]; });

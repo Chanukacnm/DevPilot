@@ -1,5 +1,11 @@
 # Changes
 
+## 0.2.2
+
+From the third audit of the requirements:
+
+- A commit made on the branch outside DevPilot Flow, and a branch whose history was changed outside it (delivery is then on hold), are told to you as notices. Before, they were only told when delivery was turned on.
+
 ## 0.2.1
 
 Corrections from the second audit of the requirements:

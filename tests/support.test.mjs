@@ -107,6 +107,15 @@ test('notices are given once for each channel, and nothing in them can run', asy
   write(root, '.devpilot/config.json', JSON.stringify({ ...JSON.parse(read(root, '.devpilot/config.json')), notifications: { enabled: false } })); ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, { title: 'Later' })); assert.deepEqual(takeNotices(createContext(root, { session: 'session-1' }), 'chat'), []);
 });
 
+test('a commit made outside DevPilot Flow and a branch whose history was changed are told to the user', async (t) => {
+  const { notices } = await import('../src/lib/notify.mjs'); const { root, ctx } = makeProject(t); start(ctx, [task('T1')], { approve: false }); await advance(ctx);
+  write(root, 'notes.txt', 'mine\n'); git(root, 'add', 'notes.txt'); git(root, 'commit', '-q', '-m', 'My own notes'); await advance(ctx);
+  const sha = git(root, 'rev-parse', 'HEAD').trim(); const told = notices(ctx);
+  assert.match(told.find((n) => n.key === `unexpected:${sha}`)?.text ?? '', /\("My own notes"\) was not made by DevPilot Flow/);
+  git(root, 'reset', '-q', '--hard', 'HEAD~1'); write(root, 'other.txt', 'x\n'); git(root, 'add', 'other.txt'); git(root, 'commit', '-q', '-m', 'Another history'); await advance(ctx);
+  assert.ok(ctx.state.meta.branch.hold, 'delivery is on hold'); assert.match(notices(ctx).find((n) => n.key.startsWith('hold:'))?.text ?? '', /Delivery is on hold: The branch history was changed outside DevPilot Flow/);
+});
+
 test('a profile brings settings, rules, a stack and deferred scope, and never an approval', async (t) => {
   const { loadProfile, shippedProfiles, exportProfile } = await import('../src/lib/profiles.mjs'); const { initProject, nextStage } = await import('../src/lib/bootstrap.mjs'); const { advance } = await import('../src/lib/engine.mjs'); const { activate } = await import('../src/lib/activation.mjs'); const { normaliseConfig } = await import('../src/lib/config.mjs');
   assert.ok(shippedProfiles().includes('web-app')); const p = loadProfile('web-app'); const root = tempDir(t); initProject(root, { idea: 'A list of plants', profile: p }); const ctx = createContext(root, { session: 'session-1' }); const d = ctx.state;
