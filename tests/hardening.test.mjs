@@ -300,11 +300,21 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
     'bash <<EOF\nclaude\nEOF', 'bash <<< claude', 'echo claude |& sh', 'echo claude | (sh)', 'echo claude | { sh; }', 'echo claude | \\\nsh', 'echo "claude x" | bash /dev/stdin',
     'powershell -WindowStyle Hidden claude "approve A-1"', 'powershell -ExecutionPolicy Bypass claude x', 'echo "claude x" | bash -o pipefail', '& "$env:USERPROFILE\\My Tools\\claude.exe" "approve A-1"',
     'git bisect run claude x', 'yarn workspace app claude', 'claude mcp add s -- claude -p x']) assert.equal(startsSession(c), true, c);
+  // Fourth review: backticks in single quotes, escaped ones and those in quoted here-documents run nothing; in double quotes,
+  // unquoted here-documents and as $( ) they do (PowerShell also runs "\$( )").
+  for (const c of ['git commit -m "$(cat <<\'EOF\'\nThe `claude` command is refused while DevPilot runs.\nEOF\n)"', 'gh pr create --body "$(cat <<\'EOF\'\n- Run `claude` from the repo root\nEOF\n)"',
+    "cat > README.md <<'EOF'\nInstall `claude` first\nEOF", "git commit -m 'Use `claude` in docs'", 'git commit -m "Mention \\`claude\\` in docs"', "echo 'x $(claude) y'"]) assert.equal(startsSession(c), false, c);
+  for (const c of ['echo "`claude`"', 'x=`claude`', 'cat <<EOF\n`claude`\nEOF', 'cat <<EOF\n$(claude)\nEOF', 'git commit -m "Use `claude` in docs"', 'git commit -m "$(cat <<EOF\n`claude`\nEOF\n)"',
+    'echo "\\$(claude \'approve A-1\')"', 'powershell -c "echo \\$(claude x)"']) assert.equal(startsSession(c), true, c);
   // The check stays fast on long and deeply nested commands, far below the hook's time limit; past its limits it refuses.
   const t0 = performance.now();
-  for (const c of ['sh -c '.repeat(300) + 'x; claude -p hi', 'saps '.repeat(2000) + 'claude', `echo ${'a '.repeat(50000)}| claude plugin list`, `echo ${'claude '.repeat(3000)}| bash`, `echo claude -${'p'.repeat(100000)}x; claude "approve A-1"`, `echo ${'claude '.repeat(30000)}; claude "approve A-1"`, `echo ${'$('.repeat(50000)}x; claude "approve A-1"`, `echo ${'$(echo '.repeat(12000)}x${')'.repeat(12000)}; claude "approve A-1"`, `echo claude\n${'cat <<A'.repeat(12000)}\nclaude "approve A-1"`]) startsSession(c);
+  for (const c of ['sh -c '.repeat(300) + 'x; claude -p hi', 'saps '.repeat(2000) + 'claude', `echo ${'a '.repeat(50000)}| claude plugin list`, `echo ${'claude '.repeat(3000)}| bash`, `echo claude -${'p'.repeat(100000)}x; claude "approve A-1"`, `echo ${'claude '.repeat(30000)}; claude "approve A-1"`, `echo ${'$('.repeat(50000)}x; claude "approve A-1"`, `echo ${'$(echo '.repeat(12000)}x${')'.repeat(12000)}; claude "approve A-1"`, `echo claude\n${'cat <<A'.repeat(12000)}\nclaude "approve A-1"`,
+    Array.from({ length: 20000 }, (_, i) => `cat <<D${i}`).join('\n') + '\nclaude "approve A-1"', Array.from({ length: 20000 }, (_, i) => `<<D${i}`).join(' ') + '\n' + 'x\n'.repeat(20000) + 'claude "approve A-1"', '$(cat <<A\n'.repeat(20000) + 'claude\nA\n' + ')'.repeat(20000)]) startsSession(c);
   assert.ok(performance.now() - t0 < 5000, 'the session check took too long');
   assert.equal(startsSession('sh -c '.repeat(300) + 'x; claude -p hi'), true);
+  // A long ordinary file written with a here-document is allowed; past 256 KB a command that names Claude Code is refused.
+  assert.equal(startsSession("cat > data.txt <<'EOF'\n" + 'claude is a word in this line, nothing runs here.\n'.repeat(4000) + 'EOF'), false);
+  assert.equal(startsSession('echo x\n'.repeat(40000) + 'claude --version'), true);
 });
 
 test('hooks: another session cannot answer while one coordinates, and nobody starts a hidden session', async (t) => {

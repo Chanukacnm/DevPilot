@@ -72,16 +72,23 @@ function textSession(text) {
   }
   return false;
 }
-/** What runs inside $( ) and backticks, also within double quotes, outermost only, and whether it stands where a command runs. */
-function inner(text) {
-  const s = String(text); const out = []; let d = 0; let st = 0;
+/**
+ * What runs inside $( ) and backticks, outermost only, and whether it stands where a command runs. As in the shell, they
+ * count outside quotes and within double quotes, not within single quotes or when escaped. Without ticks, only $( ) counts.
+ */
+function inner(text, ticks = true) {
+  const s = String(text); const out = []; let d = 0; let st = 0; let q = null; let tick = -1;
   const atCommand = (i) => { let p = i - 1; while (p >= 0 && /[\s"']/.test(s[p])) p--; return p < 0 || /[;&|\n({]/.test(s[p]); };
   for (let i = 0; i < s.length; i++) {
-    if (d === 0) { if (s[i] === '$' && s[i + 1] === '(') { d = 1; st = i; i++; } continue; }
-    if (s[i] === '(') d++; else if (s[i] === ')' && --d === 0) out.push({ text: s.slice(st + 2, i), command: atCommand(st) });
+    const c = s[i];
+    if (d > 0) { if (c === '(') d++; else if (c === ')' && --d === 0) out.push({ text: s.slice(st + 2, i), command: atCommand(st) }); continue; }
+    if (q === "'") { if (c === "'") q = null; continue; }
+    if (c === '\\') { i++; continue; }
+    if (tick >= 0) { if (c === '`') { out.push({ text: s.slice(tick + 1, i), command: atCommand(tick) }); tick = -1; } continue; }
+    if (c === "'" && q === null) q = "'"; else if (c === '"') q = q === '"' ? null : '"'; else if (c === '$' && s[i + 1] === '(') { d = 1; st = i; i++; } else if (c === '`' && ticks) tick = i;
   }
   if (d > 0) out.push({ text: s.slice(st + 2), command: atCommand(st) });
-  for (const m of s.matchAll(/`([^`]*)`/g)) out.push({ text: m[1], command: atCommand(m.index) });
+  if (tick >= 0) out.push({ text: s.slice(tick + 1), command: atCommand(tick) });
   return out;
 }
 /** What a command substitution prints, when it only prints text: cat of a here-document, echo, printf. */
@@ -95,7 +102,11 @@ function printed(sub) {
  * reads it. Only a << outside quotes and comments counts, and only when its end line exists; otherwise nothing is taken out.
  */
 function heredocs(text) {
-  const s = String(text); const bodies = []; const failed = new Set(); let out = ''; let from = 0; let q = null;
+  const s = String(text); const bodies = []; const quotes = []; const spans = []; let out = ''; let from = 0; let q = null; let index = null;
+  // Each line's start, by its text (and by its text without leading tabs, for <<-), built once: finding an end line is quick.
+  const lines = () => { if (index) return index; index = [new Map(), new Map()]; for (let p = 0; ;) { const e = s.indexOf('\n', p); const line = s.slice(p, e < 0 ? s.length : e).replace(/[ \t]+$/, '');
+    for (const [k, key] of [[0, line], [1, line.replace(/^\t+/, '')]]) { if (!index[k].has(key)) index[k].set(key, []); index[k].get(key).push(p); } if (e < 0) break; p = e + 1; } return index; };
+  const after = (list, at) => { let lo = 0; let hi = list.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid] > at) hi = mid; else lo = mid + 1; } return list[lo]; };
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
     if (q) { if (c === q) q = null; else if (c === '\\' && q === '"') i++; continue; }
@@ -104,15 +115,23 @@ function heredocs(text) {
     if (c === '#' && (i === 0 || /[\s;&|(]/.test(s[i - 1]))) { const nl = s.indexOf('\n', i); if (nl < 0) break; i = nl; continue; }
     if (c !== '<' || s[i + 1] !== '<' || s[i + 2] === '<' || s[i - 1] === '<') continue;
     let k = i + 2; const dash = s[k] === '-'; if (dash) k++; while (s[k] === ' ' || s[k] === '\t') k++;
-    let delim = '';
+    let delim = ''; const quoted = /["'\\]/.test(s.slice(k, s.slice(k).search(/[\s;&|<>()]|$/) + k));
     while (k < s.length && !/[\s;&|<>()]/.test(s[k])) {
       if (s[k] === "'" || s[k] === '"') { const e = s.indexOf(s[k], k + 1); if (e < 0) { k = s.length; break; } delim += s.slice(k + 1, e); k = e + 1; } else if (s[k] === '\\') { delim += s[k + 1] ?? ''; k += 2; } else delim += s[k++];
     }
-    const nl = s.indexOf('\n', k); if (!/^[A-Za-z_][\w-]*$/.test(delim) || nl < 0 || failed.has(delim)) { i += 1; continue; }
-    const end = new RegExp(String.raw`\n${dash ? '\\t*' : ''}${delim}[ \t]*(?=\n|$)`, 'g'); end.lastIndex = nl; const m = end.exec(s);
-    if (!m) { failed.add(delim); i += 1; continue; }
-    bodies.push(s.slice(nl + 1, m.index)); out += `${s.slice(from, i)}<<< \u0000${bodies.length - 1}${s.slice(k, nl + 1)}`; from = m.index + m[0].length; i = from - 1;
+    const nl = s.indexOf('\n', k); if (!/^[A-Za-z_][\w-]*$/.test(delim) || nl < 0) { i += 1; continue; }
+    const start = after(lines()[dash ? 1 : 0].get(delim) ?? [], nl); if (start === undefined) { i += 1; continue; }
+    const e = s.indexOf('\n', start); const end = e < 0 ? s.length : e;
+    bodies.push(s.slice(nl + 1, start - 1)); quotes.push(quoted); spans.push([s.slice(k, nl + 1), s.slice(i, end)]); out += `${s.slice(from, i)}<<< \u0000${bodies.length - 1}${s.slice(k, nl + 1)}`;
+    from = end; i = from - 1;
   }
+  bodies.quoted = quotes;
+  // A part of the text (what runs in $( ), for one) with its here-documents put back as they were written.
+  bodies.restore = (t) => {
+    if (!spans.length) return t; let r = ''; let at = 0;
+    for (const m of t.matchAll(/<<< \u0000(\d+)/g)) { const x = spans[m[1]]; if (m.index < at || !x || !t.startsWith(x[0], m.index + m[0].length)) continue; r += t.slice(at, m.index) + x[1]; at = m.index + m[0].length + x[0].length; }
+    return r + t.slice(at);
+  };
   return { text: out + s.slice(from), bodies };
 }
 /** Start-Process (and cmd's start): the program and its arguments, from -FilePath and -ArgumentList or by position. */
@@ -214,11 +233,13 @@ export function startsSession(command, budget = { n: 0, t0: performance.now() },
   for (const m of raw.matchAll(/(?:^|\s)-e\w*\s+["']?([A-Za-z0-9+/=]{8,})/gi)) forms.push(Buffer.from(m[1], 'base64').toString('utf16le'));
   // Without Claude Code's name in any form (quotes, carets and escapes taken out) there is nothing to find.
   if (!forms.some((f) => /claude/i.test(f.replace(/["'`^\\]/g, '')))) return false;
-  if (over(budget, depth)) return true;
-  return forms.some((f) => textSession(f) || textSession(f.replace(/["'`]/g, ''))) || forms.some((f) => {
+  if (over(budget, depth) || raw.length > 262144) return true; // a command of more than 256 KB that names Claude Code is not read further
+  return forms.some((f) => textSession(f) || textSession(f.replace(/["'`]/g, ''))) || forms.some((f, at) => {
     // What runs inside $( ) and backticks is a command; so is what it prints, where it stands as a command: $(cat <<EOF ...).
-    for (const sub of inner(f)) { if (sub.text.trim() && startsSession(sub.text, budget, depth + 1)) return true; const out = sub.command ? printed(sub.text) : null; if (out && startsSession(out, budget, depth + 1)) return true; }
-    const { text, bodies } = heredocs(f); const list = commands(text, bodies); const found = list.map((c) => !c.input && runsSession(c.ws, budget, depth)); if (found.includes(true)) return true;
+    // Here-documents with a quoted delimiter are plain text; in others the shell runs $( ) and backticks too. In the form with
+    // escapes taken out, a backtick was escaped (\`), which no shell runs; PowerShell does run "\$( )".
+    const { text, bodies } = heredocs(f); const subs = [...inner(text, at !== 1).map((x) => ({ ...x, text: bodies.restore(x.text) })), ...bodies.flatMap((b, n) => (bodies.quoted[n] ? [] : inner(b)))];
+    for (const sub of subs) { if (sub.text.trim() && startsSession(sub.text, budget, depth + 1)) return true; const out = sub.command ? printed(sub.text) : null; if (out && startsSession(out, budget, depth + 1)) return true; } const list = commands(text, bodies); const found = list.map((c) => !c.input && runsSession(c.ws, budget, depth)); if (found.includes(true)) return true;
     // A shell that reads its commands from input (echo "claude x" | sh, bash <<< "..."): what is piped or given into it counts as a command.
     return found.some((r, at) => {
       if (r !== 'input') return false;
