@@ -27,7 +27,9 @@ export const fullPath = (p) => (win ? longName(path.resolve(p).split(/[\\/]/).ma
 const LAUNCH = { cmd: /^\/\/?[ck]$/i, sh: /^-\w*c$/, bash: /^-\w*c$/, zsh: /^-\w*c$/, dash: /^-\w*c$/, powershell: /^-(?:c|command|e|ec|enc|encodedcommand)$/i, pwsh: /^-(?:c|command|e|ec|enc|encodedcommand)$/i };
 const decoded = (flag, text) => (/^-e/i.test(flag) ? (() => { try { return Buffer.from(text, 'base64').toString('utf16le'); } catch { return ''; } })() : text);
 /** A command that starts another Claude Code session without a window: a hidden session that nobody coordinates. */
-const SESSION = /(?:^|[\s;&|(\n=\\/$])(?:claude(?:\.(?:exe|cmd|ps1|bat))?|claude-code|claude-code[\\/](?:cli\.m?js))\s+(?:[^;&|\n]*\s)?(?:-p|--print|-r|--resume|-c|--continue|--session-id|--fork-session)(?=$|[\s=;&|])/i;
+const SESSION = /(?:^|[\s;&|(\n=\\/$])(?:claude(?:\.(?:exe|cmd|ps1|bat))?|claude-code|claude-code[\\/](?:cli\.m?js))\s+(?:[^;&|\n]*\s)?(?:-(?!-)[a-z]*[prc][a-z]*|--print|--resume|--continue|--session-id|--fork-session)(?=$|[\s=;&|,])/i;
+// Input piped into Claude Code without a subcommand runs a session too.
+const PIPED = /\|\s*(?:[^\s;&|]*[\\/])?(?:claude(?:\.(?:exe|cmd|ps1|bat))?|claude-code)(?=\s*$|\s*[;&|)\n]|\s+-)/i;
 /**
  * A command that starts another Claude Code session, anywhere in it: after a prefix such as env, timeout or xargs,
  * inside sh -c, cmd /c or PowerShell (also encoded), through npx, a path, quotes, escapes or a variable.
@@ -36,7 +38,7 @@ export function startsSession(command) {
   const raw = String(command ?? ''); const forms = [raw, raw.replace(/\\(.)/g, '$1')];
   try { forms.push(expand(raw)); } catch { /* the plain forms are still checked */ }
   for (const m of raw.matchAll(/(?:^|\s)-e(?:c|nc|ncodedcommand)?\s+["']?([A-Za-z0-9+/=]{8,})/gi)) forms.push(Buffer.from(m[1], 'base64').toString('utf16le'));
-  return forms.some((f) => SESSION.test(f) || SESSION.test(f.replace(/["'`]/g, '')));
+  return forms.some((f) => [f, f.replace(/["'`]/g, '')].some((x) => SESSION.test(x) || PIPED.test(x)));
 }
 
 /**

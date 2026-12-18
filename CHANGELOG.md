@@ -5,6 +5,7 @@
 From the third audit of the requirements:
 
 - A commit made on the branch outside DevPilot Flow, and a branch whose history was changed outside it (delivery is then on hold), are told to you as notices. Before, they were only told when delivery was turned on.
+- Starting another Claude Code session is also recognized with combined short flags (`claude -pc`), with input piped into `claude` without a subcommand, and through PowerShell's `Start-Process`.
 
 ## 0.2.1
 
