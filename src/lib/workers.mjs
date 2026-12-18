@@ -70,8 +70,13 @@ function agentFor(item, role, scope) {
   if (role === 'builder') return BUILDER_AGENT[item.role] ?? 'builder';
   if (role === 'fixer') return 'fixer';
   if (scope.mode === 'full') return 'code-reviewer';
-  return item.risk === 'high' && /security/.test(scope.focus ?? '') ? 'security-reviewer' : 'focused-reviewer';
+  if (item.risk === 'high' && /security/.test(scope.focus ?? '')) return 'security-reviewer';
+  if (/concurrency/.test(scope.focus ?? '') && aboutPerformance(item)) return 'performance-reviewer';
+  return 'focused-reviewer';
 }
+/** A task whose own words are about speed, load or resources gets a performance reviewer for its concurrency and regression cycle. */
+const aboutPerformance = (item) => /\b(?:performance|latency|throughput|scalab\w*|scal(?:e|ing) to|memory|cpu|slow\w*|faster|response times?|load times?|under load|caching|cache[ds]?|n\+1|pagination|indexe?s?|timeouts?)\b/i
+  .test([item.title, item.objective, item.description, ...(item.acceptance ?? []).map((a) => a.text)].filter(Boolean).join(' '));
 
 export function reserve(ctx, d, emit, { role, item = null, stage = null, agent, cycle = null, scope = null }) {
   const n = (d.meta.workerSeq ?? 0) + 1;
@@ -380,8 +385,10 @@ function recordWork(ctx, d, emit, item, w, result) {
   // Fixer. What changed is measured from snapshots; the report only explains it.
   const open = findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED'].includes(f.status) && isBlocking(ctx, f));
   const reported = new Map((result.fixes ?? []).map((f) => [f.finding, f]));
+  // A fixer that could not go on says why; that reason is kept rather than asking for a report on every finding.
+  const stopped = ['blocked', 'failed'].includes(result.status);
   const unknown = open.filter((f) => !reported.has(f.id));
-  if (unknown.length) fail('INCOMPLETE_FIX', `Report on every open finding. Missing: ${unknown.map((f) => f.id).join(', ')}.`);
+  if (unknown.length && !stopped) fail('INCOMPLETE_FIX', `Report on every open finding. Missing: ${unknown.map((f) => f.id).join(', ')}.`);
   const before = d.snapshots[item.snapshot];
   item.reported = uniq([...(item.reported ?? []), ...named(ctx, item, result)]).slice(-300);
   const snap = takeSnapshot(ctx, d, item, `fixed by ${w.id}`); noteLeftBehind(ctx, d, emit, item);
@@ -389,14 +396,18 @@ function recordWork(ctx, d, emit, item, w, result) {
   acceptOutside(ctx, d, emit, item, snap);
   const delta = changed ? ctx.git.changedBetween(before.commit, snap.commit) : [];
   for (const f of open) {
-    const r = reported.get(f.id); f.attempts += 1;
+    const r = reported.get(f.id) ?? { result: 'not_fixed', explanation: clip(result.summary, 500), unreported: true }; f.attempts += 1;
     f.fixes = [...(f.fixes ?? []), { worker: w.id, from: before.id, to: snap.id, files: delta, result: r.result, explanation: r.explanation }];
     if (r.result === 'fixed' && changed) setFinding(ctx, f, 'FIXED', r.explanation);
     // "This finding is wrong" is settled once by an independent reviewer, not by asking the next fixer the same thing.
-    else if (r.result === 'not_fixed' && f.source === 'review' && !f.disputed && r.explanation?.trim()) { f.disputed = w.id; setFinding(ctx, f, 'DISPUTED', r.explanation); }
+    else if (r.result === 'not_fixed' && !stopped && !r.unreported && f.source === 'review' && !f.disputed && r.explanation?.trim()) { f.disputed = w.id; setFinding(ctx, f, 'DISPUTED', r.explanation); }
+  }
+  if (result.status === 'blocked') {
+    addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', title: clip((result.blockers ?? [])[0] ?? result.summary, 400), evidence: result.summary, source: w.id });
+    return { next: 'blocked' };
   }
   const stuck = open.filter((f) => !UNCHECKED.has(f.status) && f.attempts >= ctx.config.review.attemptsPerFinding);
-  if (stuck.length) return { next: 'escalate', reason: `${stuck.map((f) => f.id).join(', ')} could not be fixed in ${ctx.config.review.attemptsPerFinding} attempts`, findings: stuck.map((f) => f.id) };
+  if (stuck.length) return { next: 'escalate', reason: `${stuck.map((f) => f.id).join(', ')} could not be fixed in ${ctx.config.review.attemptsPerFinding} attempts${stopped ? `: ${clip(result.summary, 300)}` : ''}`, findings: stuck.map((f) => f.id) };
   if (!changed) {
     if (!open.length || !open.every((f) => UNCHECKED.has(f.status))) return { next: 'fix' };
     move(item, 'verification', 'review', 'a finding is disputed', at); return { next: 'review' };

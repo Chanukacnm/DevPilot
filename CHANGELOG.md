@@ -64,3 +64,20 @@ Corrections from the fifth independent review:
 - Python: a module of the project anywhere is a reason for doubt unless the name is a declared package or part of the standard library; `pythonpath` over several lines in an ini file is followed. `npm run` in a template string over several lines and YAML comments at the start of a line are read correctly.
 - Sensitive areas by default also include names such as `auth-utils`, `user_auth`, `AuthService`, `authorisation`, `schemas/` and `user.schema.ts`, and a `spec` folder is no longer taken for tests.
 
+
+Corrections from the final acceptance audit:
+
+- Shell guard: quotes split inside a word, escapes, `$'…'`, variables set in the same command, `cmd /c`, `sh -c`, `powershell -Command` and `-EncodedCommand`, short 8.3 names and trailing dots are followed. `git clean -x` is refused. Starting another Claude Code session with `-p`, `--resume` or `--continue` is refused while the plugin is active. An agent cannot change `.devpilot/config.json`.
+- Approvals: only the session that coordinates the project can answer them.
+- Generated agents are held to the tools their AGENT.md names. Managed settings folders of the system are read for the activation check.
+- Secrets: PGP private keys, Slack webhooks, SAS signatures, passwords in connection strings, `Authorization: Basic` and tokens in YAML blocks are found.
+- Tasks that use each other are committed together or not at all: one waits while the other is not verified.
+- The branch check also compares the output of checks that name no tests, such as a linter.
+- In the shared folder, a commit refused by a hook of the project leaves what you had staged as it was. A shell command of one agent no longer takes files another running agent edited or its task names, an edit's path is the name on disk, and very large files are compared by size and time.
+- A fixer that reports that it is blocked raises a blocker with its reason; the finding is not taken as disputed.
+- A task about speed or concurrency gets the performance reviewer in its concurrency review.
+- Sensitive areas by default also include `authz` and `openapi/` folders. `SECURITY.md` is part of the package.
+- Later phases: a plan can give a task `live-integration`, `uat` and `release` gates besides `qa` and `production`. They never hold back the work; `uat` and `release` are cleared only by your approval. `devpilot show` lists every phase of a task in order.
+- `docs/commands.md` says where the commands that have no chat command of their own are.
+- Teams: `team.skills` names the workstreams a developer takes, and `devpilot team handoff T7 ben` offers a task to one developer.
+- Demonstrations: demo D waits for the approval of pull request 1, demo E shows the four operating modes, and the new demo F shows a blocker, a decision, pause and resume, status, the dashboard and the final report.

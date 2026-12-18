@@ -170,14 +170,22 @@ export function settle(ctx) {
 
 /** Commit every verified task. A task that conflicts with newer commits goes back to a fixer with the conflict marked. */
 const mayCommit = (ctx, i) => ctx.config.commits.auto || isCapability(i) || (i.commitAnswer?.status === 'approved' && i.commitAnswer.snapshot === i.snapshot);
-/** Verified tasks that may be committed now. */
-/** Tasks this one waits for. Tasks that need each other's files are committed one right after the other instead. */
-const waitsFor = (d, i) => {
+/**
+ * Tasks this one waits for. Tasks that need each other's files are committed one right after the other, but only when
+ * every one of them is ready: a commit of one alone would leave the branch with imports that do not resolve.
+ */
+const waitsFor = (ctx, d, i) => {
   const open = (x) => (x.after ?? []).filter((id) => d.items[id] && !['committed', 'merged'].includes(d.items[id].delivery));
   const reaches = (from, to, seen = new Set()) => from.id === to.id || (!seen.has(from.id) && (seen.add(from.id), open(from).some((id) => reaches(d.items[id], to, seen))));
-  return open(i).filter((id) => !reaches(d.items[id], i));
+  const ready = (x) => isVerified(x) && x.delivery === 'none' && mayCommit(ctx, x) && !heldBy(d, x);
+  return open(i).filter((id) => {
+    if (!reaches(d.items[id], i)) return true;
+    const group = new Set(); const walk = (x) => { if (group.has(x.id) || x.id === i.id) return; group.add(x.id); for (const y of open(x)) if (reaches(d.items[y], i)) walk(d.items[y]); };
+    walk(d.items[id]); return [...group].some((g) => !ready(d.items[g]));
+  });
 };
-export const toCommit = (ctx, d) => leaves(d.items).filter((i) => isVerified(i) && i.delivery === 'none' && mayCommit(ctx, i) && !heldBy(d, i) && !waitsFor(d, i).length);
+/** Verified tasks that may be committed now. */
+export const toCommit = (ctx, d) => leaves(d.items).filter((i) => isVerified(i) && i.delivery === 'none' && mayCommit(ctx, i) && !heldBy(d, i) && !waitsFor(ctx, d, i).length);
 export function commitVerified(ctx, { quick = false } = {}) {
   const made = []; if (restricted(ctx.state, 'commits')) return made; const wait = quick ? { timeoutMs: 3_000 } : {};
   // With Git busy, a quick pass leaves the commits to the background process, which waits for Git.
@@ -251,7 +259,10 @@ export function failingTests(ctx, f) {
     const name = m[1].trim().replace(/^(\S+::\S+)\s+-\s.*$/, '$1').replace(/:$/, '');
     if (!/^(?:failing tests:?|tests?\b.*\bfailed\b)$/i.test(name)) names.add(name.slice(0, 200));
   }
-  return [...names].sort();
+  // A check that names no test, such as a linter or a build: its output lines stand for it, without numbers and paths of
+  // temporary folders, so that a moved line or another run does not count as a new failure but a new message does.
+  if (!names.size) for (const l of text.split(/\r?\n/)) if (l.trim()) names.add(`output: ${l.replace(/[A-Za-z]:[\\/][^\s:'"]*|\/tmp\/[^\s:'"]*/g, '<path>').replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 200)}`);
+  return [...names].sort().slice(0, 300);
 }
 
 export async function checkWhole(ctx) {
@@ -326,10 +337,10 @@ export async function advance(ctx, { takeover = false } = {}) {
 export function reportStalled(ctx) {
   const d0 = ctx.state;
   if (ctx.gitBusy || !running(d0) || ctx.config.mode === 'advisory' || restricted(d0, 'agents') || restricted(d0, 'commits') || activeWorkers(d0).length || pendingTests(d0).length || startable(ctx, d0).length || Object.values(d0.approvals).some((a) => a.status === 'pending')) return [];
-  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !heldBy(d0, i) && !waitsFor(d0, i).length && !openGates(d0, i).length && !openBlockers(d0).some((b) => b.item === i.id) && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
+  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !heldBy(d0, i) && !waitsFor(ctx, d0, i).length && !openGates(d0, i).length && !openBlockers(d0).some((b) => b.item === i.id) && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
   if (!stuck.length) return [];
   return ctx.store.transact((d, emit) => stuck.map((i) => {
-    const why = isVerified(i) ? [waitsFor(d, i).length ? `it waits for ${waitsFor(d, i).join(', ')} to be committed, because it uses files of ${waitsFor(d, i).length > 1 ? 'them' : 'it'}` : 'it is verified but was not committed'] : verificationProblems(scoped(ctx, i), d, i).map((p) => p.text);
+    const why = isVerified(i) ? [waitsFor(ctx, d, i).length ? `it waits for ${waitsFor(ctx, d, i).join(', ')} to be committed, because it uses files of ${waitsFor(ctx, d, i).length > 1 ? 'them' : 'it'}` : 'it is verified but was not committed'] : verificationProblems(scoped(ctx, i), d, i).map((p) => p.text);
     return addBlocker(ctx, d, emit, { item: i.id, kind: 'technical', title: `${i.id} stopped moving without a known reason`, evidence: `State: ${i.impl}, ${i.verification}, ${i.delivery}, review ${i.cycle}\n${why.join('\n')}`, source: 'stalled' });
   }));
 }

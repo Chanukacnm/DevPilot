@@ -277,3 +277,59 @@ test('sensitive areas include common spellings of authentication and schema file
   const files = ['src/auth-utils.ts', 'src/user_auth.py', 'src/AuthService.ts', 'src/authorisation.js', 'api/schemas/user.json', 'src/user.schema.ts', 'src/UserSchema.ts', 'api/spec/auth/login.ts'];
   assert.deepEqual(sensitiveFiles(ctx, [...files, 'src/author.ts', 'src/oauth-test.md', 'tests/auth/login.test.ts']), files);
 });
+
+test('a task about speed gets the performance reviewer in its concurrency cycle, other tasks the focused reviewer', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1', { title: 'Keep the search response time under 200 ms' }), task('T2')]); const seen = {};
+  await drive(ctx, { reviewer(a) { (seen[a.item.id] ??= []).push(a.w.agent); return defaults.reviewer(a); } });
+  assert.ok(seen.T1.includes('performance-reviewer'), seen.T1.join(', ')); assert.ok(!seen.T2.includes('performance-reviewer'), seen.T2.join(', '));
+});
+
+test('two tasks that use each other are committed together or not at all, so a broken half is never committed', async (t) => {
+  const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' } } }); start(ctx, [task('T1'), task('T2')]);
+  const spec = (n) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { ${n} } from '../src/${n}.mjs';\ntest('${n}', () => assert.ok(${n}()));\n`;
+  const mark = (id, ...files) => ctx.store.transact((d) => { d.items[id].edited = [...new Set([...(d.items[id].edited ?? []), ...files])]; });
+  await drive(ctx, {
+    builder(a) { const id = a.item.id; const n = id.toLowerCase(); const o = id === 'T1' ? 't2' : 't1';
+      write(a.dir, `src/${n}.mjs`, `import * as other from './${o}.mjs';\nexport const ${n} = () => '${n}';\nexport const both${id} = () => ${n}() + typeof other;\n`); write(a.dir, `tests/${n}.test.mjs`, spec(n)); mark(id, `src/${n}.mjs`, `tests/${n}.test.mjs`);
+      return { status: 'completed', summary: `${id} done` }; },
+    reviewer(a) { const r = defaults.reviewer(a); if (a.item.id === 'T2') { r.verdict = 'changes_requested'; r.findings = [{ severity: 'high', title: `T2 is wrong ${a.w.cycle}-${a.w.id}`, expected: 'x', actual: 'y', evidence: 'src/t2.mjs:1', file: 'src/t2.mjs' }]; } return r; },
+  }, { rounds: 40 });
+  assert.equal(ctx.state.items.T1.delivery, 'none', 'T1 waits for T2, which is never verified');
+  assert.doesNotMatch(git(root, 'ls-tree', '--name-only', '-r', 'HEAD'), /src\/t1\.mjs/);
+});
+
+test('a check whose output names no test still tells a new failure from an old one', async (t) => {
+  const lint = "import fs from 'node:fs';\nconst bad = fs.readdirSync('src').filter((f) => fs.readFileSync('src/' + f, 'utf8').includes('DRAFT'));\nfor (const f of bad) console.log('src/' + f + ': DRAFT is not allowed');\nprocess.exit(bad.length ? 1 : 0);\n";
+  const { ctx } = makeProject(t, { files: { 'lint.mjs': lint, 'src/old.mjs': '// DRAFT from before\nexport const old = 1;\n' }, settings: { tests: { discover: [{ pattern: 'tests/**/*.test.mjs', command: ['node', '--test', '{file}'] }], units: [{ id: 'lint', command: ['node', 'lint.mjs'], scope: 'delivery' }] } } });
+  start(ctx, [task('T1')]);
+  await drive(ctx, { builder(a) { const r = defaults.builder(a); write(a.dir, 'src/t1.mjs', "// DRAFT: added by the task\nexport const t1 = () => 't1';\n"); return r; } });
+  const whole = openBlockers(ctx.state).filter((b) => b.source === 'whole'); assert.equal(whole.length, 1, JSON.stringify(ctx.state.meta.wholeChecked)); assert.match(whole[0].title, /lint/);
+});
+
+test('when a hook of the project refuses a commit in the shared folder, what the user had staged is left as it was', async (t) => {
+  const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' } } }); start(ctx, [task('T1')]);
+  write(root, 'notes.txt', 'mine\n'); git(root, 'add', 'notes.txt');
+  const hook = path.join(root, '.git', 'hooks', 'pre-commit'); fs.mkdirSync(path.dirname(hook), { recursive: true }); fs.writeFileSync(hook, '#!/bin/sh\necho lint failed >&2\nexit 1\n', { mode: 0o755 });
+  await drive(ctx, {}, { rounds: 12 });
+  assert.equal(ctx.state.items.T1.delivery, 'none'); assert.deepEqual(git(root, 'diff', '--cached', '--name-only').split('\n').filter(Boolean), ['notes.txt']);
+  fs.rmSync(hook); git(root, 'commit', '-qm', 'my note'); assert.equal(git(root, 'show', '--name-only', '--format=', 'HEAD'), 'notes.txt');
+  await drive(ctx); assert.equal(ctx.state.items.T1.delivery, 'committed', JSON.stringify(openBlockers(ctx.state).map((b) => b.title)));
+});
+
+test('a fixer that is blocked is heard: its reason becomes a blocker and the finding is not called wrong', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1')]);
+  await drive(ctx, { ...bug, fixer: () => ({ status: 'blocked', summary: 'The test database is not reachable', blockers: ['The test database at the address in .env does not answer'] }) }, { rounds: 12 });
+  const f = ctx.state.findings['F-1']; assert.equal(f.status, 'OPEN'); assert.ok(!f.disputed);
+  const b = openBlockers(ctx.state).find((x) => x.item === 'T1'); assert.match(b?.title ?? '', /test database/); assert.equal(ctx.state.items.T1.delivery, 'none');
+});
+
+test('acceptance by people, a live test and release readiness are separate phases that never hold back the work', async (t) => {
+  const { phases } = await import('../src/lib/lifecycle.mjs');
+  const { ctx } = makeProject(t); start(ctx, [task('T1', { gates: [{ kind: 'uat', title: 'The product owner tries the new page' }, { kind: 'live-integration', title: 'Runs against the staging service' }, { kind: 'release', title: 'Release notes are approved' }] })]);
+  await drive(ctx); const i = ctx.state.items.T1; assert.equal(i.delivery, 'committed');
+  const at = (p) => phases(ctx.state.items.T1).find((x) => x.phase === p).status;
+  assert.deepEqual(['implementation', 'technical verification', 'live integration', 'user acceptance', 'release readiness', 'quality assurance', 'production'].map(at), ['done', 'done', 'waiting', 'waiting', 'waiting', 'not_applicable', 'not_applicable']);
+  assert.throws(() => ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G1', { evidence: 'it looked fine' })), /only be cleared by the user/);
+  ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G2', { evidence: 'staging run 42 passed' })); assert.equal(at('live integration'), 'done');
+  ctx.store.transact((d, emit) => requestGate(ctx, d, emit, 'T1-G1')); approveAll(ctx); await advance(ctx); assert.equal(at('user acceptance'), 'done'); assert.equal(at('release readiness'), 'waiting');
+});

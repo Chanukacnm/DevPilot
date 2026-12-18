@@ -146,7 +146,7 @@ export function applyPlan(state, plan, { now = Date.now(), source = 'plan' } = {
     else if (old.scope !== next.scope) {
       changed.push(raw.id);
       // A yes to a risk was given for the task as it was. The user is asked again for the new one.
-      for (const g of next.gates) if (['security-approval', 'production'].includes(g.kind) && g.status === 'cleared') Object.assign(g, { status: 'open', evidence: '' });
+      for (const g of next.gates) if (['security-approval', 'uat', 'release', 'production'].includes(g.kind) && g.status === 'cleared') Object.assign(g, { status: 'open', evidence: '' });
       if (next.activation !== 'not_applicable') next.activation = 'gated';
       next.history = [...old.history, { at: nowIso(now), event: 'scope changed', note: clip(source, 120) }];
       // Work that has begun gets a new round of reviews for the new scope. Committed work starts from the newest commit,

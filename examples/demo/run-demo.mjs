@@ -3,23 +3,26 @@
 // The engine, the Git commits, the tests and the saved state are real. The agents are scripted: they stand in for the
 // language model. The pull request service is simulated. Nothing leaves this machine.
 //
-//   node examples/demo/run-demo.mjs [A] [B] [C] [D] [E] [--json <file>] [--keep]
+//   node examples/demo/run-demo.mjs [A] [B] [C] [D] [E] [F] [--json <file>] [--keep]
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { approveAll, defaults, drive, git, launch, makeProject, start, task, tempDir, write } from './harness.mjs';
 import { initProject } from '../../src/lib/bootstrap.mjs';
-import { activate } from '../../src/lib/activation.mjs';
+import { activate, restrict, unrestrict } from '../../src/lib/activation.mjs';
 import { claimCoordinator, createContext } from '../../src/lib/context.mjs';
-import { advance } from '../../src/lib/engine.mjs';
+import { advance, setRun } from '../../src/lib/engine.mjs';
+import { addDecision, openBlockers } from '../../src/lib/blockers.mjs';
+import { startDashboard, stopDashboard } from '../../src/dashboard/server.mjs';
+import http from 'node:http';
 import { interruptSession } from '../../src/lib/workers.mjs';
 import { runScript } from '../../src/lib/capabilities.mjs';
 import { simulatedPeople } from '../../src/providers/simulated.mjs';
-import { metrics, progress } from '../../src/lib/report.mjs';
+import { finalReport, metrics, overview, progress, statusText } from '../../src/lib/report.mjs';
 
 // Started from a terminal inside Claude Code, the demo would count as that session. Its made-up sessions stand alone.
 delete process.env.CLAUDE_PID;
-const args = process.argv.slice(2); const wanted = args.filter((a) => /^[A-E]$/i.test(a)).map((a) => a.toUpperCase()); const jsonFile = args.includes('--json') ? args[args.indexOf('--json') + 1] : null;
+const args = process.argv.slice(2); const wanted = args.filter((a) => /^[A-F]$/i.test(a)).map((a) => a.toUpperCase()); const jsonFile = args.includes('--json') ? args[args.indexOf('--json') + 1] : null;
 const cleanup = []; const life = { after: (f) => { if (!args.includes('--keep')) cleanup.push(f); } }; const say = (s) => console.log(`   ${s}`);
 const env = (root) => ({ CLAUDE_CONFIG_DIR: path.join(root, '.no-config'), DEVPILOT_MANAGED_DIR: path.join(root, '.no-managed') });
 const summary = (ctx) => { const p = progress(ctx); const m = metrics(ctx); return { tasks: p.total, verified: p.verified, reviews: Object.keys(ctx.state.reviews).length, findings: Object.keys(ctx.state.findings).length, agents: Object.keys(ctx.state.workers).length, commits: Object.keys(ctx.state.commits).length, checks: ctx.state.meta.testTotals, metrics: m }; };
@@ -63,7 +66,7 @@ const DEMOS = {
   async D() {
     console.log('\nD. Pull requests, one after the other (simulated service)');
     let time = Date.now(); const { root, ctx } = makeProject(life, { remote: true, now: () => time, settings: { capabilities: { enabled: false }, delivery: { provider: 'simulated', authorized: true, pollSeconds: 5, backoffSeconds: 1, routes: [{ id: 'main', target: 'main' }] } } }); const people = simulatedPeople(ctx.config.delivery, { git: ctx.git, root }); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] }), task('T3', { dependsOn: ['T1'] })]); await drive(ctx);
-    const prs = () => Object.values(ctx.state.prs); const tip = () => git(root, 'ls-remote', 'origin', prs()[0].branch).split('\t')[0]; const head = tip(); assert.equal(prs().length, 1); say(`Pull request 1 with ${prs()[0].items.join(', ')} is open. Work went on: ${progress(ctx).verified} tasks are verified`); say('Pull request 1 did not change while it was open'); people.merge('1', 'squash'); say('A person merges it'); time += 3600_000; await drive(ctx);
+    const prs = () => Object.values(ctx.state.prs); const tip = () => git(root, 'ls-remote', 'origin', prs()[0].branch).split('\t')[0]; const head = tip(); assert.equal(prs().length, 1); say(`Pull request 1 with ${prs()[0].items.join(', ')} is open. Work went on: ${progress(ctx).verified} tasks are verified`); say('Pull request 1 did not change while it was open'); people.review('1', 'approved'); time += 60_000; await drive(ctx); assert.equal(ctx.state.prs[Object.keys(ctx.state.prs)[0]].review, 'approved'); assert.equal(prs()[0].state, 'open'); say('A person approves it. DevPilot Flow does not merge it by itself'); people.merge('1', 'squash'); say('The person merges it'); time += 3600_000; await drive(ctx);
     assert.equal(prs().length, 2); assert.equal(tip(), head); say(`Pull request 2 with ${prs()[1].items.join(', ')} was created without anyone asking`); people.merge('2', 'merge'); time += 3600_000; await drive(ctx); assert.ok(['T1', 'T2', 'T3'].every((x) => ctx.state.items[x].delivery === 'merged')); say('Everything is merged'); return { ...summary(ctx), pullRequests: prs().length };
   },
   async E() {
@@ -72,7 +75,40 @@ const DEMOS = {
     const next = createContext(root, { session: 'after-restart' }); claimCoordinator(next, { takeover: true }); next.store.transact((d, emit) => interruptSession(next, d, emit, { keep: 'after-restart' })); assert.equal(fs.readFileSync(path.join(ws, 'src/t1.mjs'), 'utf8'), '// half finished\n'); say('The new session finds the plan, the approval and the unfinished files'); let stale = ''; try { await advance(ctx); } catch (e) { if (e.name !== 'DevPilotError') throw e; stale = e.code; } assert.ok(stale, 'the old session is refused'); say('The old session can no longer change anything');
     write(root, 'src/shared.mjs', 'export const limit = 1;\n'); git(root, 'add', '.'); git(root, 'commit', '-qm', 'Add a limit'); let conflict = false;
     await drive(next, { builder(x) { const out = defaults.builder(x); if (x.item.id === 'T2') { write(x.dir, 'src/shared.mjs', 'export const limit = 5;\n'); } else write(x.dir, 'src/shared.mjs', 'export const limit = 9;\n'); return out; }, fixer(x) { if (/<<<<<<</.test(fs.readFileSync(path.join(x.dir, 'src/shared.mjs'), 'utf8'))) { conflict = true; write(x.dir, 'src/shared.mjs', 'export const limit = 9;\n'); } return defaults.fixer(x); } });
-    const s = summary(next); assert.equal(s.verified, 2, JSON.stringify(Object.values(next.state.blockers))); if (conflict) say('Two tasks changed the same line. The second was moved onto the first, corrected, and tested and reviewed again'); assert.equal(next.store.verify().ok, true); say('The saved state is intact, and both tasks are committed'); return { ...s, conflictSolved: conflict };
+    const s = summary(next); assert.equal(s.verified, 2, JSON.stringify(Object.values(next.state.blockers))); if (conflict) say('Two tasks changed the same line. The second was moved onto the first, corrected, and tested and reviewed again'); assert.equal(next.store.verify().ok, true); say('The saved state is intact, and both tasks are committed');
+    // Operating modes. A made-up Claude Code configuration with another plugin that has a development workflow of its own.
+    const OTHER = 'flow-maker@sample-market'; const modes = {};
+    const world = (competitor, on) => { const config = tempDir(life, 'devpilot-cfg-'); const install = path.join(config, 'plugins', 'cache', 'flow'); write(install, '.claude-plugin/plugin.json', '{"name":"flow-maker"}');
+      for (const k of competitor ? ['plan', 'build', 'review', 'verify', 'status'] : ['colors']) write(install, `skills/${k}/SKILL.md`, 'x'); if (competitor) write(install, 'hooks/hooks.json', '{"hooks":{"Stop":[],"SessionStart":[]}}');
+      write(config, 'plugins/installed_plugins.json', JSON.stringify({ plugins: { [OTHER]: [{ installPath: install }] } })); write(config, 'settings.json', JSON.stringify({ enabledPlugins: { [OTHER]: on } })); return { CLAUDE_CONFIG_DIR: config, DEVPILOT_MANAGED_DIR: path.join(config, 'managed') }; };
+    for (const [name, competitor, on] of [['no other workflow plugin', false, true], ['the other plugin turned off', true, false], ['the other plugin left on', true, true]]) {
+      const p = makeProject(life, { settings: { capabilities: { enabled: false } } }); const a = activate(p.ctx, { env: world(competitor, on) }); modes[a.mode] = name;
+      if (a.mode === 'INDEPENDENT_COEXISTENCE') { start(p.ctx, [task('T1')], { env: world(competitor, on) }); await drive(p.ctx); assert.equal(p.ctx.state.items.T1.cycle, 5); assert.equal(p.ctx.state.items.T1.delivery, 'committed'); }
+      say(`${a.mode}: ${name}${a.mode === 'INDEPENDENT_COEXISTENCE' ? '. A task still gets all five reviews and a verified commit' : ''}`);
+    }
+    const r2 = makeProject(life, { settings: { capabilities: { enabled: false } } }); start(r2.ctx, [task('T1')]); restrict(r2.ctx, { operation: 'commits', evidence: 'A hook of the organization refuses commits today' }); modes[r2.ctx.state.meta.activation.mode] = 'one operation refused';
+    await drive(r2.ctx); assert.equal(r2.ctx.state.items.T1.verification, 'verified'); assert.equal(r2.ctx.state.items.T1.delivery, 'none'); unrestrict(r2.ctx, 'commits'); await advance(r2.ctx); assert.equal(r2.ctx.state.items.T1.delivery, 'committed');
+    say('CONFLICT_RESTRICTED: while commits were refused the task was verified and waited; then it was committed');
+    assert.deepEqual(Object.keys(modes).sort(), ['CONFLICT_RESTRICTED', 'EXCLUSIVE', 'INDEPENDENT_COEXISTENCE', 'STANDALONE']);
+    return { ...s, conflictSolved: conflict, modes: Object.keys(modes).sort() };
+  },
+  async F() {
+    console.log('\nF. Following the work: blockers, a decision, pause, status, dashboard and report');
+    const { ctx } = makeProject(life, { settings: { capabilities: { enabled: false } } }); start(ctx, [task('T1'), task('T2', { title: 'Show prices in the local currency' }), task('T3', { dependsOn: ['T1'] })]);
+    setRun(ctx, 'paused', 'lunch'); assert.equal((await advance(ctx)).started.length, 0); say('Paused: no agent starts'); setRun(ctx, 'running'); say('Resumed');
+    let blocked = false; let seen = { workers: 0, cycles: new Set() }; let status = '';
+    const look = () => { const o = overview(ctx); seen.workers = Math.max(seen.workers, o.workers.length); for (const t of o.tasks) if (t.cycle) seen.cycles.add(t.cycle); if (!status && o.workers.length > 1) status = statusText(ctx, { plain: true }); };
+    await drive(ctx, { builder(a) { look(); if (a.item.id === 'T2' && !blocked) { blocked = true; return { status: 'blocked', summary: 'The exchange-rate service needs a key that the project does not have', blockers: ['The exchange-rate service needs an access key that the project does not have'] }; } return defaults.builder(a); }, reviewer(a) { look(); return defaults.reviewer(a); } });
+    const b = openBlockers(ctx.state).find((x) => x.item === 'T2'); assert.ok(b, 'T2 is blocked'); assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.equal(ctx.state.items.T3.delivery, 'committed');
+    say(`A real blocker: ${b.id}, ${b.title}. The other tasks went on and are committed`);
+    say(`Status while agents worked (${seen.workers} at once, review cycles ${[...seen.cycles].sort().join(', ')} seen):`); for (const l of status.split('\n').slice(0, 6)) say(`  ${l}`);
+    const q = ctx.store.transact((d, emit) => { const x = addDecision(ctx, d, emit, { question: 'How does T2 get exchange rates until the key arrives?', options: ['Use fixed sample rates for now', 'Wait for the key'], recommended: 'Use fixed sample rates for now', reason: 'The rest of the work can be checked, and the real service is added as its own task', items: ['T2'] }); d.blockers[b.id].decision = x.id; return x; });
+    say(`Recommended to the user: ${q.recommended}. ${q.reason}`); approveAll(ctx); say(`The user approves ${q.approval}`);
+    await drive(ctx); assert.equal(ctx.state.blockers[b.id].status, 'resolved'); assert.equal(ctx.state.items.T2.delivery, 'committed'); say('The decision released T2, and it was built, reviewed and committed');
+    const dash = await startDashboard(ctx, { port: 0 }); const page = await new Promise((ok, no) => http.get({ host: '127.0.0.1', port: dash.port, path: '/' }, (res) => { let t = ''; res.on('data', (c) => { t += c; }); res.on('end', () => ok({ code: res.statusCode, t })); }).on('error', no)); await stopDashboard(ctx).catch(() => dash.close?.());
+    assert.equal(page.code, 200); say(`The dashboard answered on 127.0.0.1 (${page.t.length} bytes, read-only) and was closed again`);
+    const report = finalReport(ctx); assert.match(report, /T2/); say(`Final report: ${report.split('\n').length} lines, for example:`); for (const l of report.split('\n').filter(Boolean).slice(0, 4)) say(`  ${l}`);
+    return { ...summary(ctx), blocker: b.id, decision: q.id, mostAgentsAtOnce: seen.workers };
   },
 };
 

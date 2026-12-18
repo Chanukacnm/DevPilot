@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DevPilotError, fail, nowIso, uniq } from './util.mjs';
+import { DevPilotError, fail, nowIso, toPosix, uniq } from './util.mjs';
 import { withLock } from './store.mjs';
 import { move } from './lifecycle.mjs';
 import { secretsIn, verificationProblems } from './review.mjs';
@@ -92,9 +92,17 @@ const LITERAL = { env: { GIT_LITERAL_PATHSPECS: '1' } };
 
 function commitShared(ctx, item, snap, message) {
   const git = ctx.git; const present = snap.files.filter((f) => isFile(path.join(homeDir(ctx), f)));
-  if (present.length) withList(present, (list) => git.run(['add', ...list], LITERAL));
-  // --only commits these paths and leaves anything else the user has staged exactly as it is.
-  withList(snap.files, (list, text) => git.run(['commit', '--quiet', '--only', '-F', text(message), ...list], LITERAL));
+  // How the index held these files before, so that a refused commit (a hook of the project, for example) leaves it as it was.
+  const wanted = new Set(snap.files); const before = new Map();
+  if (wanted.size) for (const e of git.zlist(['ls-files', '-s', '-z'], LITERAL)) { const m = /^(\d+) ([0-9a-f]+) \d+\t(.*)$/s.exec(e); if (m && wanted.has(toPosix(m[3]))) before.set(toPosix(m[3]), [m[1], m[2]]); }
+  try {
+    if (present.length) withList(present, (list) => git.run(['add', ...list], LITERAL));
+    // --only commits these paths and leaves anything else the user has staged exactly as it is.
+    withList(snap.files, (list, text) => git.run(['commit', '--quiet', '--only', '-F', text(message), ...list], LITERAL));
+  } catch (e) {
+    for (const f of snap.files) { try { const was = before.get(f); git.run(was ? ['update-index', '--cacheinfo', `${was[0]},${was[1]},${f}`] : ['update-index', '--force-remove', '--', f], LITERAL); } catch { /* left as it is */ } }
+    throw e;
+  }
   const sha = git.head();
   if (!sameContent(ctx, snap, sha)) mismatch(item, sha);
   return sha;

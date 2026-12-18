@@ -8,7 +8,7 @@ import { claimCoordinator, createContext } from '../src/lib/context.mjs';
 import { activate } from '../src/lib/activation.mjs';
 import { acceptPlan, afterPlanning, initProject, skipStages } from '../src/lib/bootstrap.mjs';
 import { advance } from '../src/lib/engine.mjs';
-import { adoptFinished, syncTeam } from '../src/lib/team.mjs';
+import { adoptFinished, handOff, syncTeam } from '../src/lib/team.mjs';
 import { dashboardInfo, startDashboard, stopDashboard } from '../src/dashboard/server.mjs';
 import { addBlocker, resolveBlocker } from '../src/lib/blockers.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
@@ -30,6 +30,17 @@ test('a shared limit counts the workers of everybody', async (t) => { const { pe
 test('claims of a developer who disappeared expire, and finished work is taken over with its commit', async (t) => {
   const { people: [a, b], clock } = teammates(t); await advance(a.ctx); const held = Object.keys(a.ctx.state.meta.team.claims); clock.now += 3 * 3600_000; await syncTeam(b.ctx); assert.equal(b.ctx.state.meta.team.claims[held[0]]?.developer === 'ann', false);
   const { people: [c, e] } = teammates(t); await drive(c.ctx, {}, { until: () => c.ctx.state.items.T1.commit }); await syncTeam(c.ctx); await syncTeam(e.ctx); assert.deepEqual(adoptFinished(e.ctx), [], 'the commit is not in this branch yet'); git(c.root, 'push', '-q', 'origin', 'HEAD:main'); git(e.root, 'pull', '-q', '--ff-only', 'origin', 'main'); assert.ok(adoptFinished(e.ctx).includes('T1')); assert.equal(e.ctx.state.items.T1.delivery, 'committed'); assert.equal(e.ctx.state.items.T1.elsewhere, 'ann');
+});
+test('a workstream another developer names is left to them, and a task handed to somebody is taken only by them', async (t) => {
+  const { people: [a, b] } = teammates(t); const ws = (ctx) => ctx.store.transact((d) => { for (const [id, w] of Object.entries({ T1: 'web', T2: 'web', T3: 'api', T4: 'api' })) d.items[id].workstream = w; });
+  ws(a.ctx); ws(b.ctx); b.ctx.config.team.skills = ['api'];
+  await syncTeam(b.ctx); const mine = (await advance(a.ctx)).started.map((w) => w.item).sort(); assert.deepEqual(mine, ['T1', 'T2'], 'api is left to ben');
+  assert.deepEqual(a.ctx.state.meta.team.members.find((m) => m.developer === 'ben').skills, ['api']);
+  const p = teammates(t); const [c, e] = p.people;
+  handOff(c.ctx, 'T1', 'ben'); assert.throws(() => handOff(c.ctx, 'T9', 'ben'), /no task T9/); await syncTeam(c.ctx);
+  assert.ok(!(await advance(c.ctx)).started.some((w) => w.item === 'T1'), 'ann does not take what she handed over');
+  assert.ok((await advance(e.ctx)).started.some((w) => w.item === 'T1'), 'ben takes it first'); assert.deepEqual(e.ctx.state.meta.team.handedToMe, ['T1']);
+  await syncTeam(c.ctx); assert.deepEqual(c.ctx.state.meta.team.handoffs, {}, 'the handoff ends once ben holds it');
 });
 test('the team branch holds no private data, and broken or false entries are ignored', async (t) => {
   const { origin, people: [a, b] } = teammates(t); await advance(a.ctx); const branch = a.ctx.config.team.branch; const text = git(origin, 'show', `${branch}:members/ann.json`); assert.doesNotMatch(text, /@|[A-Z]:\\|returns its name/); assert.doesNotMatch(git(origin, 'log', '-1', '--format=%an %ae', branch), /ann|example/);

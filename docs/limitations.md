@@ -21,3 +21,5 @@
 - **Team coordination** shares claims, not plans. Everybody needs the same plan file. A developer is known by the name in their settings, which is not checked: two people with the same name count as one.
 - **Windows, macOS, Linux.** Developed and tested on Windows 10. The others use the same code but have not been tested yet.
 - **Submodules and Git LFS** have not been tested.
+- **Branch rules.** Automatic commits and pushes do not read the branch rules of the hosting service. A push the service refuses is retried a few times and then becomes a blocker; set `commits.auto: false` or use pull requests where the branch is protected.
+- **Very large files.** In the shared folder, files over 8 MB are compared by size and modification time, not by content, when a shell command's changes are measured.

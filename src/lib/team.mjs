@@ -20,7 +20,8 @@ function readBoard(ctx) {
   for (const f of ctx.git.zlist(['ls-tree', '-z', '--name-only', head.sha, 'members/'])) {
     let v; try { v = JSON.parse(ctx.git.fileAt(head.sha, f)); } catch { continue; } // one broken file must not stop everyone
     if (!NAME.test(v?.developer ?? '') || f !== `members/${v.developer}.json` || typeof v.items !== 'object' || Number.isNaN(Date.parse(v.expires))) continue;
-    people.push({ developer: v.developer, at: v.at, expires: v.expires, workers: Math.max(0, Math.min(500, Number(v.workers) || 0)), items: Object.keys(v.items).filter((k) => typeof k === 'string' && k.length < 80), done: v.done && typeof v.done === 'object' ? v.done : {} });
+    const handoffs = Object.fromEntries(Object.entries(v.handoffs && typeof v.handoffs === 'object' ? v.handoffs : {}).filter(([k, to]) => k.length < 80 && NAME.test(String(to))));
+    people.push({ developer: v.developer, at: v.at, expires: v.expires, workers: Math.max(0, Math.min(500, Number(v.workers) || 0)), items: Object.keys(v.items).filter((k) => typeof k === 'string' && k.length < 80), done: v.done && typeof v.done === 'object' ? v.done : {}, skills: Array.isArray(v.skills) ? v.skills.filter((s) => NAME.test(String(s))).slice(0, 50) : [], handoffs });
   }
   return { tip: head.sha, people };
 }
@@ -47,20 +48,40 @@ export async function syncTeam(ctx, { release = false } = {}) {
     const busy = projectWork(leaves(d.items)).filter((x) => !isVerified(x) && ['assigned', 'in_progress', 'implemented', 'interrupted'].includes(x.impl)).map((x) => x.id);
     const room = Math.max(0, Math.min(ctx.config.concurrency.maxWorkers, shared ? shared - used : Infinity) - activeWorkers(d).length); // never hold more than can start
     const elsewhere = new Set(people.filter((p) => p.developer !== me).flatMap((p) => Object.keys(p.done))); // finished by somebody else: pulled, never built again
-    const want = release ? [] : candidates(ctx, d).filter((c) => c.role === 'builder' && !isCapability(c.item) && !claims[c.item.id] && !elsewhere.has(c.item.id)).map((c) => c.item.id).slice(0, room);
+    // Skills and handoffs: a task handed to somebody is theirs to take; a workstream only another active developer names is left to them.
+    const skills = ctx.config.team.skills ?? []; const handed = {}; for (const p of people) for (const [id, to] of Object.entries(p.handoffs)) if (p.developer !== me || to !== me) handed[id] = { from: p.developer, to };
+    const mineToGive = d.meta.team?.handoffs ?? {};
+    const leftToOthers = (it) => { const h = handed[it.id] ?? (mineToGive[it.id] ? { to: mineToGive[it.id] } : null); if (h) return h.to !== me; const ws = it.workstream ?? 'default'; return !skills.includes(ws) && others.some((p) => p.skills.includes(ws)); };
+    const rank = (it) => (handed[it.id]?.to === me ? 0 : skills.includes(it.workstream ?? 'default') ? 1 : 2);
+    const want = release ? [] : candidates(ctx, d).filter((c) => c.role === 'builder' && !isCapability(c.item) && !claims[c.item.id] && !elsewhere.has(c.item.id) && !leftToOthers(c.item)).sort((x, y) => rank(x.item) - rank(y.item)).map((c) => c.item.id).slice(0, room);
     const lost = busy.filter((id) => claims[id]);
     const expires = nowIso(release ? now : now + lease); const items = Object.fromEntries((release ? [] : [...busy.filter((id) => !claims[id]), ...want]).map((id) => [id, nowIso(now)]));
     const done = Object.fromEntries(projectWork(leaves(d.items)).filter((x) => isVerified(x) && x.commit).map((x) => [x.id, x.commit]));
-    const mine = { developer: me, at: nowIso(now), expires, workers: activeWorkers(d).length, items, done }; const old = people.find((p) => p.developer === me);
-    const same = old && old.workers === mine.workers && JSON.stringify(old.items) === JSON.stringify(Object.keys(items)) && JSON.stringify(old.done) === JSON.stringify(done) && Date.parse(old.expires) - now > lease / 2;
+    // A handoff ends once the other developer holds the task or has finished it.
+    const handoffs = Object.fromEntries(Object.entries(mineToGive).filter(([id, to]) => !(claims[id]?.developer === to) && !elsewhere.has(id)));
+    const mine = { developer: me, at: nowIso(now), expires, workers: activeWorkers(d).length, items, done, skills, handoffs }; const old = people.find((p) => p.developer === me);
+    const same = old && old.workers === mine.workers && JSON.stringify(old.items) === JSON.stringify(Object.keys(items)) && JSON.stringify(old.done) === JSON.stringify(done) && JSON.stringify(old.skills) === JSON.stringify(skills) && JSON.stringify(old.handoffs) === JSON.stringify(handoffs) && Date.parse(old.expires) - now > lease / 2;
     if (!same && !publish(ctx, tip, mine)) { await new Promise((r) => setTimeout(r, 50 + Math.random() * 250)); continue; }
     for (const id of Object.keys(items)) claims[id] = { developer: me, expires };
     return ctx.store.transact((x) => {
-      x.meta.team = { at: nowIso(now), developer: me, claims, others: used, sharedRemaining: shared ? Math.max(0, shared - used - activeWorkers(x).length) : null, members: people.map((p) => ({ developer: p.developer, workers: p.workers, items: p.items, active: Date.parse(p.expires) > now })), doneElsewhere: Object.assign({}, ...people.filter((p) => p.developer !== me).map((p) => Object.fromEntries(Object.keys(p.done).map((k) => [k, p.developer])))), conflicts: lost, error: null };
+      x.meta.team = { at: nowIso(now), developer: me, claims, handoffs, handedToMe: Object.keys(handed).filter((id) => handed[id].to === me), others: used, sharedRemaining: shared ? Math.max(0, shared - used - activeWorkers(x).length) : null, members: people.map((p) => ({ developer: p.developer, workers: p.workers, items: p.items, skills: p.skills, active: Date.parse(p.expires) > now })), doneElsewhere: Object.assign({}, ...people.filter((p) => p.developer !== me).map((p) => Object.fromEntries(Object.keys(p.done).map((k) => [k, p.developer])))), conflicts: lost, error: null };
       return x.meta.team;
     });
   }
   return fail('TEAM_BUSY', 'The team branch changes too quickly. It is tried again on the next step.');
+}
+
+/** Offer a task that has not started here to another developer. It is published at the next sync, and only they take it. */
+export function handOff(ctx, id, to) {
+  if (!NAME.test(String(to ?? ''))) fail('BAD_NAME', 'Name the developer as in their team settings.');
+  if (to === ctx.config.team.developer) fail('BAD_NAME', 'A task is handed to somebody else.');
+  return ctx.store.transact((d, emit) => {
+    const i = d.items[id]; if (!i) fail('UNKNOWN_ID', `There is no task ${id}.`);
+    if (!['proposed', 'ready', 'interrupted', 'failed'].includes(i.impl) || isVerified(i)) fail('STARTED', `${id} has work here. Finish it, or stop it first with: devpilot hold ${id}`);
+    d.meta.team = { ...(d.meta.team ?? {}), handoffs: { ...(d.meta.team?.handoffs ?? {}), [id]: to } };
+    emit('team.handoff', { item: id, summary: `${id} is offered to ${to}` });
+    return { item: id, to };
+  });
 }
 
 /** A task another developer finished counts here only when its commit is really part of this branch. */

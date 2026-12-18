@@ -5,7 +5,7 @@
 // the project (agent starts and protected files) refuse an action, and they say why.
 import fs from 'node:fs';
 import path from 'node:path';
-import { clip, nowIso, redact, toPosix } from '../src/lib/util.mjs';
+import { clip, matchesAny, nowIso, redact, toPosix } from '../src/lib/util.mjs';
 import { continueSession, createContext, findRoot, foreignState, isCoordinator, leaseHeld, releaseCoordinator } from '../src/lib/context.mjs';
 import { fullPath, reachesState, startsSession } from '../src/lib/guard.mjs';
 import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
@@ -65,9 +65,15 @@ const sharedItem = (ctx, w) => { const item = w.status === 'running' && ctx.stat
 function noteEdit(ctx, e) {
   const w = Object.values(ctx.state.workers).find((x) => x.agentId === e.agent_id && x.status === 'running' && !x.untracked); const item = w && sharedItem(ctx, w);
   let files = [];
-  if (['Bash', 'PowerShell'].includes(e.tool_name)) { files = shellAfter(ctx, `${e.agent_id}-${e.tool_use_id ?? ''}`) ?? []; } else {
+  if (['Bash', 'PowerShell'].includes(e.tool_name)) {
+    // Another agent of the shared folder may have saved a file meanwhile: what it edited or its task names stays its own.
+    const others = Object.values(ctx.state.workers).filter((x) => x.agentId !== e.agent_id && x.status === 'running' && !x.untracked).map((x) => sharedItem(ctx, x)).filter(Boolean);
+    files = (shellAfter(ctx, `${e.agent_id}-${e.tool_use_id ?? ''}`) ?? []).filter((f) => !others.some((o) => (o.edited ?? []).includes(f) || (matchesAny(f, o.files ?? []) && !(item && matchesAny(f, item.files ?? []))))); 
+  } else {
     const file = e.tool_input?.file_path ?? e.tool_input?.notebook_path; if (!['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(e.tool_name) || !file) return;
-    files = [toPosix(path.relative(ctx.root, path.resolve(e.cwd ?? ctx.root, file)))];
+    // The name as it is on disk: an edit of src/Base.mjs is one of src/base.mjs on Windows.
+    const real = (p) => { try { return fs.realpathSync.native(p); } catch { return fullPath(p); } };
+    files = [toPosix(path.relative(real(ctx.root), real(path.resolve(e.cwd ?? ctx.root, file))))];
   }
   const add = item ? files.filter((f) => !(item.edited ?? []).includes(f)) : [];
   if (add.length) ctx.store.transact((d) => { const i = d.items[item.id]; if (i) i.edited = [...new Set([...(i.edited ?? []), ...add])].slice(-300); });
@@ -108,7 +114,7 @@ const handlers = {
     if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
       const file = input.file_path ?? input.notebook_path; if (!file) return;
       const rel = toPosix(path.relative(fullPath(ctx.root), fullPath(path.resolve(e.cwd ?? ctx.root, file))));
-      if (STATE.test(`/${rel}`) && !/^\.devpilot\/(worktrees\/|config\.json$)/i.test(rel)) return deny('DevPilot Flow keeps its records here and changes them only itself. Use the "devpilot" command.');
+      if (STATE.test(`/${rel}`) && !(agent ? /^\.devpilot\/worktrees\//i : /^\.devpilot\/(worktrees\/|config\.json$)/i).test(rel)) return deny('DevPilot Flow keeps its records here and changes them only itself. Use the "devpilot" command.');
       const w = agent ? settleAgent(ctx, agent, path.resolve(e.cwd ?? ctx.root, file)) ?? last(ctx, agent) : null;
       if ((!w || w.untracked) && /^devpilot:/.test(String(e.agent_type ?? '')) && active(ctx)) return deny('This agent has no current assignment of DevPilot Flow, so it changes nothing. Stop and say so in one sentence.');
       if (!w || w.untracked) return;
@@ -133,7 +139,7 @@ const handlers = {
       return;
     }
     if (['Bash', 'PowerShell'].includes(tool) && active(ctx) && startsSession(input.command)) return deny('Starting another Claude Code session from a command is not allowed while DevPilot Flow runs: nobody would coordinate it, and it could answer approvals that only the user gives. Do the work in this session.');
-    if (['Bash', 'PowerShell'].includes(tool) && (forged(input.command) || reachesState(input.command, e.cwd, ctx.root))) return deny('Saved state and hooks of DevPilot Flow are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
+    if (['Bash', 'PowerShell'].includes(tool) && (forged(input.command) || reachesState(input.command, e.cwd, ctx.root, 0, !!agent))) return deny('Saved state and hooks of DevPilot Flow are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
     if (['Bash', 'PowerShell'].includes(tool) && agent) {
       // Where the agent works, or its packet, shows its ticket. A command that names another copy proves nothing.
       const c = String(input.command ?? ''); let w = e.cwd ? settleAgent(ctx, agent, path.resolve(e.cwd)) : null; if (!w?.bound) w = settleAgent(ctx, agent, c, { packetOnly: true }) ?? w; w = w ?? last(ctx, agent); const ours = /^devpilot:/.test(String(e.agent_type ?? ''));

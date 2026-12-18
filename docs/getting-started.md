@@ -37,3 +37,16 @@ A blocker stops only the task it belongs to and tasks that need it. Everything e
 ## When it is finished
 
 `/devpilot:report` writes what was built, how it was checked and what is still open. The commits are on your branch. Nothing was pushed unless you turned pull requests on.
+
+## See it work first
+
+From the plugin folder, `node examples/demo/run-demo.mjs` runs six short demonstrations in temporary made-up projects, in a few minutes and without tokens. The engine, Git, tests and saved state are real. The agents are scripted and the pull request service is simulated, so they show how the work is organised, not what a model would write.
+
+- A: a new project from an idea, with one approval, a seeded defect, its fix and five review cycles.
+- B: an existing project, two tasks built at the same time, and only the affected checks run.
+- C: a skill made from repeated work, reviewed, used and kept for the next session.
+- D: pull request 1 stays the same while work goes on, waits for a person's approval and merge, then pull request 2 follows.
+- E: a lost session is recovered, a conflict is solved, and the four operating modes next to other plugins.
+- F: a real blocker, a recommended decision that releases the task, pause and resume, status, the dashboard and the final report.
+
+Run single ones with their letters, for example `node examples/demo/run-demo.mjs D F`.

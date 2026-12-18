@@ -122,13 +122,13 @@ export function askAboutGates(ctx, d, emit) {
   }
 }
 
-/** Clear a gate that needs outside evidence. Security and production gates can only be cleared by a user approval. */
+/** Clear a gate that needs outside evidence. Security, acceptance, release and production gates can only be cleared by a user approval. */
 export function clearGate(ctx, d, emit, gateId, { evidence, approval = null }) {
   for (const it of Object.values(d.items)) {
     const g = it.gates?.find((x) => x.id === gateId);
     if (!g) continue;
     if (g.status === 'cleared') return g;
-    if (['security-approval', 'production', 'decision'].includes(g.kind)) {
+    if (BY_USER.has(g.kind)) {
       const a = d.approvals[approval];
       if (!a || a.status !== 'approved' || a.binding !== gateBinding(it, g)) fail('NEEDS_USER', `${gateId} can only be cleared by the user. Ask with: devpilot gate request ${gateId}`);
     } else if (!evidence) fail('NO_EVIDENCE', `Give the evidence that ${gateId} is met.`);
@@ -139,6 +139,7 @@ export function clearGate(ctx, d, emit, gateId, { evidence, approval = null }) {
   }
   return fail('UNKNOWN_GATE', `There is no gate ${gateId}.`);
 }
+const BY_USER = new Set(['security-approval', 'uat', 'release', 'production', 'decision']);
 export const gateBinding = (it, g) => hashOf(['gate', g.id, g.kind, g.title, it.scope]);
 export function requestGate(ctx, d, emit, gateId) {
   const it = Object.values(d.items).find((x) => x.gates?.some((g) => g.id === gateId));

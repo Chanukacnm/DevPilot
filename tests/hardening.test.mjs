@@ -272,3 +272,29 @@ test('hooks: a generated agent is held to the tools its AGENT.md names', async (
   assert.match(hook('pre-tool', { ...base, tool_name: 'Write', tool_input: { file_path: path.join(copy, 'a.txt'), content: 'x' } }).hookSpecificOutput.permissionDecisionReason, /does not use Write/);
   assert.equal(hook('pre-tool', { ...base, tool_name: 'Edit', tool_input: { file_path: path.join(copy, 'README.md') } }), null, 'a named tool is allowed');
 });
+
+test('hooks: an agent cannot change the settings in .devpilot/config.json, by an edit or a shell command', async (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const [a] = (await advance(ctx)).started;
+  ctx.store.transact((d) => { d.workers[a.id].toolUseId = 'u-a'; d.meta.activation = { ...(d.meta.activation ?? {}), status: 'ACTIVE' }; }); agentStarted(ctx, { agentId: 'b1', agentType: `devpilot:${a.agent}` });
+  const file = path.join(root, '.devpilot', 'config.json'); const base = { cwd: root, session_id: 'session-1', agent_id: 'b1', agent_type: `devpilot:${a.agent}` };
+  assert.equal(hook('pre-tool', { ...base, tool_name: 'Write', tool_input: { file_path: file, content: '{}' } }).hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(hook('pre-tool', { ...base, tool_name: 'Bash', tool_input: { command: 'echo {} > .devpilot/config.json' } }).hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(reachesState('echo {} > .devpilot/config.json', root, root), false, 'the user\'s own session may change its settings');
+  assert.equal(reachesState('cat .devpilot/config.json', root, root, 0, true), false, 'reading them is fine');
+});
+
+test("hooks: in the shared folder a shell command does not take a file another running agent edited, and an edit's name is the one on disk", async (t) => {
+  const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' } } }); start(ctx, [task('T1', { files: ['src/t1.mjs'] }), task('T2', { files: ['src/t2.mjs'] })]);
+  const started = (await advance(ctx)).started; const a = started.find((w) => w.item === 'T1'); const b = started.find((w) => w.item === 'T2'); assert.ok(a && b, 'both run in the shared folder');
+  ctx.store.transact((d) => { d.workers[a.id].toolUseId = 'u-a'; d.workers[b.id].toolUseId = 'u-b'; }); agentStarted(ctx, { agentId: 'b1', agentType: `devpilot:${a.agent}` }); agentStarted(ctx, { agentId: 'b2', agentType: `devpilot:${b.agent}` });
+  const e = { cwd: root, session_id: 'session-1', agent_id: 'b1', agent_type: `devpilot:${a.agent}`, tool_name: 'Bash', tool_use_id: 'c1', tool_input: { command: 'node gen.mjs' } };
+  hook('pre-tool', e);
+  fs.mkdirSync(path.join(root, 'src'), { recursive: true }); fs.writeFileSync(path.join(root, 'src/t1.mjs'), 'x'); fs.writeFileSync(path.join(root, 'src/t2.mjs'), 'y'); fs.writeFileSync(path.join(root, 'later.txt'), 'z');
+  ctx.store.transact((d) => { d.items.T2.edited = ['later.txt']; });
+  hook('post-tool', { ...e, tool_response: {} });
+  assert.deepEqual([...ctx.state.items.T1.edited].sort(), ['src/t1.mjs'], 'src/t2.mjs is named by T2 and later.txt was edited by its agent');
+  if (process.platform === 'win32') {
+    const w = { cwd: root, session_id: 'session-1', agent_id: 'b1', agent_type: `devpilot:${a.agent}`, tool_name: 'Edit', tool_input: { file_path: path.join(root, 'SRC', 'Base.mjs') } };
+    hook('pre-tool', w); hook('post-tool', { ...w, tool_response: {} }); assert.ok(ctx.state.items.T1.edited.includes('src/base.mjs'), ctx.state.items.T1.edited.join(', '));
+  }
+});

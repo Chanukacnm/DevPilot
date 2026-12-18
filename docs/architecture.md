@@ -46,6 +46,10 @@ Each task has four separate states, because "done" means something different in 
 - delivery: none, committed, queued, pull request open, merged
 - activation: only for tasks that need approval before production
 
+Later phases are kept apart as gates that the plan gives a task: `qa` (quality assurance), `live-integration` (a test against the real services, with evidence), `uat` (acceptance by people), `release` (release readiness) and `production`. They never hold back implementation or review. `uat`, `release` and `production` are cleared only by your typed approval (`devpilot gate request G-3`, then `approve A-7`). `devpilot show T7` lists every phase of a task in order with its state; a phase the plan did not ask for shows as not applicable.
+
+Reviews are done by agents that did not build the task and cannot change files. The first review of a task is a full code review. Later cycles each look at one focus: requirements, then security, then error handling, concurrency and regression risk, then final acceptance. A high-risk task gets the security reviewer for the security focus. A task whose own words are about speed, load or resources gets the performance reviewer for the concurrency focus. Other cycles use the focused reviewer.
+
 A task is verified when its last review was clean and covered exactly the current content, all criteria are met, no blocking finding is open, every affected check has a valid passing result and no secret was added. The commit contains exactly that content.
 
 ## Reviews

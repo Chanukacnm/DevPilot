@@ -44,7 +44,25 @@ export const isVerified = (i) => i.verification === 'verified';
 /** A dependency is met once its code is verified and committed, because that is what dependants build on. */
 export const satisfiesDependents = (i) => isVerified(i) && i.delivery !== 'none';
 
-const WAITS_ONLY_LATER = new Set(['production', 'qa']); // these hold activation and acceptance, never implementation
+const WAITS_ONLY_LATER = new Set(['qa', 'live-integration', 'uat', 'release', 'production']); // these hold acceptance, release and activation, never implementation
+
+/**
+ * The phases of a task in order. Implementation, technical verification and delivery always apply. Quality assurance, a test against
+ * live services, acceptance by people, release readiness and production apply when the plan gives the task a gate of that kind.
+ */
+export function phases(item) {
+  const gate = (kind) => { const gs = (item.gates ?? []).filter((g) => g.kind === kind); return !gs.length ? 'not_applicable' : gs.every((g) => g.status === 'cleared') ? 'done' : 'waiting'; };
+  return [
+    { phase: 'implementation', status: item.impl === 'implemented' ? 'done' : item.impl },
+    { phase: 'technical verification', status: isVerified(item) ? 'done' : item.verification },
+    { phase: 'quality assurance', status: gate('qa') },
+    { phase: 'live integration', status: gate('live-integration') },
+    { phase: 'user acceptance', status: gate('uat') },
+    { phase: 'delivery', status: item.delivery === 'merged' ? 'done' : item.delivery },
+    { phase: 'release readiness', status: gate('release') },
+    { phase: 'production', status: item.activation === 'active' ? 'done' : item.activation },
+  ];
+}
 export function openGates(state, item) {
   const out = [];
   for (const n of ancestors(state.items, item)) {

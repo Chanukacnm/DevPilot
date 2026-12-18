@@ -15,11 +15,12 @@ import { briefing, waitingFor } from '../src/lib/continuation.mjs';
 import { finalReport, metrics, overview, progress, statusText } from '../src/lib/report.mjs';
 import { configFile, normaliseConfig, saveConfig } from '../src/lib/config.mjs';
 import { ancestors, leaves } from '../src/lib/plan.mjs';
+import { phases } from '../src/lib/lifecycle.mjs';
 import { checkAmend, finishMerge, retryRoute } from '../src/lib/delivery.mjs';
 import { requestApproval } from '../src/lib/approvals.mjs';
 import { exportCapability, rollback, runScript, unpublish } from '../src/lib/capabilities.mjs';
 import { coverage, importSource } from '../src/lib/registry.mjs';
-import { syncTeam } from '../src/lib/team.mjs';
+import { handOff, syncTeam } from '../src/lib/team.mjs';
 import { scanRepository } from '../src/lib/identity.mjs';
 import { askToAcceptRisk, findingsOf, reviewsOf } from '../src/lib/review.mjs';
 import { GIT_BUSY } from '../src/lib/workers.mjs';
@@ -83,7 +84,7 @@ const commands = {
   metrics() { const ctx = project(); json(metrics(ctx)); },
   show() {
     const ctx = project(); const d = ctx.state; const id = need(words[0], 'An ID'); const hit = ['items', 'findings', 'reviews', 'workers', 'evidence', 'decisions', 'blockers', 'approvals', 'prs', 'commits', 'instructions', 'sources', 'capabilities', 'patterns', 'stages', 'snapshots'].map((c) => d[c][id]).find(Boolean);
-    if (!hit) fail('UNKNOWN_ID', `Nothing has the ID ${id}.`); json(d.items[id] ? { ...hit, reviews: reviewsOf(d, hit), findings: findingsOf(d, hit) } : hit);
+    if (!hit) fail('UNKNOWN_ID', `Nothing has the ID ${id}.`); json(d.items[id] ? { ...hit, phases: phases(hit), reviews: reviewsOf(d, hit), findings: findingsOf(d, hit) } : hit);
   },
   tasks() { const ctx = project(); const o = overview(ctx); const list = o.tasks.filter((t) => !words[0] || t.group === words[0] || t.workstream === words[0]); show(list, list.map((t) => `${t.id.padEnd(10)} ${t.status.padEnd(26)} ${t.title}${t.cycle ? `  [${t.cycle}/${t.cycles} reviews${t.findings.open ? `, ${t.findings.open} open` : ''}]` : ''}${t.detail ? `\n           ${t.detail}` : ''}`).join('\n') || 'No tasks'); },
   import() { const ctx = project(); const kind = flags.instructions ? 'instructions' : 'requirements'; const raw = readJson(configFile(ctx.root)); const files = [...words, ...many(flags.instructions), ...many(flags.requirements)]; need(files.length, 'A file');
@@ -145,7 +146,7 @@ const commands = {
     if (words[0] === 'export') { const ctx = project(); const to = path.resolve(need(words[1], 'A file')); if (fs.existsSync(to)) fail('EXISTS', `${to} exists already. Choose another name.`); writeJson(to, exportProfile(ctx, ctx.state, readJson(configFile(ctx.root)), path.basename(to, '.json'))); return print(`Saved ${to}. Add the stack and rules you want to reuse, then use it with: devpilot init --profile ${to}`); }
     return print(`Supplied profiles: ${shippedProfiles().join(', ')}. Use one with: devpilot init --profile <name or file>`);
   },
-  async team() { const ctx = project(); if (!ctx.config.team.enabled) return print('Team coordination is off'); if (words[0] === 'sync') { claimCoordinator(ctx); await syncTeam(ctx); } const t = ctx.state.meta.team; return show(t, t?.members?.map((m) => `${m.developer}: ${m.active ? `${m.workers} worker(s), ${m.items.join(', ') || 'no tasks'}` : 'not active'}`).join('\n') ?? 'Not synchronized yet'); },
+  async team() { const ctx = project(); if (!ctx.config.team.enabled) return print('Team coordination is off'); if (words[0] === 'handoff') { const r = handOff(ctx, need(words[1], 'A task ID'), need(words[2], 'A developer')); claimCoordinator(ctx); await syncTeam(ctx); return print(`${r.item} is offered to ${r.to}`); } if (words[0] === 'sync') { claimCoordinator(ctx); await syncTeam(ctx); } const t = ctx.state.meta.team; return show(t, t?.members?.map((m) => `${m.developer}: ${m.active ? `${m.workers} worker(s), ${m.items.join(', ') || 'no tasks'}` : 'not active'}`).join('\n') ?? 'Not synchronized yet'); },
   async dashboard() {
     const ctx = project(); const { startDashboard, dashboardInfo, stopDashboard } = await import('../src/dashboard/server.mjs'); const sub = words[0];
     if (sub === 'stop') return print((await stopDashboard(ctx)) ? 'The dashboard is stopped' : 'The dashboard is not running');
@@ -167,7 +168,7 @@ Questions   approvals, decisions, decision add, gate request <ID>, blockers, blo
 Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
 Delivery    delivery [check | retry | amend | accept]
 Own tools   capabilities, capability run|rollback|off|export
-Monitoring  dashboard [stop], team [sync]
+Monitoring  dashboard [stop], team [sync | handoff <task> <developer>]
 
 Add --json for machine-readable output. Approvals are given by the user in the chat: approve A-1`); },
 };

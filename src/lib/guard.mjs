@@ -34,10 +34,10 @@ export const startsSession = (command) => /(?:^|[;&|(\n`]\s*)(?:[^\s;&|]*[\\/])?
  * and "-C". Patterns are not expanded: a command that may change something and names .devpilot itself, its working copy
  * folder or a pattern there, counts as reaching the state. So do the copy ID files in the Git folder.
  */
-export function reachesState(command, cwd, root, depth = 0) {
+export function reachesState(command, cwd, root, depth = 0, agent = false) {
   // In bash a backslash escapes the next letter (st\ate is state); on Windows it separates folders. Both readings count.
-  if (depth === 0 && /\\/.test(String(command)) && reachesState(String(command).replace(/\\(.)/g, '$1'), cwd, root, 1)) return true;
-  if (depth === 0 && /\$/.test(String(command))) { const x = expand(command); if (x !== String(command) && reachesState(x, cwd, root, 1)) return true; }
+  if (depth === 0 && /\\/.test(String(command)) && reachesState(String(command).replace(/\\(.)/g, '$1'), cwd, root, 1, agent)) return true;
+  if (depth === 0 && /\$/.test(String(command))) { const x = expand(command); if (x !== String(command) && reachesState(x, cwd, root, 1, agent)) return true; }
   // "git clean -x" deletes ignored files, and the saved state is one of them.
   for (const m of String(command).matchAll(/\bgit(?:\.exe)?["']?\b[^;&|\n]*?\bclean\b([^;&|\n]*)/gi)) if (/(?:^|\s)-[a-wyz]*x/i.test(m[1])) return true;
   const home = low(path.resolve(root, '.devpilot')); const git = low(path.resolve(root, '.git'));
@@ -51,7 +51,7 @@ export function reachesState(command, cwd, root, depth = 0) {
   let here = path.resolve(cwd ?? root); let move = false; let into = false; let shell = null; let flag = null;
   for (const w of list) {
     if (w.sep) { move = false; shell = null; flag = null; continue; }
-    if (flag !== null) { const inner = decoded(flag, w.text); flag = null; shell = null; if (depth < 3 && reachesState(inner, here, root, depth + 1)) return true; continue; }
+    if (flag !== null) { const inner = decoded(flag, w.text); flag = null; shell = null; if (depth < 3 && reachesState(inner, here, root, depth + 1, agent)) return true; continue; }
     if (shell && LAUNCH[shell].test(w.text)) { flag = w.text; continue; }
     const name = w.text.toLowerCase().replace(/^.*[\\/]/, '').replace(/\.exe$/, ''); shell = LAUNCH[name] ? name : shell && w.text.startsWith('-') ? shell : null;
     let word = w.text.replace(/^--?[\w-]+[=:](?=.)/, '').replace(/^\w+=(?=.)/, '').replace(/^\d*>+/, ''); if (!word) continue;
@@ -66,6 +66,8 @@ export function reachesState(command, cwd, root, depth = 0) {
     const [first = '', second = ''] = rel.split(/[\\/]/);
     if (/^(?:state|inbox)$/i.test(first)) return true;
     if (reads || target) continue;
+    // An agent writes in .devpilot only in working copies and planning documents, never in the settings.
+    if (agent && !/^(?:worktrees|docs)$/i.test(first)) return true;
     if (/[*?[\]{]/.test(first) || first === '' || (/^worktrees$/i.test(first) && (!second || /[*?[\]{]/.test(second)))) return true;
   }
   return false;

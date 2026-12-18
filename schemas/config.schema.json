@@ -243,6 +243,7 @@
             "**/*{Auth,auth}{Service,Guard,Provider,Middleware,Controller,Handler,Manager,Utils,Helper}*",
             "**/*authent*",
             "**/*authori{s,z}*",
+            "**/*authz*",
             "**/security/**",
             "**/*permission*",
             "**/*permission*/**",
@@ -256,6 +257,7 @@
             "**/*.prisma",
             "**/*.proto",
             "**/openapi*",
+            "**/openapi/**",
             "**/shared/**",
             "**/contracts/**"
           ],
@@ -732,6 +734,15 @@
           "default": 60,
           "minimum": 5,
           "maximum": 1440
+        },
+        "skills": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][\\w.-]{0,39}$"
+          },
+          "description": "Workstreams this developer takes. A task of a workstream that another active developer names, and this one does not, is left to them. Empty takes any"
         }
       }
     },

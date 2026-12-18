@@ -76,7 +76,9 @@ const outsideState = (f) => !f.startsWith('.devpilot/');
 // In the shared folder a shell command can change files as well. The changed files are noted before the command and
 // compared after it; what differs counts as the agent's. A user editing the same files at that moment is not told apart.
 const shellNote = (ctx, key) => path.join(ctx.root, '.devpilot', 'tmp', `shell-${String(key).replace(/[^\w-]/g, '_').slice(0, 120)}.json`);
-const changedNow = (ctx) => Object.fromEntries(ctx.git.dirty().map((x) => x.file).filter(outsideState).slice(0, 2000).map((f) => [f, contentOf(ctx.root, f)]));
+// Large files are compared by size and time only, so that the hook stays quick.
+const signature = (dir, f) => { try { const s = fs.lstatSync(path.join(dir, f)); return s.isFile() && s.size > 8 * 1024 * 1024 ? `${s.size}:${s.mtimeMs}` : contentOf(dir, f); } catch { return 'gone'; } };
+const changedNow = (ctx) => Object.fromEntries(ctx.git.dirty().map((x) => x.file).filter(outsideState).slice(0, 2000).map((f) => [f, signature(ctx.root, f)]));
 export function shellBefore(ctx, key) { const p = shellNote(ctx, key); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(changedNow(ctx))); }
 /** Files the command changed or made, or null when nothing was noted before it. */
 export function shellAfter(ctx, key) {
@@ -109,7 +111,7 @@ export function openWorkspace(ctx, item) {
     const dirty = ctx.git.dirty().map((d) => d.file).filter(outsideState); const mine = dirty.filter((f) => matchesAny(f, item.files));
     if (mine.length) fail('DIRTY_FILES', `${item.id} needs files that have uncommitted changes: ${mine.slice(0, 5).join(', ')}. Commit or stash them, so that your changes and the task do not mix. Work continues by itself then.`, { files: mine });
     keepDrafts(ctx, item, dirty);
-    return { workspace: '', base, opened, before: Object.fromEntries(dirty.slice(0, 2000).map((f) => [f, contentOf(ctx.root, f)])) };
+    return { workspace: '', base, opened, before: Object.fromEntries(dirty.slice(0, 2000).map((f) => [f, signature(ctx.root, f)])) };
   }
   const rel = path.posix.join('.devpilot', 'worktrees', item.id);
   const dir = path.join(ctx.root, rel);
@@ -211,7 +213,7 @@ export function leftBehind(ctx, item) {
   const mixed = []; const unnamed = []; const others = [];
   for (const { file: f, code } of ctx.git.dirty()) {
     if (!outsideState(f) || matchesAny(f, item.files) || ownedByBusy(ctx, item, f)) continue;
-    const was = item.before?.[f]; if (was !== undefined && was === contentOf(ctx.root, f)) continue;
+    const was = item.before?.[f]; if (was !== undefined && was === signature(ctx.root, f)) continue;
     const edited = (item.edited ?? []).includes(f);
     if ((item.reported ?? []).includes(f) || (edited && was !== undefined)) { if (was !== undefined) mixed.push(f); } else if (code !== '??' && was === undefined) (edited ? unnamed : others).push(f);
   }

@@ -56,7 +56,11 @@ There is at most one open pull request for each route, and it does not change wh
 ## Several developers
 
 ```json
-{ "team": { "enabled": true, "developer": "ann", "sharedLimit": 12 } }
+{ "team": { "enabled": true, "developer": "ann", "sharedLimit": 12, "skills": ["web"] } }
 ```
 
-Each developer needs the same plan and a different name. Task claims and worker counts are shared through the branch `devpilot/coordination`. It contains task IDs, the chosen names, counts and times, nothing else.
+Each developer needs the same plan and a different name. Task claims and worker counts are shared through the branch `devpilot/coordination`. It contains task IDs, the chosen names, workstream names, counts and times, nothing else.
+
+`skills` lists the workstreams of the plan that a developer takes. A task of a workstream that another active developer names, and you do not, is left to them; your own workstreams come first. An empty list takes any task. `sharedLimit` caps the workers of everybody together.
+
+`devpilot team handoff T7 ben` offers a task that has not started here to ben. Only ben takes it, before his other work, and the offer ends once he holds it. A task that needs another developer's finished task waits until that commit is part of your branch.
