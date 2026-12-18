@@ -195,7 +195,8 @@ export function leftBehind(ctx, item) {
   for (const { file: f, code } of ctx.git.dirty()) {
     if (!outsideState(f) || matchesAny(f, item.files) || ownedByBusy(ctx, item, f)) continue;
     const was = item.before?.[f]; if (was !== undefined && was === contentOf(ctx.root, f)) continue;
-    if ((item.reported ?? []).includes(f)) { if (was !== undefined) mixed.push(f); } else if (code !== '??' && was === undefined) ((item.edited ?? []).includes(f) ? unnamed : others).push(f);
+    const edited = (item.edited ?? []).includes(f);
+    if ((item.reported ?? []).includes(f) || (edited && was !== undefined)) { if (was !== undefined) mixed.push(f); } else if (code !== '??' && was === undefined) (edited ? unnamed : others).push(f);
   }
   return { mixed: mixed.sort(), unnamed: unnamed.sort(), others: others.sort() };
 }

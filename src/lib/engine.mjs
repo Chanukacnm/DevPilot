@@ -164,7 +164,8 @@ export function settle(ctx) {
 /** Commit every verified task. A task that conflicts with newer commits goes back to a fixer with the conflict marked. */
 const mayCommit = (ctx, i) => ctx.config.commits.auto || isCapability(i) || (i.commitAnswer?.status === 'approved' && i.commitAnswer.snapshot === i.snapshot);
 /** Verified tasks that may be committed now. */
-export const toCommit = (ctx, d) => leaves(d.items).filter((i) => isVerified(i) && i.delivery === 'none' && mayCommit(ctx, i) && !heldBy(d, i));
+const waitsFor = (d, i) => (i.after ?? []).filter((id) => d.items[id] && !['committed', 'merged'].includes(d.items[id].delivery));
+export const toCommit = (ctx, d) => leaves(d.items).filter((i) => isVerified(i) && i.delivery === 'none' && mayCommit(ctx, i) && !heldBy(d, i) && !waitsFor(d, i).length);
 export function commitVerified(ctx, { quick = false } = {}) {
   const made = []; if (restricted(ctx.state, 'commits')) return made; const wait = quick ? { timeoutMs: 3_000 } : {};
   // With Git busy, a quick pass leaves the commits to the background process, which waits for Git.
@@ -312,7 +313,7 @@ export function reportStalled(ctx) {
   const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !heldBy(d0, i) && !openGates(d0, i).length && !openBlockers(d0).some((b) => b.item === i.id) && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
   if (!stuck.length) return [];
   return ctx.store.transact((d, emit) => stuck.map((i) => {
-    const why = isVerified(i) ? ['it is verified but was not committed'] : verificationProblems(scoped(ctx, i), d, i).map((p) => p.text);
+    const why = isVerified(i) ? [waitsFor(d, i).length ? `it waits for ${waitsFor(d, i).join(', ')} to be committed, because it uses files of ${waitsFor(d, i).length > 1 ? 'them' : 'it'}` : 'it is verified but was not committed'] : verificationProblems(scoped(ctx, i), d, i).map((p) => p.text);
     return addBlocker(ctx, d, emit, { item: i.id, kind: 'technical', title: `${i.id} stopped moving without a known reason`, evidence: `State: ${i.impl}, ${i.verification}, ${i.delivery}, review ${i.cycle}\n${why.join('\n')}`, source: 'stalled' });
   }));
 }

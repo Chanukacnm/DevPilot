@@ -237,15 +237,18 @@
           "type": "array",
           "default": [
             "**/auth/**",
-            "**/*auth*",
+            "**/*auth.*",
+            "**/*authentication*",
+            "**/*authorization*",
             "**/security/**",
             "**/*permission*",
             "**/*permission*/**",
             "**/crypto/**",
             "**/migrations/**",
             "**/*.sql",
-            "**/*schema*",
-            "**/*schema*/**",
+            "**/schema.*",
+            "**/schema/**",
+            "**/*.prisma",
             "**/*.proto",
             "**/openapi*",
             "**/shared/**",
@@ -254,7 +257,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Sensitive areas: a change touching these files widens the next review and runs every check"
+          "description": "Sensitive areas: a change touching these files widens the next review and runs every check. Tests and documents do not count"
         }
       }
     },

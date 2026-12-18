@@ -11,6 +11,7 @@ import path from 'node:path';
 import { ImpactGraph } from './impact.mjs';
 import { clip, fail, hashOf, insideRoot, matchesAny, nowIso, redact, shortId, toPosix, uniq } from './util.mjs';
 import { leftOut, taskDir } from './workspace.mjs';
+import { sensitiveFiles } from './review.mjs';
 
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
 
@@ -71,7 +72,7 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
   const touched = new Set(changed);
   const broad = changed.filter((f) => matchesAny(f, ctx.config.tests.broadTriggers));
   // Authentication, permissions, cryptography, schemas, contracts and shared code: a mistake there shows up far away.
-  const sensitive = changed.filter((f) => matchesAny(f, ctx.config.review.expandOn));
+  const sensitive = sensitiveFiles(ctx, changed);
   const gone = changed.filter((f) => !graph.files.has(f)); // a deleted file is in nobody's closure, so look at names too
   const mapped = new Set(ctx.config.tests.mappings.filter((m) => changed.some((f) => matchesAny(f, m.paths))).flatMap((m) => m.units));
   // The full run before delivery is the safety net for everything the analysis cannot see, so there it is not asked.
@@ -239,13 +240,26 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
 }
 const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
-/** Files that the task's files import, that Git does not have yet, and that are not part of the task: the commit would lack them. */
+/**
+ * Files the change needs that Git does not have and the commit would not hold. `own` were made by the task: it has to
+ * include them. `user` may be the user's: they are asked. `waits` belong to another task that is not committed yet.
+ * Only imports count, and files the agent wrote itself: a folder the code reads or a file a test writes is not needed.
+ */
 function outsideImports(ctx, item, graph, files) {
-  if (!files.length) return [];
-  const tracked = new Set(ctx.git.at(taskDir(ctx, item)).zlist(['ls-files', '-z']).map(toPosix)); const mine = new Set(files); const out = new Set();
-  const others = (x) => Object.values(ctx.state.items).some((o) => o.id !== item.id && o.files?.length && matchesAny(x, o.files) && !['committed', 'merged'].includes(o.delivery));
-  for (const f of files) for (const x of graph.direct(f).imports) if (!tracked.has(x) && !mine.has(x) && !x.startsWith('.devpilot/') && item.before?.[x] === undefined && !others(x)) out.add(x);
-  return [...out].sort();
+  const out = { own: [], user: [], waits: [] }; if (!files.length) return out;
+  const tracked = new Set(ctx.git.at(taskDir(ctx, item)).zlist(['ls-files', '-z']).map(toPosix)); const mine = new Set(files); const seen = new Set(); const edited = new Set(item.edited ?? []);
+  const other = (x) => Object.values(ctx.state.items).find((o) => o.id !== item.id && o.files?.length && matchesAny(x, o.files) && !['committed', 'merged'].includes(o.delivery));
+  for (const f of files) {
+    const d = graph.direct(f);
+    for (const x of d.deps) {
+      if (seen.has(x) || tracked.has(x) || mine.has(x) || x.startsWith('.devpilot/') || !(d.imports.has(x) || edited.has(x))) continue; seen.add(x);
+      const o = other(x);
+      if (o) out.waits.push({ file: x, task: o.id });
+      else if (item.workspace || edited.has(x)) out.own.push(x);
+      else out.user.push(x); // in the shared folder: there before the task, or made by somebody the plugin cannot see
+    }
+  }
+  return out;
 }
 
 /** With `complete`, files that the change needs but Git ignores are listed too. */

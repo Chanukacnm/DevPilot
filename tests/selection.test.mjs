@@ -108,6 +108,8 @@ test('a change in a sensitive area runs every check', (t) => {
   for (const c of ['git init -q', 'git add -A']) execSync(c, { cwd: dir });
   const ctx = { config: normaliseConfig({ tests: { discover: [{ pattern: 'tests/**/*.test.mjs', command: ['node', '--test', '{file}'] }] } }), git: gitAt(dir), state: { evidence: {} } };
   assert.match(selectChecks(ctx, { dir, changed: ['src/auth/login.mjs'] }).selected[0]?.reason ?? '', /sensitive area/); assert.equal(selectChecks(ctx, { dir, changed: ['src/c.mjs'] }).selected.length, 0);
+  for (const f of ['src/AuthorCard.jsx', 'docs/authoring.md', 'tests/schema.test.mjs', 'docs/auth/setup.md']) assert.doesNotMatch(selectChecks(ctx, { dir, changed: [f] }).selected.map((x) => x.reason).join(' '), /sensitive area/, f);
+  for (const f of ['src/userAuth.ts', 'db/schema.sql', 'prisma/schema.prisma']) assert.match(selectChecks(ctx, { dir, changed: [f] }).selected[0]?.reason ?? '', /sensitive area/, f);
 });
 
 test('runner settings with <rootDir>, YAML lists and flow lists, command strings in Python and npm scripts belong to the check', (t) => {
@@ -117,9 +119,18 @@ test('runner settings with <rootDir>, YAML lists and flow lists, command strings
   uses(t, { 'tests/a.test.mjs': T, '.mocharc.yml': 'require: [tests/setup.js, tests/more.js]\n', 'tests/setup.js': '', 'tests/more.js': '' }, ['tests/setup.js', 'tests/more.js']);
   uses(t, { 'tests/test_cli.py': "import subprocess\nsubprocess.run('python bin/cli.py --help', shell=True)\n", 'bin/cli.py': '' }, 'bin/cli.py', { command: ['python', '-m', 'pytest'] });
   uses(t, { 'tests/a.test.mjs': `${T}execSync('npm run cli');`, 'package.json': '{ "scripts": { "cli": "node bin/cli.mjs" } }', 'bin/cli.mjs': '' }, 'bin/cli.mjs');
+  uses(t, { 'tests/a.test.mjs': T, 'jest.config.js': "module.exports = { setupFilesAfterEnv: ['<rootDir>/tests/setup.js'] };\n", 'tests/setup.js': '' }, 'tests/setup.js');
+  uses(t, { 'tests/a.test.mjs': T, '.mocharc.yml': 'require:\n  - tests/setup.js # loads the fixtures\n', 'tests/setup.js': '' }, 'tests/setup.js');
+  uses(t, { 'tests/a.test.mjs': T, '.mocharc.yml': 'require: [\n  tests/setup.js,\n  tests/more.js\n]\n', 'tests/setup.js': '', 'tests/more.js': '' }, ['tests/setup.js', 'tests/more.js']);
+  // "npm test" in a comment runs nothing.
+  const c = closure(t, { 'tests/a.test.mjs': `${T}// run npm test before you push\n`, 'package.json': '{ "scripts": { "test": "node --test tests/" } }', 'tests/b.test.mjs': T });
+  assert.ok(!c.files.includes('tests/b.test.mjs'), c.files.join(', '));
 });
 
-test('Python: project code outside the usual roots is a reason for doubt, folders of other files are not', (t) => {
-  doubts(t, { 'tests/test_a.py': 'from app.calc import add\n', 'backend/app/calc.py': 'def add(a, b): return a + b\n', 'pyproject.toml': '[tool.pytest.ini_options]\npythonpath = ["backend"]\n' }, { command: ['python', '-m', 'pytest'] });
+test('Python: the configured path is followed, project packages elsewhere are a reason for doubt, modules and folders of other files are not', (t) => {
+  const py = { command: ['python', '-m', 'pytest'] };
+  uses(t, { 'tests/test_a.py': 'from app.calc import add\n', 'backend/app/calc.py': 'def add(a, b): return a + b\n', 'pyproject.toml': '[tool.pytest.ini_options]\npythonpath = ["backend"]\n' }, 'backend/app/calc.py', py);
+  doubts(t, { 'tests/test_a.py': 'from app.calc import add\n', 'backend/app/__init__.py': '', 'backend/app/calc.py': 'def add(a, b): return a + b\n' }, py);
+  for (const [imp, file] of [['import celery', 'proj/celery.py'], ['import redis', 'proj/redis.py'], ['import json', 'lib/json.py']]) assert.equal(closure(t, { 'tests/test_a.py': `${imp}\n`, [file]: 'x = 1\n', 'proj/__init__.py': '' }, py).uncertain, null, imp);
   for (const [imp, folder] of [['import json', 'tests/json/a.json'], ['from email.mime.text import MIMEText', 'email/welcome.html'], ['import docker', 'docker/Dockerfile']]) assert.equal(closure(t, { 'tests/test_a.py': `${imp}\n`, [folder]: 'x' }, { command: ['python', '-m', 'pytest'] }).uncertain, null, imp);
 });

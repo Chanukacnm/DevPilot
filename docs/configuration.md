@@ -18,7 +18,7 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `review.earlyExit` * | off | Stop after the first clean review |
 | `review.blocking` * | critical, high, medium | Findings that must be fixed |
 | `review.attemptsPerFinding` * | 3 | After that you are asked |
-| `review.expandOn` * | auth, security, schema and similar | A fix in these files widens the next review |
+| `review.expandOn` * | auth, security, permissions, crypto, migrations, schemas, contracts and shared code | A change in these files widens the next review and runs every check. Tests and documents do not count |
 | `tests.discover` * | found in the project | File-based tests: a pattern and a command with `{file}` |
 | `tests.units` * | found in the project | Other checks, such as lint and build |
 | `tests.mappings` * | | Extra knowledge: these paths affect these checks |

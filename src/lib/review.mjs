@@ -22,6 +22,9 @@ export const isBlocking = (ctx, f) => ['test', 'engine'].includes(f.source) || !
 export const openBlocking = (ctx, d, item) => findingsOf(d, item).filter((f) => OPEN.has(f.status) && isBlocking(ctx, f));
 export const reviewsOf = (d, item) => Object.values(d.reviews).filter((r) => r.item === item.id && r.round === (item.round ?? 0)).sort((a, b) => a.cycle - b.cycle);
 
+/** Changed files in a sensitive area. Tests and documents about such an area are not the area itself. */
+export const sensitiveFiles = (ctx, files) => files.filter((f) => matchesAny(f, ctx.config.review.expandOn) && !/\.(?:md|mdx|rst|txt|adoc)$/i.test(f) && !/(^|\/)(?:tests?|__tests__|spec)\/|[._-](?:test|spec)\.[\w]+$|(^|\/)test_[^/]*\.py$/i.test(f));
+
 export function addFinding(ctx, d, emit, item, f) {
   const n = (d.meta.findingSeq ?? 0) + 1;
   d.meta.findingSeq = n;
@@ -66,7 +69,7 @@ export function reviewScope(ctx, d, item) {
   if (prev.tree === snap.tree) return { cycle, mode: 'confirm', from: prev.commit, to: snap.commit, files: [], pending, focus: FOCUS[Math.max(0, cycle - 2) % FOCUS.length] };
   if (prev.base !== snap.base) return { cycle, mode: 'expanded', from: snap.base, to: snap.commit, files: snap.files, pending, sensitive: [], moved: true, focus: cycle >= ctx.config.review.cycles ? FOCUS.at(-1) : null };
   const files = ctx.git.changedBetween(prev.commit, snap.commit);
-  const sensitive = files.filter((f) => matchesAny(f, ctx.config.review.expandOn));
+  const sensitive = sensitiveFiles(ctx, files);
   return { cycle, mode: sensitive.length || item.risk === 'high' ? 'expanded' : 'delta', from: prev.commit, to: snap.commit, files, pending, sensitive, focus: cycle >= ctx.config.review.cycles ? FOCUS.at(-1) : null };
 }
 

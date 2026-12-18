@@ -106,7 +106,7 @@ const literal = (a) => /^(['"`])((?:(?!\1)[^\\$]|\\.)*)\1$/.exec(a)?.[2] ?? null
 
 /** Runner settings as text with quoted names: <rootDir>, YAML values, list items and flow lists. */
 const unq = (x) => x.trim().replace(/^(['"])(.*)\1$/, '$2');
-const settingsText = (src) => src.replace(/<rootDir>\/?/g, './')
+const settingsText = (src) => src.replace(/<rootDir>\/?/g, './').replace(/[ \t]+#[^\n'"]*$/gm, '').replace(/\[[^\]]*\]/g, (m) => m.replace(/\s*\n\s*/g, ' '))
   .replace(/^([ \t]*-?[ \t]*[\w-]+[ \t]*:[ \t]*)\[([^\]\n]*)\][ \t]*$/gm, (m, k, l) => `${k}${l.split(',').map((x) => `"${unq(x)}"`).join(', ')}`)
   .replace(/^([ \t]*-?[ \t]*[\w-]+[ \t]*:[ \t]*)([^'"\s[{][^\n#]*)$/gm, '$1"$2"')
   .replace(/^([ \t]*-[ \t]+)([^'"\s][^\n#:]*)$/gm, '$1"$2"');
@@ -165,6 +165,7 @@ function parsePy(src) {
   return { specs: [...specs], ...fileNames(code, { python: true }), dynamic: /\b(?:import_module|__import__|spec_from_file_location|run_path|run_module)\s*\(/.test(code) };
 }
 
+const uniqList = (l) => [...new Set(l)];
 export class ImpactGraph {
   /** files: every project file, as forward-slash paths relative to dir. */
   constructor(dir, files, { mappings = [], broadTriggers = [] } = {}) {
@@ -177,7 +178,9 @@ export class ImpactGraph {
     for (const f of files) { let d = path.posix.dirname(f); while (d !== '.' && !this.folders.has(d)) { this.folders.add(d); d = path.posix.dirname(d); } }
     this.base = new Map(); this.folderBase = new Map();
     const index = (m, p) => { const k = path.posix.basename(p); if (m.has(k)) m.get(k).push(p); else m.set(k, [p]); }; for (const f of this.sorted) index(this.base, f); for (const f of this.folders) index(this.folderBase, f);
-    this.pyNames = new Set(this.sorted.filter((f) => PY.test(f)).flatMap((f) => f.replace(PY, '').split('/')));
+    // Where Python looks for top-level packages: the top, src, folders with manage.py and the configured pythonpath.
+    this.pyDirs = new Set(this.sorted.filter((f) => PY.test(f)).flatMap((f) => { const out = []; let d = path.posix.dirname(f); while (d !== '.') { out.push(d); d = path.posix.dirname(d); } return out; }));
+    this.pyRoots = uniqList(['.', 'src', ...this.sorted.filter((f) => /(^|\/)manage\.py$/.test(f)).map((f) => path.posix.dirname(f)), ...this.pythonPath()]);
     this.loadPackages();
     // package.json counts as runner settings only where it has a section for a test runner.
     this.runners = this.sorted.filter((f) => RUNNER.test(f) && (!/(^|\/)package\.json$/.test(f) || /"(?:jest|mocha|ava|vitest|c8|nyc)"\s*:/.test(this.text(f) ?? '')));
@@ -249,12 +252,22 @@ export class ImpactGraph {
     return matched ? 'unknown' : fs.existsSync(path.join(this.dir, 'node_modules', root)) ? [] : 'unknown';
   }
 
+  /** Folders named by the pythonpath setting of pytest, in pyproject.toml, pytest.ini, setup.cfg or tox.ini. */
+  pythonPath() {
+    const out = [];
+    for (const f of this.sorted.filter((x) => /(^|\/)(?:pyproject\.toml|pytest\.ini|setup\.cfg|tox\.ini)$/.test(x))) {
+      const m = /^\s*pythonpath\s*=\s*(\[[^\]]*\]|[^\n#]*)/m.exec(this.text(f) ?? ''); if (!m) continue;
+      for (const w of m[1].replace(/[[\]"',]/g, ' ').split(/\s+/).filter(Boolean)) out.push(path.posix.normalize(path.posix.join(path.posix.dirname(f), w)).replace(/\/$/, ''));
+    }
+    return out;
+  }
+
   resolvePy(from, spec) {
     const dots = /^\.+/.exec(spec)?.[0].length ?? 0;
     const rest = spec.slice(dots).split('.').filter(Boolean);
     const roots = [];
     if (dots) { let d = path.posix.dirname(from); for (let i = 1; i < dots; i++) d = path.posix.dirname(d); roots.push(d); } else {
-      roots.push('.', 'src'); let d = path.posix.dirname(from); while (d !== '.') { roots.push(d, path.posix.join(d, 'src')); d = path.posix.dirname(d); }
+      roots.push(...this.pyRoots); let d = path.posix.dirname(from); while (d !== '.') { roots.push(d, path.posix.join(d, 'src')); d = path.posix.dirname(d); }
     }
     const out = new Set();
     for (const r of roots) {
@@ -265,9 +278,12 @@ export class ImpactGraph {
         if (hits.length && n > 0) { for (let k = 1; k < n; k++) { const init = path.posix.join(r, ...rest.slice(0, k), '__init__.py'); if (this.files.has(init)) out.add(init); } break; }
       }
     }
-    // Not found: a third-party package, covered by the dependency files, unless the project has something of that name.
-    // The first part is the project's own when some Python file of the project has that folder or module name.
-    const own = rest.length && this.pyNames.has(rest[0]);
+    // Not found: a third-party package, covered by the dependency files, unless the project has a module or package of
+    // that name where Python looks for top-level ones. Then the import is the project's and something is not understood.
+    // A package elsewhere that looks like a top-level one (its folder above is no package) may be installed or put on the
+    // path by other means, so it is a doubt too. A single module of that name elsewhere, such as proj/celery.py, is not.
+    const top = (p) => this.files.has(`${p}/__init__.py`) && !this.files.has(`${path.posix.dirname(p)}/__init__.py`);
+    const own = rest.length && (this.pyRoots.some((r) => { const p = path.posix.join(r, rest[0]); return this.files.has(`${p}.py`) || this.pyDirs.has(p); }) || (this.folderBase.get(rest[0]) ?? []).some(top));
     return !out.size && rest.length && (dots || own) ? 'unknown' : [...out];
   }
 
@@ -297,7 +313,7 @@ export class ImpactGraph {
     if (OPAQUE.test(f)) res.uncertain = `what ${f} uses is not analysed`;
     const shell = SHELL.test(f);
     if (!isJs && !isPy && !shell && !MARKUP.test(f)) return res; // data files name nothing. Other languages are handled in closure()
-    const src = this.text(f);
+    const src = RUNNER.test(f) ? this.text(f)?.replace(/<rootDir>\/?/g, './') ?? null : this.text(f); // settings of a runner written as code
     if (src === null) { res.uncertain = `${f} could not be read`; return res; }
     const script = shell ? src.replace(HERE, './') : null; if (script && /(?:\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%)[\\/]/.test(script)) res.uncertain = `${f} builds file names from variables`;
     const p = isJs ? parseJs(src) : isPy ? parsePy(src) : shell ? { specs: [], dynamic: false, ...fileNames(script.replace(/(^|[\s=])((?:\.{1,2}[\\/])?[\w@-][\w@.-]*(?:[\\/][\w@.-]+)+)(?=$|[\s;"'])/gm, '$1"$2"')) } : { specs: [], dynamic: false, ...fileNames(`${src}\n${[...src.matchAll(/url\(\s*([^'")\s]+)\s*\)/g)].map((m) => JSON.stringify(m[1])).join('\n')}`) };
@@ -311,7 +327,9 @@ export class ImpactGraph {
     for (const s of p.imported ?? []) { const r = this.matching(f, path.posix.join(path.posix.dirname(f), s), { exact: true }); if (r?.length) r.forEach((x) => res.deps.add(x)); else res.uncertain ??= `${f} loads modules by a computed name`; }
     for (const s of p.names) this.named(f, s).forEach((x) => res.deps.add(x));
     // "npm run cli" runs what package.json says, so the files of that script count.
-    for (const m of (isJs || isPy ? src : '').matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)/g)) for (const pkg of this.packagesAbove(f)) { let j = null; try { j = JSON.parse(this.text(pkg) ?? 'null'); } catch { /* not JSON */ } const cmd = j?.scripts?.[m[1]]; if (typeof cmd === 'string') for (const w of cmd.split(/\s+/)) if (pathLike(w) && /\w/.test(w)) this.named(pkg, w).forEach((x) => res.deps.add(x)); }
+    // Only in strings: a comment that says "npm test" runs nothing.
+    const strings = isJs || isPy ? [...src.matchAll(/(['"`])((?:(?!\1)[^\\\n]|\\.)*)\1/g)].map((m) => m[2]).join('\n') : '';
+    for (const m of strings.matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)/g)) for (const pkg of this.packagesAbove(f)) { let j = null; try { j = JSON.parse(this.text(pkg) ?? 'null'); } catch { /* not JSON */ } const cmd = j?.scripts?.[m[1]]; if (typeof cmd === 'string') for (const w of cmd.split(/\s+/)) if (pathLike(w) && /\w/.test(w)) this.named(pkg, w).forEach((x) => res.deps.add(x)); }
     for (const s of p.patterns) { const r = this.matching(f, s); if (r === null) res.uncertain ??= `${f} reads files by the pattern "${s}"`; else r.forEach((x) => res.deps.add(x)); }
     if (isPy) { let d = path.posix.dirname(f); for (;;) { const c = path.posix.join(d, 'conftest.py'); if (this.files.has(c) && c !== f) res.deps.add(c); if (d === '.') break; d = path.posix.dirname(d); } }
     return res;

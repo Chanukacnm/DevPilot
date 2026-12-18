@@ -45,4 +45,7 @@ Corrections from the third and fourth independent reviews:
 - Delivery and commits: with Git busy, `next` leaves commits to the background process instead of waiting or reporting a stall. A commit of yours that is exactly a task is delivered and its working copy removed.
 - Instructions: only the real managed folder speaks for the organization, and a removed rule no longer overrides anything.
 - Accepted risks are named in later reviews and not raised again; an acceptance that could not be applied is reported.
-
+- Files the change needs but its commit lacks: one the agent made is a finding, one of yours is a question (the task goes on once you commit it), and one of another task makes the task wait for that commit.
+- Python: the configured `pythonpath` and folders with `manage.py` are followed; a module such as `proj/celery.py` no longer makes `import celery` uncertain.
+- Runner settings: `<rootDir>` in `jest.config.js`, YAML comments and lists over several lines count. "npm test" in a comment runs nothing.
+- Sensitive areas are narrower by default (`AuthorCard.jsx` is not authentication), and tests and documents do not count.

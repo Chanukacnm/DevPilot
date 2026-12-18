@@ -243,6 +243,16 @@ test('in the shared folder nothing the change needs is left out silently, and no
   assert.equal(p.ctx.state.items.T1.delivery, 'committed', JSON.stringify(Object.values(p.ctx.state.findings).map((f) => f.title)));
 });
 
+test('in the shared folder a file of the user that the change imports is asked about, then committed by the user', async (t) => {
+  const p = makeProject(t, { settings: { workspace: { strategy: 'shared' }, capabilities: { enabled: false } } }); write(p.root, 'src/helper.mjs', 'export const h = 1;\n'); start(p.ctx, [task('T1')]);
+  const builder = (a) => { const r = defaults.builder(a); write(a.dir, 'src/t1.mjs', "import { h } from './helper.mjs';\nexport const t1 = () => 't1' + (h - 1 ? '' : '');\n"); return r; };
+  await drive(p.ctx, { builder });
+  const b = openBlockers(p.ctx.state).find((x) => x.source === 'outside'); assert.ok(b, JSON.stringify(Object.values(p.ctx.state.findings).map((f) => f.title))); assert.deepEqual(b.files, ['src/helper.mjs']);
+  assert.equal(p.ctx.state.items.T1.delivery, 'none', 'nothing is committed without the file'); assert.ok(!Object.values(p.ctx.state.findings).some((f) => f.key === 'outside:src/helper.mjs'), 'not a task for the agent');
+  git(p.root, 'add', 'src/helper.mjs'); git(p.root, 'commit', '-qm', 'helper');
+  await drive(p.ctx, { builder }); assert.equal(p.ctx.state.items.T1.delivery, 'committed', JSON.stringify(openBlockers(p.ctx.state).map((x) => x.title))); assert.equal(p.ctx.state.blockers[b.id].status, 'resolved');
+});
+
 test('the branch check does not blame a task for a check that failed before the work started', async (t) => {
   const old = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('old', () => assert.equal(1, 2));\n";
   const { ctx } = makeProject(t, { files: { 'tests/old.test.mjs': old } }); start(ctx, [task('T1')]); await drive(ctx);
