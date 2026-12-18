@@ -6,7 +6,7 @@ import { DevPilotError, fail, nowIso, uniq } from './util.mjs';
 import { withLock } from './store.mjs';
 import { move } from './lifecycle.mjs';
 import { secretsIn, verificationProblems } from './review.mjs';
-import { closeWorkspace, currentTree, taskDir } from './workspace.mjs';
+import { closeWorkspace, currentTree, dropDrafts, taskDir } from './workspace.mjs';
 import { scanText } from './identity.mjs';
 import { homeDir, isCapability } from './spaces.mjs';
 
@@ -77,7 +77,7 @@ export function commitTask(ctx, itemId, { timeoutMs } = {}) {
         emit('task.already-present', { item: itemId, summary: `${itemId} was already implemented and is now verified` });
       }
     });
-    const closed = closeWorkspace(ctx, ctx.state.items[itemId]);
+    const closed = closeWorkspace(ctx, ctx.state.items[itemId]); dropDrafts(ctx, ctx.state.items[itemId]);
     if (item.workspace && closed.removed) ctx.store.transact((d) => { d.items[itemId].workspace = ''; });
     return sha;
   }, { timeoutMs });

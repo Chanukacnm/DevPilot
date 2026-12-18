@@ -12,6 +12,7 @@ import { ImpactGraph } from './impact.mjs';
 import { clip, fail, hashOf, insideRoot, matchesAny, nowIso, redact, shortId, toPosix, uniq } from './util.mjs';
 import { leftOut, taskDir } from './workspace.mjs';
 import { sensitiveFiles } from './review.mjs';
+import { leaves } from './plan.mjs';
 
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
 
@@ -247,8 +248,10 @@ const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch
  */
 function outsideImports(ctx, item, graph, files) {
   const out = { own: [], user: [], waits: [] }; if (!files.length) return out;
-  const tracked = new Set(ctx.git.at(taskDir(ctx, item)).zlist(['ls-files', '-z']).map(toPosix)); const mine = new Set(files); const seen = new Set(); const edited = new Set(item.edited ?? []);
-  const other = (x) => Object.values(ctx.state.items).find((o) => o.id !== item.id && o.files?.length && matchesAny(x, o.files) && !['committed', 'merged'].includes(o.delivery));
+  const tracked = new Set(ctx.git.at(taskDir(ctx, item)).zlist(['ls-tree', '-r', '-z', '--name-only', 'HEAD']).map(toPosix)); // staged is not committed
+  const mine = new Set(files); const seen = new Set(); const edited = new Set(item.edited ?? []);
+  // Only tasks that do work: a task split into smaller ones names their files too, but commits nothing itself.
+  const other = (x) => leaves(ctx.state.items).find((o) => o.id !== item.id && o.files?.length && matchesAny(x, o.files) && !['committed', 'merged'].includes(o.delivery));
   for (const f of files) {
     const d = graph.direct(f);
     for (const x of d.deps) {

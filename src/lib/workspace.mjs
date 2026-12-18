@@ -4,7 +4,7 @@
 // shared:   tasks use the project folder, and file ownership decides which changes belong to which task.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fail, matchesAny, nowIso, sha256, uniq } from './util.mjs';
+import { fail, findSecrets, matchesAny, nowIso, sha256, uniq } from './util.mjs';
 import { homeDir, isCapability } from './spaces.mjs';
 import { isVerified } from './lifecycle.mjs';
 import { ACTIVE, owners } from './workers.mjs';
@@ -73,15 +73,32 @@ export function unlinkShared(ctx, dir) {
 const contentOf = (dir, f) => { try { const p = path.join(dir, f); return fs.lstatSync(p).isFile() ? sha256(fs.readFileSync(p)).slice(0, 24) : 'other'; } catch { return 'gone'; } };
 const outsideState = (f) => !f.startsWith('.devpilot/');
 
+// In the shared folder a shell command can change files as well. The changed files are noted before the command and
+// compared after it; what differs counts as the agent's. A user editing the same files at that moment is not told apart.
+const shellNote = (ctx, key) => path.join(ctx.root, '.devpilot', 'tmp', `shell-${String(key).replace(/[^\w-]/g, '_').slice(0, 120)}.json`);
+const changedNow = (ctx) => Object.fromEntries(ctx.git.dirty().map((x) => x.file).filter(outsideState).slice(0, 2000).map((f) => [f, contentOf(ctx.root, f)]));
+export function shellBefore(ctx, key) { const p = shellNote(ctx, key); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(changedNow(ctx))); }
+/** Files the command changed or made, or null when nothing was noted before it. */
+export function shellAfter(ctx, key) {
+  const p = shellNote(ctx, key); let before;
+  try { before = JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return null; } finally { fs.rmSync(p, { force: true }); }
+  const now = changedNow(ctx); return Object.keys(now).filter((f) => now[f] !== before[f]);
+}
+
 /** Copies of the user's uncommitted files as they were when a task started in the shared folder, so that none is lost. */
 export const draftsDir = (ctx, item) => path.join(ctx.root, '.devpilot', 'drafts', item.id);
+// Only text files of up to 1 MB, 20 MB in all, and none that holds what looks like a secret. Removed when the task is done.
 function keepDrafts(ctx, item, files) {
-  let room = 50 * 1024 * 1024;
+  let room = 20 * 1024 * 1024;
   for (const f of files.slice(0, 2000)) {
-    const p = path.join(ctx.root, f); const s = fs.lstatSync(p, { throwIfNoEntry: false }); if (!s?.isFile() || s.size > room) continue;
-    room -= s.size; const to = path.join(draftsDir(ctx, item), f); fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(p, to);
+    try {
+      const p = path.join(ctx.root, f); const s = fs.lstatSync(p, { throwIfNoEntry: false }); if (!s?.isFile() || s.size > 1024 * 1024 || s.size > room) continue;
+      const text = fs.readFileSync(p); if (text.includes(0) || findSecrets(text.toString('utf8')).length) continue;
+      room -= s.size; const to = path.join(draftsDir(ctx, item), f); fs.mkdirSync(path.dirname(to), { recursive: true }); fs.writeFileSync(to, text);
+    } catch { /* held by another program: no copy, and the finding says so */ }
   }
 }
+export function dropDrafts(ctx, item) { try { fs.rmSync(draftsDir(ctx, item), { recursive: true, force: true }); } catch { /* removed next time */ } }
 
 /** Prepare the place a task is built in. Returns the fields to store on the task. */
 export function openWorkspace(ctx, item) {

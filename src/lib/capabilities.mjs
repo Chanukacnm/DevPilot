@@ -323,8 +323,13 @@ export function runScript(ctx, id, script, args, { cwd = ctx.root, write = ['.']
   const file = insideRoot(dir, path.join('scripts', script.endsWith('.mjs') ? script : `${script}.mjs`)).abs; if (!fs.existsSync(file)) fail('NO_SCRIPT', `${c.name} has no script "${script}".`);
   const base = insideRoot(ctx.root, cwd).abs; const own = toPosix(path.relative(ctx.root, base)); const allowed = [];
   if (PRIVATE.test(own) && !/^\.devpilot\/worktrees\/[^/]+(\/|$)/i.test(own)) fail('PATH_OUTSIDE', `Scripts cannot run in ${own}.`);
-  for (const w of write) { const p = insideRoot(base, w); if (PRIVATE.test(p.rel)) fail('PATH_OUTSIDE', `Scripts cannot write to ${p.rel}.`); if (p.rel === '') allowed.push(...writableIn(base)); else allowed.push(p.abs); }
-  const copy = /^\.devpilot\/worktrees\/[^/]+/i.exec(own)?.[0]; const shared = copy ? sharedLinks(ctx, path.join(ctx.root, copy)).map((s) => ({ ...s, at: path.posix.relative(own, `${copy}/${s.at}`) })) : [];
+  // The plugin's own links from a working copy to installed folders of the project, as long as those lie in the project.
+  const home = fs.realpathSync.native(ctx.root); const cs = (p) => (process.platform === 'win32' ? p.toLowerCase() : p); const inProject = (t) => { const r = path.relative(cs(home), cs(t)); return !r.startsWith('..') && !path.isAbsolute(r); };
+  const copy = /^\.devpilot\/worktrees\/[^/]+/i.exec(own)?.[0]; const shared = copy ? sharedLinks(ctx, path.join(ctx.root, copy)).filter((s) => inProject(s.to)).map((s) => ({ ...s, at: path.posix.relative(own, `${copy}/${s.at}`) })) : [];
+  // Writing is allowed in the folder, but never through a link: what is linked belongs to the project folder.
+  const links = shared.filter((s) => !s.at.startsWith('..')).map((s) => path.join(base, s.at));
+  const avoiding = (dir, top) => fs.readdirSync(dir, { withFileTypes: true }).filter((e) => !e.isSymbolicLink() && (!top || writableIn(dir).includes(path.join(dir, e.name)))).flatMap((e) => { const p = path.join(dir, e.name); return links.some((l) => l.startsWith(`${p}${path.sep}`)) ? (e.isDirectory() ? avoiding(p, false) : []) : links.includes(p) ? [] : [p]; });
+  for (const w of write) { const p = insideRoot(base, w); if (PRIVATE.test(p.rel)) fail('PATH_OUTSIDE', `Scripts cannot write to ${p.rel}.`); if (p.rel === '') allowed.push(...(links.length ? avoiding(base, true) : writableIn(base))); else if (links.some((l) => l === p.abs || l.startsWith(`${p.abs}${path.sep}`) || p.abs.startsWith(`${l}${path.sep}`))) fail('PATH_OUTSIDE', `Scripts cannot write through the link ${p.rel}.`); else allowed.push(p.abs); }
   const away = linksOut(base, { project: ctx.root, shared }); if (away.length) fail('PATH_OUTSIDE', `Scripts do not run while the folder contains a link that leads outside it or into saved records: ${away.slice(0, 3).join(', ')}.`);
   const r = sandboxed(file, args, { cwd: base, read: [dir, base], write: allowed });
   return { code: r.status, out: r.stdout, err: r.stderr };

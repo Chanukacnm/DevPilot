@@ -263,3 +263,17 @@ test('the branch check does not blame a task for a check that failed before the 
   await drive(p.ctx, { builder(a) { const r = defaults.builder(a); write(a.dir, 'src/mode.txt', 'off'); return { ...r, files: ['src/mode.txt'] }; } });
   assert.equal(openBlockers(p.ctx.state).filter((b) => b.source === 'whole').length, 1, JSON.stringify(p.ctx.state.meta.wholeChecked));
 });
+
+test('a task stops waiting for another once the files it uses are committed', async (t) => {
+  const p = makeProject(t); start(p.ctx, [task('T1'), task('T2')]); const { reconcile } = await import('../src/lib/engine.mjs');
+  p.ctx.store.transact((d) => { d.items.T2.after = ['T1']; d.items.T2.afterFiles = ['src/shared.mjs']; });
+  reconcile(p.ctx); assert.deepEqual(p.ctx.state.items.T2.after, ['T1'], 'still waits while the file is not committed');
+  write(p.root, 'src/shared.mjs', 'export const s = 1;\n'); git(p.root, 'add', 'src/shared.mjs'); git(p.root, 'commit', '-qm', 'shared');
+  reconcile(p.ctx); assert.deepEqual(p.ctx.state.items.T2.after, []);
+});
+
+test('sensitive areas include common spellings of authentication and schema files, also under a spec folder', async (t) => {
+  const { ctx } = makeProject(t); const { sensitiveFiles } = await import('../src/lib/review.mjs');
+  const files = ['src/auth-utils.ts', 'src/user_auth.py', 'src/AuthService.ts', 'src/authorisation.js', 'api/schemas/user.json', 'src/user.schema.ts', 'src/UserSchema.ts', 'api/spec/auth/login.ts'];
+  assert.deepEqual(sensitiveFiles(ctx, [...files, 'src/author.ts', 'src/oauth-test.md', 'tests/auth/login.test.ts']), files);
+});

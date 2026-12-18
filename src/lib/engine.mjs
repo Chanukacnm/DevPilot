@@ -3,13 +3,13 @@
 // run() does the slow parts in one background process and ends as soon as the coordinator has something to start.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DevPilotError, fail, hashOf, nowIso, readJson } from './util.mjs';
+import { DevPilotError, fail, hashOf, nowIso, readJson, toPosix } from './util.mjs';
 import { leaves } from './plan.mjs';
 import { heldBy, isVerified, move, openGates } from './lifecycle.mjs';
 import { UNCHECKED, acceptRisk, addFinding, findingsOf, openBlocking, readyToVerify, verificationProblems } from './review.mjs';
 import { runChecks, taskSelection } from './testing.mjs';
 import { commitTask, findUnexpectedCommits, gitLock, rebaseOntoHead } from './commit.mjs';
-import { closeWorkspace, restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
+import { closeWorkspace, dropDrafts, restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { addBlocker, applyDecision, askAboutGates, clearGate, openBlockers, openDecidedGates, pruneBlockers, resolveBlocker } from './blockers.mjs';
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
@@ -70,6 +70,13 @@ function askToCommit(ctx, d, emit) {
 }
 
 /** Small repairs, so that no task stays in a state that nobody works on. */
+/** A task waits for another one only until the files it needs are committed, by that task or by anybody else. */
+function endWaits(ctx, d, emit) {
+  const waiting = leaves(d.items).filter((i) => i.after?.length && i.afterFiles?.length && i.delivery === 'none'); if (!waiting.length) return;
+  let head; try { head = new Set(ctx.git.zlist(['ls-tree', '-r', '-z', '--name-only', 'HEAD']).map(toPosix)); } catch { return; }
+  for (const i of waiting.filter((x) => x.afterFiles.every((f) => head.has(f)))) { emit('task.waits', { item: i.id, summary: `${i.id} no longer waits: the files it uses are committed` }); i.after = []; i.afterFiles = []; }
+}
+
 function heal(ctx, d, emit) {
   for (const b of openBlockers(d)) if (b.dirty) { const now = new Set(ctx.git.dirty().map((x) => x.file)); if (!b.dirty.some((f) => now.has(f))) resolveQuietly(ctx, d, emit, b, 'The files have no uncommitted changes any more'); }
   // Sent back for fixing, but there is nothing to fix: look again instead of starting one fixer after another.
@@ -116,7 +123,7 @@ export function reconcile(ctx) {
     ctx.assertCoordinator(d);
     d.meta.branch ??= { name: ctx.git.branch(), baseline: ctx.git.head(), lastSeen: ctx.git.head(), hold: null };
     d.meta.branch.name ??= ctx.git.branch();
-    reapWorkers(ctx, d, emit); applyAnswers(ctx, d, emit); openDecidedGates(ctx, d); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
+    reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); applyAnswers(ctx, d, emit); openDecidedGates(ctx, d); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
     importConfigured(ctx, d, emit);
     findUnexpectedCommits(ctx, d, emit); askAboutCommits(ctx, d, emit); askToCommit(ctx, d, emit);
     if (ctx.config.mode !== 'advisory') askAboutGates(ctx, d, emit);
@@ -129,7 +136,7 @@ export function reconcile(ctx) {
   });
   // The working copy of a task the user committed is not needed any more.
   for (const i of Object.values(ctx.state.items).filter((x) => x.closeCopy)) {
-    let closed = { removed: false }; try { closed = closeWorkspace(ctx, i); } catch { /* kept, as after a commit that could not remove it */ }
+    let closed = { removed: false }; try { closed = closeWorkspace(ctx, i); } catch { /* kept, as after a commit that could not remove it */ } dropDrafts(ctx, i);
     ctx.store.transact((d) => { const x = d.items[i.id]; if (!x) return; x.closeCopy = false; if (closed.removed) x.workspace = ''; });
   }
   return r;
@@ -164,7 +171,12 @@ export function settle(ctx) {
 /** Commit every verified task. A task that conflicts with newer commits goes back to a fixer with the conflict marked. */
 const mayCommit = (ctx, i) => ctx.config.commits.auto || isCapability(i) || (i.commitAnswer?.status === 'approved' && i.commitAnswer.snapshot === i.snapshot);
 /** Verified tasks that may be committed now. */
-const waitsFor = (d, i) => (i.after ?? []).filter((id) => d.items[id] && !['committed', 'merged'].includes(d.items[id].delivery));
+/** Tasks this one waits for. Tasks that need each other's files are committed one right after the other instead. */
+const waitsFor = (d, i) => {
+  const open = (x) => (x.after ?? []).filter((id) => d.items[id] && !['committed', 'merged'].includes(d.items[id].delivery));
+  const reaches = (from, to, seen = new Set()) => from.id === to.id || (!seen.has(from.id) && (seen.add(from.id), open(from).some((id) => reaches(d.items[id], to, seen))));
+  return open(i).filter((id) => !reaches(d.items[id], i));
+};
 export const toCommit = (ctx, d) => leaves(d.items).filter((i) => isVerified(i) && i.delivery === 'none' && mayCommit(ctx, i) && !heldBy(d, i) && !waitsFor(d, i).length);
 export function commitVerified(ctx, { quick = false } = {}) {
   const made = []; if (restricted(ctx.state, 'commits')) return made; const wait = quick ? { timeoutMs: 3_000 } : {};
@@ -234,7 +246,11 @@ export async function checkBranch(ctx) {
 export function failingTests(ctx, f) {
   let text = ''; try { text = f.evidence ? fs.readFileSync(path.join(ctx.root, '.devpilot', 'evidence', `${f.evidence}.log`), 'utf8') : ''; } catch { /* no output kept */ }
   const names = new Set();
-  for (const m of text.matchAll(/^\s*(?:not ok \d+ - |✖ |● |FAILED |FAIL: |--- FAIL: |\[FAIL\] )(.+?)\s*(?:\(\d[\d.]*m?s\))?\s*$/gmu)) if (!/^(?:failing tests:?|tests?\b.*\bfailed\b)$/i.test(m[1].trim())) names.add(m[1].trim().slice(0, 200));
+  // Only the name counts, not the message after it: a time or a path in a message changes from run to run.
+  for (const m of text.matchAll(/^\s*(?:not ok \d+ - |✖ |● |FAILED |FAIL: |--- FAIL: |\[FAIL\] |\d+\) )(.+?)\s*(?:\(\d[\d.]*m?s\))?\s*$/gmu)) {
+    const name = m[1].trim().replace(/^(\S+::\S+)\s+-\s.*$/, '$1').replace(/:$/, '');
+    if (!/^(?:failing tests:?|tests?\b.*\bfailed\b)$/i.test(name)) names.add(name.slice(0, 200));
+  }
   return [...names].sort();
 }
 
@@ -252,7 +268,7 @@ export async function checkWhole(ctx) {
   // Checks that already failed before the work started are not this work's fault. They are reported, not blamed on a task.
   // A check counts as failing as before only when the same tests fail in it; a new failure in the same file is the work's.
   let before = d0.meta.baselineFailed && !Array.isArray(d0.meta.baselineFailed) ? d0.meta.baselineFailed : null;
-  if (r.failed.length && !before) { try { before = Object.fromEntries((await checkCombined(ctx, { base, head: base, purpose: 'baseline', scope: 'delivery' })).failed.map((f) => [f.unit, failingTests(ctx, f)])); } catch { before = {}; } }
+  if (r.failed.length && !before) { try { before = Object.fromEntries((await checkCombined(ctx, { base, head: base, purpose: 'baseline', scope: 'delivery' })).failed.map((f) => [f.unit, failingTests(ctx, f)])); } catch { before = null; } } // unknown: nothing is excused
   const same = (f) => { const was = before?.[f.unit]; if (!was) return false; const now = failingTests(ctx, f); return now.length ? now.every((n) => was.includes(n)) : !was.length; };
   const already = r.failed.filter(same); r.failed = r.failed.filter((f) => !same(f));
   ctx.store.transact((d, emit) => {
@@ -310,7 +326,7 @@ export async function advance(ctx, { takeover = false } = {}) {
 export function reportStalled(ctx) {
   const d0 = ctx.state;
   if (ctx.gitBusy || !running(d0) || ctx.config.mode === 'advisory' || restricted(d0, 'agents') || restricted(d0, 'commits') || activeWorkers(d0).length || pendingTests(d0).length || startable(ctx, d0).length || Object.values(d0.approvals).some((a) => a.status === 'pending')) return [];
-  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !heldBy(d0, i) && !openGates(d0, i).length && !openBlockers(d0).some((b) => b.item === i.id) && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
+  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !heldBy(d0, i) && !waitsFor(d0, i).length && !openGates(d0, i).length && !openBlockers(d0).some((b) => b.item === i.id) && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
   if (!stuck.length) return [];
   return ctx.store.transact((d, emit) => stuck.map((i) => {
     const why = isVerified(i) ? [waitsFor(d, i).length ? `it waits for ${waitsFor(d, i).join(', ')} to be committed, because it uses files of ${waitsFor(d, i).length > 1 ? 'them' : 'it'}` : 'it is verified but was not committed'] : verificationProblems(scoped(ctx, i), d, i).map((p) => p.text);
@@ -319,7 +335,7 @@ export function reportStalled(ctx) {
 }
 
 /** Tests, combined checks or delivery that wait for the background process. */
-export const slowWork = (ctx, d) => pendingTests(d).length > 0 || toCommit(ctx, d).length > 0 || toCombine(d).length > 0 || brokenBranch(ctx, d).length > 0 || !!deliveryDue(ctx, d, { ignoreTime: true });
+export const slowWork = (ctx, d) => pendingTests(d).length > 0 || (!restricted(d, 'commits') && toCommit(ctx, d).some((i) => !openBlockers(d).some((b) => b.item === i.id && b.source === 'commit'))) || toCombine(d).length > 0 || brokenBranch(ctx, d).length > 0 || !!deliveryDue(ctx, d, { ignoreTime: true });
 /** Is there something for the background process, and is nobody doing it? It also watches over agents that went silent. */
 export function runnerNeeded(ctx, d = ctx.state) {
   if (!running(d) || runnerAlive(ctx, d)) return false;

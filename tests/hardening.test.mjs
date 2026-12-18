@@ -13,6 +13,7 @@ import { withLock } from '../src/lib/store.mjs';
 import { findSecrets, redact } from '../src/lib/util.mjs';
 import { inspectCapability, linksOut } from '../src/lib/capabilities.mjs';
 import { waitingFor } from '../src/lib/continuation.mjs';
+import { reachesState } from '../src/lib/guard.mjs';
 
 const ROOT = path.resolve('.');
 const hook = (event, input, env = {}) => { const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), event], { input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: input.cwd, DEVPILOT_MANAGED_DIR: input.cwd, ...env } }); assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
@@ -187,7 +188,10 @@ test('hooks: an agent of the plugin whose step cannot be checked changes nothing
 test('an unreadable journal entry names its way out, and the last snapshot brings the project back', async (t) => {
   const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const { doctor } = await import('../src/lib/doctor.mjs');
   fs.appendFileSync(ctx.store.journalFile, '{not json}\n');
-  const before = await doctor(createContext(root)); assert.match(before.find((c) => c.name === 'Saved state').text, /--restore-snapshot/);
+  const before = await doctor(createContext(root)); assert.match(before.find((c) => c.name === 'Saved state').text, /--restore-snapshot/); assert.doesNotMatch(before.find((c) => c.name === 'Saved state').text, /--repair/);
+  // A repair is refused here: it would rebuild the snapshot from a journal that is not whole.
+  await doctor(createContext(root), { repair: true }); assert.ok(fs.existsSync(ctx.store.snapshotFile), 'the snapshot is kept');
+  assert.throws(() => createContext(root).store.rebuildSnapshot(), /not whole|unreadable/);
   await doctor(createContext(root), { restore: true });
   const again = createContext(root); assert.equal(again.state.items.T1.id, 'T1'); assert.ok(again.store.verify().ok);
   assert.ok(fs.readdirSync(ctx.store.stateDir).some((f) => f.startsWith('journal.jsonl.damaged-')), 'the damaged journal is kept');
@@ -201,3 +205,39 @@ test('agents: a shell command that names another copy does not move an agent, th
   hook('pre-tool', { ...base, cwd: root, tool_input: { command: `cat ${copy(other)}/src/x.mjs` } }); assert.equal(ctx.state.workers[other.id].agentId ?? null, null, 'reading another copy binds nothing');
   hook('pre-tool', { ...base, cwd: copy(other), tool_input: { command: 'node --test' } }); assert.equal(ctx.state.workers[other.id].agentId, 'one', 'working in a copy shows the ticket');
 });
+
+test('the shell guard: Git Bash paths, quoted folders, -C, whole-folder moves and the copy ID; looking around is fine', () => {
+  const root = path.resolve('C:/p/proj'); const copy = path.join(root, '.devpilot', 'worktrees', 'T1'); const bash = process.platform === 'win32' ? '/c/p/proj' : root;
+  for (const [c, cwd] of [[`cd ${bash}/.devpilot && echo x > state/a`, root], ['cd ".devpilot" && echo x >> state/j', root], ['rm -rf .devpilot', root], ['mv .devpilot old', root], ['cp -r snap .devpilot/', root], ['env -C .devpilot sh -c "echo > state/x"', root], ['tar -C .devpilot -xf a.tar', root],
+    ['find .devpilot -name x -exec rm {} ;', root], ['dd if=x of=.devpilot/state/snapshot.json', root], ['rm ../../../.git/devpilot-*', copy], ['rm .git/devpilot-id', root], ['cd .devpilot; rm -rf state', root]])
+    assert.equal(reachesState(c, cwd, root), true, c);
+  for (const [c, cwd] of [['ls ..', copy], ['cd ..', copy], ['find ..', copy], ['ls .devpilot/worktrees', root], ['du -sh .devpilot/*', root], ['cd .devpilot', root], ['cat "my docs/a b.md"', root], ['cat .git/HEAD', root], ['node --test src/*.test.mjs', copy]])
+    assert.equal(reachesState(c, cwd, root), false, c);
+});
+
+test('secrets: random tokens under a name that says so are found whatever their first characters', () => {
+  let seed = 7; const rnd = () => { seed = (seed * 48271) % 2147483647; return seed / 2147483647; }; const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const token = (n) => Array.from({ length: n }, () => chars[Math.floor(rnd() * chars.length)]).join(''); let missed = 0;
+  for (let i = 0; i < 300; i++) { const name = ['token', 'apiToken', 'githubToken'][i % 3]; if (!findSecrets(`${name} = "${token(i % 2 ? 52 : 40)}"`).length) missed++; }
+  assert.ok(missed <= 2, `${missed} of 300 missed`);
+});
+
+test("hooks: in the shared folder an edit counts as the agent's only after it succeeded", async (t) => {
+  const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' } } }); start(ctx, [task('T1')]); const [a] = (await advance(ctx)).started;
+  ctx.store.transact((d) => { d.workers[a.id].toolUseId = 'u-a'; }); agentStarted(ctx, { agentId: 'b1', agentType: `devpilot:${a.agent}` });
+  const base = { cwd: root, session_id: 'session-1', agent_id: 'b1', agent_type: `devpilot:${a.agent}`, tool_name: 'Write', tool_input: { file_path: path.join(root, 'README.md'), content: 'x' } };
+  hook('pre-tool', base); assert.deepEqual(ctx.state.items.T1.edited ?? [], [], 'not before the edit');
+  hook('post-tool', { ...base, tool_response: {} }); assert.deepEqual(ctx.state.items.T1.edited, ['README.md']);
+});
+
+test("hooks: in the shared folder files a shell command changed count as the agent's, even when the command failed", async (t) => {
+  const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' } } }); fs.writeFileSync(path.join(root, 'mine.txt'), 'the user\'s'); start(ctx, [task('T1')]); const [a] = (await advance(ctx)).started;
+  ctx.store.transact((d) => { d.workers[a.id].toolUseId = 'u-a'; }); agentStarted(ctx, { agentId: 'b1', agentType: `devpilot:${a.agent}` });
+  const run = (id, after, event = 'post-tool') => { const e = { cwd: root, session_id: 'session-1', agent_id: 'b1', agent_type: `devpilot:${a.agent}`, tool_name: 'Bash', tool_use_id: id, tool_input: { command: 'node gen.mjs' } }; hook('pre-tool', e); after(); hook(event, { ...e, tool_response: {} }); };
+  run('c1', () => { fs.writeFileSync(path.join(root, 'made.txt'), 'x'); fs.appendFileSync(path.join(root, 'README.md'), '\nmore'); });
+  assert.deepEqual([...ctx.state.items.T1.edited].sort(), ['README.md', 'made.txt'], 'the file the user had changed before is not the agent\'s');
+  run('c2', () => fs.writeFileSync(path.join(root, 'mine.txt'), 'changed by the command'), 'tool-failed');
+  assert.ok(ctx.state.items.T1.edited.includes('mine.txt'));
+  assert.deepEqual(fs.readdirSync(path.join(root, '.devpilot', 'tmp')).filter((f) => f.startsWith('shell-')), [], 'the notes are removed');
+});
+

@@ -152,7 +152,7 @@ export function requestGate(ctx, d, emit, gateId) {
 /** A blocker is worth attention only while something still waits for it. */
 export function pruneBlockers(ctx, d, emit) {
   // A file of the user that a task needs: once it is committed, the task is checked again.
-  for (const b of openBlockers(d)) if (b.source === 'outside' && b.files?.length && ctx.git && b.files.every((f) => { try { return ctx.git.text(['ls-files', '--', f]) !== ''; } catch { return false; } })) resolveBlocker(ctx, d, emit, b.id, { resolution: `${b.files.join(', ')} is committed now`, by: 'engine' });
+  for (const b of openBlockers(d)) if (b.source === 'outside' && b.files?.length && ctx.git && b.files.every((f) => { try { return ctx.git.text(['ls-tree', '--name-only', 'HEAD', '--', f]) !== ''; } catch { return false; } })) resolveBlocker(ctx, d, emit, b.id, { resolution: `${b.files.join(', ')} is committed now`, by: 'engine' });
   // A story, or a task that was split, is live as long as one of its parts is.
   const live = new Set(leaves(d.items).filter((i) => !isVerified(i)).flatMap((i) => ancestors(d.items, i).map((n) => n.id)));
   for (const b of openBlockers(d)) if (b.item && d.items[b.item] && !live.has(b.item) && !['delivery', 'commit', 'combined', 'whole'].includes(b.source)) { Object.assign(b, { status: 'resolved', resolution: 'The task is finished or no longer exists', closedAt: nowIso(ctx.now()) }); if (d.items[b.item].hold?.blocker === b.id) d.items[b.item].hold = blockedBy(d, d.items[b.item]); emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` }); }

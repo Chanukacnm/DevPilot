@@ -8,6 +8,7 @@ import path from 'node:path';
 import { clip, nowIso, redact, toPosix } from '../src/lib/util.mjs';
 import { continueSession, createContext, findRoot, foreignState, isCoordinator, releaseCoordinator } from '../src/lib/context.mjs';
 import { reachesState } from '../src/lib/guard.mjs';
+import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
 import { activate } from '../src/lib/activation.mjs';
 import { looksLikeAnswer, parseAnswer, resolveApproval, typed, unclear } from '../src/lib/approvals.mjs';
 import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
@@ -57,6 +58,19 @@ function finished(ctx, e) {
   workerLost(ctx, e.agent_id, `no usable result after ${tries - 1} corrections: ${clip(r.reason, 300)}`);
 }
 
+const sharedItem = (ctx, w) => { const item = w.status === 'running' && ctx.state.items[w.item]; return item && !item.workspace ? item : null; };
+/** In the shared folder, an edit the agent made (reported after it succeeded) tells its changes apart from the user's. */
+function noteEdit(ctx, e) {
+  const w = Object.values(ctx.state.workers).find((x) => x.agentId === e.agent_id && x.status === 'running' && !x.untracked); const item = w && sharedItem(ctx, w);
+  let files = [];
+  if (['Bash', 'PowerShell'].includes(e.tool_name)) { files = shellAfter(ctx, `${e.agent_id}-${e.tool_use_id ?? ''}`) ?? []; } else {
+    const file = e.tool_input?.file_path ?? e.tool_input?.notebook_path; if (!['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(e.tool_name) || !file) return;
+    files = [toPosix(path.relative(ctx.root, path.resolve(e.cwd ?? ctx.root, file)))];
+  }
+  const add = item ? files.filter((f) => !(item.edited ?? []).includes(f)) : [];
+  if (add.length) ctx.store.transact((d) => { const i = d.items[item.id]; if (i) i.edited = [...new Set([...(i.edited ?? []), ...add])].slice(-300); });
+}
+
 /** True only when the saved summary can be read and says that orchestration is off. */
 function inactive(root) {
   try { const s = JSON.parse(fs.readFileSync(path.join(root, '.devpilot', 'state', 'snapshot.json'), 'utf8')); const a = (s.state ?? s).meta?.activation; return !!a && a.status !== 'ACTIVE'; } catch { return false; }
@@ -100,8 +114,6 @@ const handlers = {
       const twin = !w.bound && Object.values(ctx.state.workers).some((x) => x.id !== w.id && x.agent === w.agent && x.toolUseId && ['reserved', 'running'].includes(x.status));
       if (item?.workspace && !rel.toLowerCase().startsWith(`${item.workspace}/`.toLowerCase())) return deny(!twin ? `Work on ${item.id} belongs in ${path.join(ctx.root, item.workspace)}. This file is outside it.` : 'Work only in the folder that your packet names. Read your packet first.');
       if (w.stage && !rel.toLowerCase().startsWith('.devpilot/docs/')) return deny('In this stage only documents in .devpilot/docs are written.');
-      // In the shared folder this tells the agent's edits apart from the user's.
-      if (item && !item.workspace && !(item.edited ?? []).includes(rel)) ctx.store.transact((d) => { const i = d.items[item.id]; if (i) i.edited = [...new Set([...(i.edited ?? []), rel])].slice(-300); });
       return;
     }
     if (tool === 'AskUserQuestion') { if (input.answers && Object.keys(input.answers).length) deny('Only the user answers questions. Ask again without answers.'); return; }
@@ -122,11 +134,12 @@ const handlers = {
       if (w && !w.untracked && w.status !== 'running') return deny(WITHDRAWN(w));
       if (GIT_CHANGE.test(c)) return deny('DevPilot Flow makes commits and pushes itself after verification. Leave your changes in the working folder.');
       if (/\bdevpilot\b(?!\s+(capability\s+run|status|show|help))/.test(c.replace(/\.devpilot|devpilot-/g, ''))) return deny('Only the coordinator runs this command. Report your result in your final message.');
+      if (w && !w.untracked && sharedItem(ctx, w)) { try { shellBefore(ctx, `${agent}-${e.tool_use_id ?? ''}`); } catch { /* without a note the command's files count as the user's */ } }
     }
   },
 
   'post-tool'(ctx, e) {
-    if (e.agent_id) { lateStart(ctx, e); touchWorker(ctx, e.agent_id); }
+    if (e.agent_id) { lateStart(ctx, e); touchWorker(ctx, e.agent_id); noteEdit(ctx, e); }
     // Reading its packet shows which ticket an agent holds. Reading other files shows nothing about that.
     if (e.agent_id && e.tool_name === 'Read' && e.tool_input?.file_path) { settleAgent(ctx, e.agent_id, path.resolve(e.cwd ?? ctx.root, String(e.tool_input.file_path)), { packetOnly: true }); return; }
     if (['Agent', 'Task'].includes(e.tool_name)) { if (active(ctx)) agentLaunched(ctx, { toolUseId: e.tool_use_id, agentId: e.tool_response?.agentId ?? null }); return; }
@@ -144,7 +157,10 @@ const handlers = {
     if (told.length) context('PostToolUse', `Recorded: ${told.join(', ')}. Run "devpilot next".`);
   },
 
-  'tool-failed'(ctx, e) { if (active(ctx) && ['Agent', 'Task'].includes(e.tool_name)) launchFailed(ctx, e.tool_use_id); },
+  'tool-failed'(ctx, e) {
+    if (e.agent_id && ['Bash', 'PowerShell'].includes(e.tool_name)) return noteEdit(ctx, e); // a failing command may have changed files too
+    if (active(ctx) && ['Agent', 'Task'].includes(e.tool_name)) launchFailed(ctx, e.tool_use_id);
+  },
   'agent-start'(ctx, e) { if (active(ctx) && isCoordinator(ctx)) agentStarted(ctx, { agentId: e.agent_id, agentType: e.agent_type }); },
 
   'agent-stop'(ctx, e) {

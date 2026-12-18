@@ -49,3 +49,18 @@ Corrections from the third and fourth independent reviews:
 - Python: the configured `pythonpath` and folders with `manage.py` are followed; a module such as `proj/celery.py` no longer makes `import celery` uncertain.
 - Runner settings: `<rootDir>` in `jest.config.js`, YAML comments and lists over several lines count. "npm test" in a comment runs nothing.
 - Sensitive areas are narrower by default (`AuthorCard.jsx` is not authentication), and tests and documents do not count.
+
+Corrections from the fifth independent review:
+
+- Shell guard: Git Bash paths, quoted folders and `-C` are followed; moving, copying into or deleting `.devpilot` and the copy ID are refused; commands that only look around are not.
+- Secrets: tokens under a name that says so are found whatever their first characters.
+- Shared folder: an edit counts as the agent's only after it succeeded. Drafts are kept only for text files without secrets and removed when the task is committed.
+- Generated scripts in a working copy cannot write through the plugin's links to installed folders, and those links count only when they lead into the project.
+- `devpilot doctor --repair` rebuilds the snapshot only from a journal that is whole and keeps the old one; for a damaged journal it points to `--restore-snapshot`.
+- A file you only staged is not taken as committed. Tasks that need each other's new files are committed one right after the other, and a waiting task is not reported as stalled.
+- The branch check compares the names of failing tests, not their messages, and reads mocha output too. A risk you accepted that a reviewer reports again is not reopened. A changed rule no longer overrides anything until it is classified again.
+- Shared folder: files a shell command of the agent changed count as its edits, also when the command failed. Drafts skip files another program holds open.
+- A task waits for another one only until the files it uses are committed, and only for tasks that do the work, not for a task that was split up. Commit work held by a restriction no longer keeps the next step waiting.
+- Python: a module of the project anywhere is a reason for doubt unless the name is a declared package or part of the standard library; `pythonpath` over several lines in an ini file is followed. `npm run` in a template string over several lines and YAML comments at the start of a line are read correctly.
+- Sensitive areas by default also include names such as `auth-utils`, `user_auth`, `AuthService`, `authorisation`, `schemas/` and `user.schema.ts`, and a `spec` folder is no longer taken for tests.
+

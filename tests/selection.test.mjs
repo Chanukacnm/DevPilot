@@ -121,6 +121,8 @@ test('runner settings with <rootDir>, YAML lists and flow lists, command strings
   uses(t, { 'tests/a.test.mjs': `${T}execSync('npm run cli');`, 'package.json': '{ "scripts": { "cli": "node bin/cli.mjs" } }', 'bin/cli.mjs': '' }, 'bin/cli.mjs');
   uses(t, { 'tests/a.test.mjs': T, 'jest.config.js': "module.exports = { setupFilesAfterEnv: ['<rootDir>/tests/setup.js'] };\n", 'tests/setup.js': '' }, 'tests/setup.js');
   uses(t, { 'tests/a.test.mjs': T, '.mocharc.yml': 'require:\n  - tests/setup.js # loads the fixtures\n', 'tests/setup.js': '' }, 'tests/setup.js');
+  uses(t, { 'tests/a.test.mjs': T, '.mocharc.yml': '# shared settings\nrequire:\n# the fixtures\n  - tests/setup.js\n', 'tests/setup.js': '' }, 'tests/setup.js');
+  uses(t, { 'tests/a.test.mjs': `${T}execSync(\`\n  npm run cli\n\`);`, 'package.json': '{ "scripts": { "cli": "node bin/cli.mjs" } }', 'bin/cli.mjs': '' }, 'bin/cli.mjs');
   uses(t, { 'tests/a.test.mjs': T, '.mocharc.yml': 'require: [\n  tests/setup.js,\n  tests/more.js\n]\n', 'tests/setup.js': '', 'tests/more.js': '' }, ['tests/setup.js', 'tests/more.js']);
   // "npm test" in a comment runs nothing.
   const c = closure(t, { 'tests/a.test.mjs': `${T}// run npm test before you push\n`, 'package.json': '{ "scripts": { "test": "node --test tests/" } }', 'tests/b.test.mjs': T });
@@ -131,6 +133,13 @@ test('Python: the configured path is followed, project packages elsewhere are a 
   const py = { command: ['python', '-m', 'pytest'] };
   uses(t, { 'tests/test_a.py': 'from app.calc import add\n', 'backend/app/calc.py': 'def add(a, b): return a + b\n', 'pyproject.toml': '[tool.pytest.ini_options]\npythonpath = ["backend"]\n' }, 'backend/app/calc.py', py);
   doubts(t, { 'tests/test_a.py': 'from app.calc import add\n', 'backend/app/__init__.py': '', 'backend/app/calc.py': 'def add(a, b): return a + b\n' }, py);
-  for (const [imp, file] of [['import celery', 'proj/celery.py'], ['import redis', 'proj/redis.py'], ['import json', 'lib/json.py']]) assert.equal(closure(t, { 'tests/test_a.py': `${imp}\n`, [file]: 'x = 1\n', 'proj/__init__.py': '' }, py).uncertain, null, imp);
+  // A module of that name elsewhere is no doubt when the name is a declared package or part of the standard library.
+  const declares = { 'requirements.txt': '# runtime\nCelery>=5\n-r more.txt\n', 'pyproject.toml': '[project]\ndependencies = [\n  "redis>=4",\n]\n' };
+  for (const [imp, file] of [['import celery', 'proj/celery.py'], ['import redis', 'proj/redis.py'], ['import json', 'lib/json.py']]) assert.equal(closure(t, { 'tests/test_a.py': `${imp}\n`, [file]: 'x = 1\n', 'proj/__init__.py': '', ...declares }, py).uncertain, null, imp);
+  for (const [name, text] of [['Pipfile', '[packages]\ncelery = "*"\n'], ['setup.cfg', '[options]\ninstall_requires =\n    celery>=5\n'], ['pyproject.toml', '[tool.poetry.dependencies]\ncelery = "^5"\n']]) assert.equal(closure(t, { 'tests/test_a.py': 'import celery\n', 'proj/celery.py': '', 'proj/__init__.py': '', [name]: text }, py).uncertain, null, name);
+  // Not declared: proj/helpers.py may be on the path by other means, so the analysis is not sure.
+  doubts(t, { 'tests/test_a.py': 'import helpers\n', 'proj/helpers.py': 'x = 1\n', 'proj/__init__.py': '' }, py);
+  // pythonpath in an ini file, over indented lines.
+  uses(t, { 'tests/test_a.py': 'from calc import add\n', 'lib/calc.py': '', 'pytest.ini': '[pytest]\npythonpath =\n    backend\n    lib\ntestpaths = tests\n' }, 'lib/calc.py', py);
   for (const [imp, folder] of [['import json', 'tests/json/a.json'], ['from email.mime.text import MIMEText', 'email/welcome.html'], ['import docker', 'docker/Dockerfile']]) assert.equal(closure(t, { 'tests/test_a.py': `${imp}\n`, [folder]: 'x' }, { command: ['python', '-m', 'pytest'] }).uncertain, null, imp);
 });

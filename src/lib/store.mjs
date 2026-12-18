@@ -178,7 +178,8 @@ export class Store {
 
   /** Recompute the hash chain from the start. */
   verify() {
-    const { entries, torn } = this.readJournal(0);
+    let read; try { read = this.readJournal(0); } catch (e) { return { ok: false, entries: 0, problems: [e.message], repairable: false }; }
+    const { entries, torn } = read;
     let hash = ''; let expected = 1; const problems = [];
     const state = emptyState();
     for (const e of entries) {
@@ -188,13 +189,16 @@ export class Store {
       hash = recorded; expected = e.seq + 1; applyPatch(state, e.patch ?? {});
     }
     if (torn) problems.push('The last entry was cut off by an interruption (recovered automatically on the next change)');
-    let live; try { live = this.load(); } catch (e) { problems.push(e.message); return { ok: false, entries: entries.length, problems }; }
+    // Rebuilding the snapshot is safe only from a journal that is whole and not shorter than before: then nothing is lost.
+    const whole = problems.every((p) => p.startsWith('The last entry was cut off'));
+    let live; try { live = this.load(); } catch (e) { problems.push(e.message); return { ok: false, entries: entries.length, problems, repairable: false }; }
     if (!problems.length && JSON.stringify(sortTop(live.state)) !== JSON.stringify(sortTop({ ...emptyState(), ...state }))) problems.push('The snapshot does not match the journal');
-    return { ok: problems.length === 0, entries: entries.length, problems };
+    return { ok: problems.length === 0, entries: entries.length, problems, ...(problems.length ? { repairable: whole } : {}) };
   }
 
   rebuildSnapshot() {
-    return withLock(this.lockFile, () => { fs.rmSync(this.snapshotFile, { force: true }); const l = this.load(); writeFileAtomic(this.snapshotFile, JSON.stringify({ schema: SCHEMA_VERSION, seq: l.seq, hash: l.hash, offset: l.offset, state: l.state })); return l.seq; });
+    const v = this.verify(); if (!v.ok && !v.repairable) fail('NOT_REPAIRABLE', 'The journal is not whole, so a snapshot rebuilt from it would lose work. Continue from the last snapshot with: devpilot doctor --restore-snapshot');
+    return withLock(this.lockFile, () => { const kept = `${this.snapshotFile}.before-repair-${Date.now()}`; if (fs.existsSync(this.snapshotFile)) fs.renameSync(this.snapshotFile, kept); let l; try { l = this.load(); } catch (e) { if (fs.existsSync(kept)) fs.renameSync(kept, this.snapshotFile); throw e; } writeFileAtomic(this.snapshotFile, JSON.stringify({ schema: SCHEMA_VERSION, seq: l.seq, hash: l.hash, offset: l.offset, state: l.state })); return l.seq; });
   }
 
   recent(limit = 30) {

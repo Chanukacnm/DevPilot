@@ -2,6 +2,7 @@
 //
 // A ticket is reserved before an agent starts and is the only thing that lets it start. Claude Code's own events then
 // tell the engine that the agent started and finished. Nothing is assumed from an agent's silence.
+import fs from 'node:fs';
 import path from 'node:path';
 import { clip, fail, nowIso, toPosix, uniq } from './util.mjs';
 import { loadSchema, validate } from './schema.mjs';
@@ -9,7 +10,7 @@ import { PRIORITY, criticalPath, effectiveDeps, filesConflict, leaves } from './
 import { isVerified, move, readiness, satisfiesDependents } from './lifecycle.mjs';
 import { approvalCheck } from './approvals.mjs';
 import { UNCHECKED, addFinding, findingsOf, isBlocking, readyToVerify, recordReview, reviewScope, setFinding } from './review.mjs';
-import { leftBehind, openWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
+import { draftsDir, leftBehind, openWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { gitLock } from './commit.mjs';
 import { writePacket } from './packets.mjs';
 import { addBlocker } from './blockers.mjs';
@@ -422,7 +423,7 @@ function acceptOutside(ctx, d, emit, item, snap) {
 
 function noteLeftBehind(ctx, d, emit, item) {
   const { mixed, unnamed, others } = leftBehind(scoped({ ...ctx, state: d }, item), item); const open = new Set(findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED', 'DISPUTED', 'ACCEPTED_RISK'].includes(f.status)).map((f) => f.key));
-  for (const f of mixed) if (!open.has(`mixed:${f}`)) addFinding(ctx, d, emit, item, { key: `mixed:${f}`, severity: 'high', title: `${f} holds uncommitted changes of the user from before the task`, file: f, expected: 'The task commits only its own work', actual: 'The file mixes the user\'s earlier changes with this task\'s change, so it is not committed', correction: `Undo only your own edits in ${f}, never by restoring it from Git, or do the work in another file. A copy of the user's draft is kept in .devpilot/drafts/${item.id}`, evidence: 'Content at the start of the task' });
+  for (const f of mixed) if (!open.has(`mixed:${f}`)) addFinding(ctx, d, emit, item, { key: `mixed:${f}`, severity: 'high', title: `${f} holds uncommitted changes of the user from before the task`, file: f, expected: 'The task commits only its own work', actual: 'The file mixes the user\'s earlier changes with this task\'s change, so it is not committed', correction: `Undo only your own edits in ${f}, never by restoring it from Git, or do the work in another file. ${fs.existsSync(path.join(draftsDir(ctx, item), f)) ? `A copy of the user's draft is kept in .devpilot/drafts/${item.id}` : 'There is no copy of the user\'s draft, so keep every line that is not yours'}`, evidence: 'Content at the start of the task' });
   for (const f of unnamed) if (!open.has(`unnamed:${f}`)) addFinding(ctx, d, emit, item, { key: `unnamed:${f}`, severity: 'high', title: `${f} was edited by the task's agent, but the result does not name it`, file: f, expected: 'Every file the change needs is named and committed', actual: 'It is left out of the commit, so the commit may not work without it', correction: `If your change needs ${f}, name it in "files" of your result. Otherwise undo your edits to it`, evidence: 'git status of the project folder' });
   // Changed, but not by the agent's own edits: probably the user's. Left out of the commit, and the user is told.
   const left = others.filter((f) => !(item.leftOut ?? []).includes(f));
@@ -450,7 +451,7 @@ export function recordTests(ctx, itemId, selection, results) {
       ...(!selection.selected.length && item.role !== 'documentation' && d.snapshots[item.snapshot].files.length ? [{ key: 'uncovered', severity: 'high', title: 'No test or check covers this change', expected: 'At least one automated check exercises the change', actual: 'Impact analysis found none', evidence: 'Test selection' }] : []),
     ];
     // Files of the user that the change needs: the user commits them, then the task is checked again.
-    const theirs = selection.outside?.user ?? []; item.after = uniq((selection.outside?.waits ?? []).map((w) => w.task));
+    const theirs = selection.outside?.user ?? []; item.after = uniq((selection.outside?.waits ?? []).map((w) => w.task)); item.afterFiles = uniq((selection.outside?.waits ?? []).map((w) => w.file));
     if (item.after.length) emit('task.waits', { item: item.id, summary: `${item.id} is committed after ${item.after.join(', ')}: it uses ${(selection.outside.waits).map((w) => w.file).slice(0, 3).join(', ')}` });
     if (theirs.length && !problems.length) {
       const b = addBlocker(ctx, d, emit, { item: item.id, kind: 'decision', source: 'outside', title: `${item.id} uses ${theirs.slice(0, 3).join(', ')}, which Git does not have and its agent did not write`, evidence: 'Test selection: imports of the change', options: ['Commit the file yourself; the task is then checked again', 'Put the task on hold'], recommended: 'Commit the file yourself; the task is then checked again' });

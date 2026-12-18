@@ -91,7 +91,8 @@ export function importSource(ctx, d, emit, file, sourceKind = 'requirements', { 
     added.push(key); seen.push(key);
   }
   const removed = [...left.values()].map((r) => { const was = r.status; r.status = 'removed'; r.removedAt = at; if (was === 'active') passOn(r); return r.id; });
-  for (const r of Object.values(d.instructions)) if (removed.includes(r.overriddenBy)) delete r.overriddenBy; // what overrode it is gone
+  // What overrode it is gone or changed: the changed text is classified again before it overrides anything.
+  for (const r of Object.values(d.instructions)) if (removed.includes(r.overriddenBy) || changed.includes(r.overriddenBy)) delete r.overriddenBy;
   d.sources[id] = { id, path: rel, kind: sourceKind, authority: authorityOf(abs, sourceKind), hash, bytes: buf.length, statements: list.length, at, versions: [...(old?.versions ?? []), { hash, at }].slice(-50) };
   emit('source.imported', { summary: `${rel}: ${added.length} new, ${changed.length} changed, ${removed.length} removed` });
   return { id, unchanged: false, added, changed, removed, affected: affectedItems(d, [...changed, ...removed]) };

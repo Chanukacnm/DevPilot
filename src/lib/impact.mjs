@@ -102,11 +102,13 @@ function templates(code) {
 }
 /** Could this text be the name of a file? Sentences and addresses are left out. */
 const pathLike = (x) => /[/\\]|\.\w+$/.test(x) && x.length <= 240 && !/[\n<>|"':;=,!#&]/.test(x) && (!/\s/.test(x) || /\.\w+$/.test(x));
+// Top-level names of the Python standard library that projects most often also use for their own files.
+const PY_STD = new Set(('__future__ abc argparse array ast asyncio base64 bisect builtins calendar cmd code codecs collections concurrent configparser contextlib contextvars copy csv ctypes curses dataclasses datetime dbm decimal difflib dis email encodings enum errno faulthandler filecmp fileinput fnmatch fractions ftplib functools gc getopt getpass gettext glob graphlib gzip hashlib heapq hmac html http imaplib importlib inspect io ipaddress itertools json keyword linecache locale logging lzma mailbox math mimetypes mmap multiprocessing netrc numbers operator optparse os pathlib pdb pickle pkgutil platform plistlib poplib posixpath pprint profile pstats queue quopri random re readline reprlib resource sched secrets select selectors shelve shlex shutil signal site smtplib socket socketserver sqlite3 ssl stat statistics string struct subprocess sys sysconfig tarfile tempfile textwrap threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc types typing unicodedata unittest urllib uuid venv warnings wave weakref webbrowser winreg wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo').split(' '));
 const literal = (a) => /^(['"`])((?:(?!\1)[^\\$]|\\.)*)\1$/.exec(a)?.[2] ?? null;
 
 /** Runner settings as text with quoted names: <rootDir>, YAML values, list items and flow lists. */
 const unq = (x) => x.trim().replace(/^(['"])(.*)\1$/, '$2');
-const settingsText = (src) => src.replace(/<rootDir>\/?/g, './').replace(/[ \t]+#[^\n'"]*$/gm, '').replace(/\[[^\]]*\]/g, (m) => m.replace(/\s*\n\s*/g, ' '))
+const settingsText = (src) => src.replace(/<rootDir>\/?/g, './').replace(/(?:^|[ \t]+)#[^\n'"]*$/gm, '').replace(/\[[^\]]*\]/g, (m) => m.replace(/\s*\n\s*/g, ' '))
   .replace(/^([ \t]*-?[ \t]*[\w-]+[ \t]*:[ \t]*)\[([^\]\n]*)\][ \t]*$/gm, (m, k, l) => `${k}${l.split(',').map((x) => `"${unq(x)}"`).join(', ')}`)
   .replace(/^([ \t]*-?[ \t]*[\w-]+[ \t]*:[ \t]*)([^'"\s[{][^\n#]*)$/gm, '$1"$2"')
   .replace(/^([ \t]*-[ \t]+)([^'"\s][^\n#:]*)$/gm, '$1"$2"');
@@ -256,10 +258,32 @@ export class ImpactGraph {
   pythonPath() {
     const out = [];
     for (const f of this.sorted.filter((x) => /(^|\/)(?:pyproject\.toml|pytest\.ini|setup\.cfg|tox\.ini)$/.test(x))) {
-      const m = /^\s*pythonpath\s*=\s*(\[[^\]]*\]|[^\n#]*)/m.exec(this.text(f) ?? ''); if (!m) continue;
+      // In an ini file the value may go on over indented lines.
+      const ini = !/\.toml$/.test(f); const m = (ini ? /^[ \t]*pythonpath[ \t]*=[ \t]*([^\n#]*(?:\n[ \t]+[^\s#][^\n#]*)*)/m : /^\s*pythonpath\s*=\s*(\[[^\]]*\]|[^\n#]*)/m).exec(this.text(f) ?? ''); if (!m) continue;
       for (const w of m[1].replace(/[[\]"',]/g, ' ').split(/\s+/).filter(Boolean)) out.push(path.posix.normalize(path.posix.join(path.posix.dirname(f), w)).replace(/\/$/, ''));
     }
     return out;
+  }
+
+  /** Packages the project declares, by the name Python would import them as: lower case, with _ for - and . */
+  declaredPy() {
+    if (this.declared) return this.declared; const out = new Set(); const add = (n) => out.add(n.toLowerCase().replace(/[-.]/g, '_'));
+    const head = /^\s*["']?([A-Za-z0-9][\w.-]*)/; const quoted = (t) => { for (const m of t.matchAll(/["']([A-Za-z0-9][\w.-]*)/g)) add(m[1]); };
+    for (const f of this.sorted) {
+      const b = path.posix.basename(f);
+      if (/^requirements[\w-]*\.(?:txt|in)$/i.test(b)) { for (const l of (this.text(f) ?? '').split('\n')) if (!/^\s*[#-]/.test(l)) { const m = head.exec(l); if (m) add(m[1]); } }
+      else if (b === 'setup.cfg') { const m = /^[ \t]*install_requires[ \t]*=([^\n]*(?:\n[ \t]+[^\n]*)*)/m.exec(this.text(f) ?? ''); for (const l of (m?.[1] ?? '').split('\n')) { const x = head.exec(l); if (x) add(x[1]); } }
+      else if (b === 'pyproject.toml' || b === 'Pipfile') {
+        // Arrays of requirements anywhere, and the keys of dependency tables (Poetry, Pipfile).
+        let table = false;
+        for (const l of (this.text(f) ?? '').replace(/=\s*\[[^\]]*\]/g, (a) => a.replace(/\n/g, ' ')).split('\n')) {
+          const h = /^\s*\[([^\]]+)\]/.exec(l); if (h) { table = /(?:^|\.)(?:dependencies|dev-dependencies|packages|dev-packages|optional-dependencies)$/.test(h[1].trim()); continue; }
+          const a = /^\s*([\w.-]+)\s*=\s*\[(.*)\]/.exec(l); if (a && (table || /^(?:dependencies|requires|dev-dependencies)$/.test(a[1]))) { quoted(a[2]); continue; }
+          const k = /^\s*["']?([A-Za-z0-9][\w.-]*)["']?\s*=/.exec(l); if (k && table) add(k[1]);
+        }
+      }
+    }
+    return (this.declared = out);
   }
 
   resolvePy(from, spec) {
@@ -281,9 +305,11 @@ export class ImpactGraph {
     // Not found: a third-party package, covered by the dependency files, unless the project has a module or package of
     // that name where Python looks for top-level ones. Then the import is the project's and something is not understood.
     // A package elsewhere that looks like a top-level one (its folder above is no package) may be installed or put on the
-    // path by other means, so it is a doubt too. A single module of that name elsewhere, such as proj/celery.py, is not.
+    // path by other means, so it is a doubt too. So is a module or folder of that name anywhere else, unless the name is
+    // part of the standard library or a package the project declares: then proj/celery.py is not what is imported.
     const top = (p) => this.files.has(`${p}/__init__.py`) && !this.files.has(`${path.posix.dirname(p)}/__init__.py`);
-    const own = rest.length && (this.pyRoots.some((r) => { const p = path.posix.join(r, rest[0]); return this.files.has(`${p}.py`) || this.pyDirs.has(p); }) || (this.folderBase.get(rest[0]) ?? []).some(top));
+    const elsewhere = (n) => ((this.base.get(`${n}.py`) ?? []).length || (this.folderBase.get(n) ?? []).some((p) => this.pyDirs.has(p))) && !PY_STD.has(n) && !this.declaredPy().has(n.toLowerCase());
+    const own = rest.length && (this.pyRoots.some((r) => { const p = path.posix.join(r, rest[0]); return this.files.has(`${p}.py`) || this.pyDirs.has(p); }) || (this.folderBase.get(rest[0]) ?? []).some(top) || elsewhere(rest[0]));
     return !out.size && rest.length && (dots || own) ? 'unknown' : [...out];
   }
 
@@ -328,7 +354,7 @@ export class ImpactGraph {
     for (const s of p.names) this.named(f, s).forEach((x) => res.deps.add(x));
     // "npm run cli" runs what package.json says, so the files of that script count.
     // Only in strings: a comment that says "npm test" runs nothing.
-    const strings = isJs || isPy ? [...src.matchAll(/(['"`])((?:(?!\1)[^\\\n]|\\.)*)\1/g)].map((m) => m[2]).join('\n') : '';
+    const strings = isJs || isPy ? [...src.matchAll(/(['"`])((?:(?!\1)[^\\\n]|\\.)*)\1/g), ...(isJs ? src.matchAll(/(`)((?:[^`\\]|\\.)*)`/g) : [])].map((m) => m[2]).join('\n') : '';
     for (const m of strings.matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)/g)) for (const pkg of this.packagesAbove(f)) { let j = null; try { j = JSON.parse(this.text(pkg) ?? 'null'); } catch { /* not JSON */ } const cmd = j?.scripts?.[m[1]]; if (typeof cmd === 'string') for (const w of cmd.split(/\s+/)) if (pathLike(w) && /\w/.test(w)) this.named(pkg, w).forEach((x) => res.deps.add(x)); }
     for (const s of p.patterns) { const r = this.matching(f, s); if (r === null) res.uncertain ??= `${f} reads files by the pattern "${s}"`; else r.forEach((x) => res.deps.add(x)); }
     if (isPy) { let d = path.posix.dirname(f); for (;;) { const c = path.posix.join(d, 'conftest.py'); if (this.files.has(c) && c !== f) res.deps.add(c); if (d === '.') break; d = path.posix.dirname(d); } }

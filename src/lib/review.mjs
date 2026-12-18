@@ -4,7 +4,7 @@
 //   delta:    something changed. The reviewer sees that change, the findings it addresses and what it affects.
 //   expanded: the change touches a sensitive area, so the files that depend on it are included.
 //   confirm:  nothing changed. A short independent check with one focus, reusing valid evidence.
-import { clip, fail, findSecrets, matchesAny, nowIso } from './util.mjs';
+import { clip, fail, findSecrets, matchesAny, nowIso, similar } from './util.mjs';
 import { loadSchema, validate } from './schema.mjs';
 import { move } from './lifecycle.mjs';
 import { approvalCheck, earlyExitApproved, requestApproval } from './approvals.mjs';
@@ -23,9 +23,11 @@ export const openBlocking = (ctx, d, item) => findingsOf(d, item).filter((f) => 
 export const reviewsOf = (d, item) => Object.values(d.reviews).filter((r) => r.item === item.id && r.round === (item.round ?? 0)).sort((a, b) => a.cycle - b.cycle);
 
 /** Changed files in a sensitive area. Tests and documents about such an area are not the area itself. */
-export const sensitiveFiles = (ctx, files) => files.filter((f) => matchesAny(f, ctx.config.review.expandOn) && !/\.(?:md|mdx|rst|txt|adoc)$/i.test(f) && !/(^|\/)(?:tests?|__tests__|spec)\/|[._-](?:test|spec)\.[\w]+$|(^|\/)test_[^/]*\.py$/i.test(f));
+export const sensitiveFiles = (ctx, files) => files.filter((f) => matchesAny(f, ctx.config.review.expandOn) && !/\.(?:md|mdx|rst|txt|adoc)$/i.test(f) && !/(^|\/)(?:tests?|__tests__)\/|[._-](?:test|spec)\.[\w]+$|(^|\/)test_[^/]*\.py$/i.test(f));
 
 export function addFinding(ctx, d, emit, item, f) {
+  // A reviewer who reports a risk the user accepted again does not start the fixing over.
+  if ((f.source ?? 'review') === 'review') { const same = findingsOf(d, item).find((x) => x.status === 'ACCEPTED_RISK' && (x.file ?? '') === (f.file ?? '') && similar(x.title, f.title ?? '') >= 0.6); if (same) { emit('finding.repeated', { item: item.id, summary: `${same.id} was reported again; the user accepted it` }); return same; } }
   const n = (d.meta.findingSeq ?? 0) + 1;
   d.meta.findingSeq = n;
   const rec = { id: `F-${n}`, item: item.id, cycle: item.cycle, source: 'review', file: '', line: 0, category: '', requirement: '', correction: '', tests: [], ...f, status: 'OPEN', attempts: 0, openedIn: item.snapshot, openedAt: nowIso(ctx.now()), history: [{ at: nowIso(ctx.now()), status: 'OPEN' }] };
