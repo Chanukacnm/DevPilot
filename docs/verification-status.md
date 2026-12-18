@@ -32,7 +32,8 @@ Environment of the native runs: Windows 10, Node.js 22.21.1, Git 2.40, Claude Co
 | Operating modes beside other plugins (standalone, exclusive, coexistence, restricted) | Tested | Demonstration E and the activation tests use made-up plugin configurations. Coexistence was also seen natively (see below). |
 | Approvals typed by the user, refused when they come from an agent | Tested | The native runs used typed approvals. Approval dialogs were not run natively. |
 | Protection of saved state and hooks (file tools and shell commands) | Tested | The hooks ran in the native sessions. Attempts to bypass them were tested only. |
-| Generated skills, agents and scripts (capabilities) | Tested | Demonstration C and the tests make, review, test, activate and reuse one. No capability was generated in a native run. |
+| Generated skills, agents and scripts (capabilities) | Tested | Demonstration C and the tests make, review, test, activate and reuse one, with scripted agents. |
+| Claude Code finds an activated generated skill or agent | Native runtime verified | A skill and an agent that the engine had generated and activated were listed by a new Claude Code session in that project (2.1.351). Making them with a real model was not run natively. |
 | Pull requests on GitHub and Azure DevOps | Simulated | Tested against local copies of their interfaces. Never run against the real services. |
 | Continuous delivery: a stable first pull request, the second made without asking | Simulated | Demonstration D, with the simulated service. |
 | Status figures: objective, fixes, re-tests, invalidated evidence, verified commits, release readiness, last checkpoint | Tested | Counted from a prepared state and from a driven project. Not yet seen in a native run. |
