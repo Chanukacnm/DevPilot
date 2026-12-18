@@ -17,6 +17,8 @@ import { runScript } from '../../src/lib/capabilities.mjs';
 import { simulatedPeople } from '../../src/providers/simulated.mjs';
 import { metrics, progress } from '../../src/lib/report.mjs';
 
+// Started from a terminal inside Claude Code, the demo would count as that session. Its made-up sessions stand alone.
+delete process.env.CLAUDE_PID;
 const args = process.argv.slice(2); const wanted = args.filter((a) => /^[A-E]$/i.test(a)).map((a) => a.toUpperCase()); const jsonFile = args.includes('--json') ? args[args.indexOf('--json') + 1] : null;
 const cleanup = []; const life = { after: (f) => { if (!args.includes('--keep')) cleanup.push(f); } }; const say = (s) => console.log(`   ${s}`);
 const env = (root) => ({ CLAUDE_CONFIG_DIR: path.join(root, '.no-config'), DEVPILOT_MANAGED_DIR: path.join(root, '.no-managed') });
