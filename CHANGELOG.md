@@ -90,3 +90,8 @@ Corrections from the final acceptance audit:
 - What the work waits for is kept as wake-up records in the state, with what is awaited, since when and what ends it. The engine updates them as it runs, the status and the briefing at a session start show them, and a restart reads them back. State saved by an earlier version loads unchanged.
 - The final report names tasks that still wait for a later phase.
 - The packed package.json names only the demo script, because tests and repository checks are not in the package.
+- State lock: a lock left by a process that ended is taken over by one waiting process at a time, and a lock that a living process holds is never removed, so no change is lost and the journal stays whole.
+- `doctor --restore-snapshot` refuses while the journal is whole and says there is nothing to restore.
+- Background process: it counts as running while its process exists, even when a long Git call holds up its heartbeat, and one that was replaced ends itself.
+- Coordinator lease: a session whose Claude Code process runs, or whose agents are working, keeps the lease; another session takes over only when you choose it.
+- Planning stages respect the worker limit, external workers and the team's share included.
