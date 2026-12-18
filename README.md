@@ -46,7 +46,7 @@ approve A-3
 
 That is all. Look at progress with `/devpilot:status`, or open the dashboard with `/devpilot:board`. Pause with `/devpilot:pause` and continue with `/devpilot:resume`.
 
-More: [getting started](docs/getting-started.md), [commands](docs/commands.md), [settings](docs/configuration.md), [how it works](docs/architecture.md), [own skills and agents](docs/capabilities.md), [security](docs/security.md), [known limits](docs/limitations.md), [updating](docs/updating.md), [how each capability was verified](docs/verification-status.md).
+More: [getting started](docs/getting-started.md), [commands](docs/commands.md), [settings](docs/configuration.md), [how it works](docs/architecture.md), [how the figures are calculated](docs/progress.md), [own skills and agents](docs/capabilities.md), [security](docs/security.md), [known limits](docs/limitations.md), [updating](docs/updating.md), [how each capability was verified](docs/verification-status.md).
 
 ## Good to know
 

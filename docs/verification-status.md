@@ -32,6 +32,8 @@ Environment of the native runs: Windows 10, Node.js 22.21.1, Git 2.40, Claude Co
 | Generated skills, agents and scripts (capabilities) | Tested | Demonstration C and the tests make, review, test, activate and reuse one. No capability was generated in a native run. |
 | Pull requests on GitHub and Azure DevOps | Simulated | Tested against local copies of their interfaces. Never run against the real services. |
 | Continuous delivery: a stable first pull request, the second made without asking | Simulated | Demonstration D, with the simulated service. |
+| Status figures: objective, fixes, re-tests, invalidated evidence, verified commits, release readiness, last checkpoint | Tested | Counted from a prepared state and from a driven project. Not yet seen in a native run. |
+| Wake-up conditions kept as records and read after a restart | Tested | The records are written by the engine and the stop decision and read by a new session. Not yet seen in a native run. |
 | Dashboard | Tested | Its server and pages are tested. Not opened inside VS Code during a native run. |
 | Working beside another orchestration plugin | Native runtime verified | In a native run the plugin found another orchestration plugin that the organization keeps on, said so, and worked beside it. That the other plugin's own work is unaffected was not checked in the same run. |
 | Organization-managed settings and instruction precedence | Tested | Managed folders are simulated by a test folder. |

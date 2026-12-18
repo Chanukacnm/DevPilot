@@ -9,7 +9,7 @@ import { DevPilotError, clip, fail, hashOf, insideRoot, nowIso, readJson, redact
 import { FOREIGN, claimCoordinator, createContext, findRoot, foreignState, releaseCoordinator } from '../src/lib/context.mjs';
 import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages } from '../src/lib/bootstrap.mjs';
 import { activate, deactivate, inspectPlugins, restrict, unrestrict } from '../src/lib/activation.mjs';
-import { advance, run, setRun } from '../src/lib/engine.mjs';
+import { advance, run, saveCheckpoint, setRun } from '../src/lib/engine.mjs';
 import { addBlocker, addDecision, blockedBy, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
 import { briefing, waitingFor } from '../src/lib/continuation.mjs';
 import { finalReport, metrics, overview, progress, statusText } from '../src/lib/report.mjs';
@@ -82,7 +82,7 @@ const commands = {
   report() { const ctx = project(); const text = finalReport(ctx); writeDocuments(ctx); const f = path.join(ctx.root, '.devpilot', 'docs', 'REPORT.md'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, redact(text)); print(`${text}\nSaved as ${f}`); },
   metrics() { const ctx = project(); json(metrics(ctx)); },
   show() {
-    const ctx = project(); const d = ctx.state; const id = need(words[0], 'An ID'); const hit = ['items', 'findings', 'reviews', 'workers', 'evidence', 'decisions', 'blockers', 'approvals', 'prs', 'commits', 'instructions', 'sources', 'capabilities', 'patterns', 'stages', 'snapshots'].map((c) => d[c][id]).find(Boolean);
+    const ctx = project(); const d = ctx.state; const id = need(words[0], 'An ID'); const hit = ['items', 'findings', 'reviews', 'workers', 'evidence', 'decisions', 'blockers', 'approvals', 'prs', 'commits', 'instructions', 'sources', 'capabilities', 'patterns', 'stages', 'snapshots', 'wakeups'].map((c) => d[c][id]).find(Boolean);
     if (!hit) fail('UNKNOWN_ID', `Nothing has the ID ${id}.`); json(d.items[id] ? { ...hit, reviews: reviewsOf(d, hit), findings: findingsOf(d, hit) } : hit);
   },
   tasks() { const ctx = project(); const o = overview(ctx); const list = o.tasks.filter((t) => !words[0] || t.group === words[0] || t.workstream === words[0]); show(list, list.map((t) => `${t.id.padEnd(10)} ${t.status.padEnd(26)} ${t.title}${t.cycle ? `  [${t.cycle}/${t.cycles} reviews${t.findings.open ? `, ${t.findings.open} open` : ''}]` : ''}${t.detail ? `\n           ${t.detail}` : ''}`).join('\n') || 'No tasks'); },
@@ -155,7 +155,7 @@ const commands = {
   },
   async doctor() { const root = findRoot(process.cwd()); const r = await doctor(root ? createContext(root) : null, { repair: !!flags.repair, restore: !!flags['restore-snapshot'] }); show(r, r.map((c) => `${c.ok === true ? 'ok     ' : c.ok === false ? 'PROBLEM' : 'note   '} ${c.name}: ${c.text}`).join('\n')); if (r.some((c) => c.ok === false)) process.exitCode = 1; },
   scan() { const ctx = project(); const r = scanRepository(ctx); print(JSON.stringify(r, null, 2)); if (!r.ok) process.exitCode = 1; },
-  checkpoint() { const ctx = project(); const v = ctx.store.verify(); ctx.store.transact((d, emit) => { d.meta.checkpoint = { at: nowIso(), session: ctx.session, head: ctx.git.head() }; emit('checkpoint.saved', { summary: 'Checkpoint saved' }); }); writeDocuments(ctx); print(v.ok ? `Saved. ${v.entries} entries, all intact.` : `Saved, with problems: ${v.problems.join('; ')}`); },
+  checkpoint() { const ctx = project(); const v = ctx.store.verify(); saveCheckpoint(ctx, 'saved with "devpilot checkpoint"', 'Checkpoint saved'); writeDocuments(ctx); print(v.ok ? `Saved. ${v.entries} entries, all intact.` : `Saved, with problems: ${v.problems.join('; ')}`); },
   log() { const ctx = project(); print(ctx.store.recent(Number(words[0]) || 30).map((e) => `${e.ts.slice(0, 19).replace('T', ' ')}  ${e.summary ?? e.type}`).join('\n')); },
   help() { print(`devpilot <command>
 

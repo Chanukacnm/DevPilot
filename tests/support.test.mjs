@@ -7,7 +7,8 @@ import { approveAll, drive, git, makeProject, read, start, task, tempDir, write 
 import { claimCoordinator, createContext } from '../src/lib/context.mjs';
 import { activate } from '../src/lib/activation.mjs';
 import { acceptPlan, afterPlanning, initProject, skipStages } from '../src/lib/bootstrap.mjs';
-import { advance } from '../src/lib/engine.mjs';
+import { advance, saveCheckpoint } from '../src/lib/engine.mjs';
+import { overview, statusText } from '../src/lib/report.mjs';
 import { adoptFinished, syncTeam } from '../src/lib/team.mjs';
 import { dashboardInfo, startDashboard, stopDashboard } from '../src/dashboard/server.mjs';
 import { addBlocker, resolveBlocker } from '../src/lib/blockers.mjs';
@@ -48,6 +49,25 @@ test('the dashboard is local, read-only, and closed to other websites', async (t
 });
 
 // ---- doctor -----------------------------------------------------------------------------------------------------------------
+test('the status shows the objective, fixes, re-tests, invalid evidence, release readiness and the last checkpoint', (t) => {
+  const time = Date.parse('2026-01-05T10:00:00Z'); const { ctx } = makeProject(t, { now: () => time }); start(ctx, [task('T1'), task('T2'), task('T3')]);
+  ctx.store.transact((d, emit) => {
+    d.meta.objective = 'A reading list that remembers what you finished'; d.meta.checkpoint = { at: '2026-01-05T09:58:00.000Z', session: 'older', head: null }; // saved by an earlier version
+    Object.assign(d.items.T1, { impl: 'implemented', verification: 'fixing', cycle: 1 }); Object.assign(d.items.T2, { impl: 'implemented', verification: 'testing', cycle: 2, testing: { executed: 1, reused: 0, avoided: 0 } });
+    d.commits.c1 = { sha: 'c1', item: 'T3', status: 'verified', n: 1 }; d.commits.c2 = { sha: 'c2', item: null, status: 'unexpected', n: 2 };
+    d.evidence['E-1'] = { id: 'E-1', n: 1, unit: 'unit-a', status: 'PASSED', validity: 'superseded by newer content' }; // no state yet, as in older projects
+    d.evidence['E-2'] = { id: 'E-2', n: 2, unit: 'unit-a', status: 'FAILED', state: 'FAILED', validity: 'valid' };
+    d.evidence['E-3'] = { id: 'E-3', n: 3, unit: 'unit-b', status: 'CHANGED', state: 'REQUIRES_RETEST', validity: 'not usable: files changed during the run' };
+    d.findings['F-1'] = { id: 'F-1', item: 'T3', severity: 'high', status: 'OPEN', source: 'review', title: 'Wrong order' }; addBlocker(ctx, d, emit, { title: 'The database cannot be reached' });
+  });
+  const o = overview(ctx); assert.equal(o.progress.fixing, 1); assert.equal(o.progress.testing, 1); assert.equal(o.progress.verifiedCommits, 1, 'only commits made after verification');
+  assert.deepEqual(o.tests, { invalidated: 2, retest: ['T2'], rerun: ['unit-b'], failing: ['unit-a'] }); assert.equal(o.release.ready, false); assert.equal(o.release.met, 0);
+  const s = statusText(ctx); assert.match(s, /Objective: A reading list that remembers what you finished/); assert.match(s, /Being fixed 1, being tested 1, verified commits 1/);
+  assert.match(s, /Release readiness: 0 of 5 conditions met\. Not yet: 0 of 3 approved tasks verified; 1 open blocker\(s\); 1 failing check\(s\): unit-a; 1 open high or critical finding\(s\); 0 of 3 approved tasks committed/);
+  assert.match(s, /2 result\(s\) invalidated by changes, 2 regression check\(s\) pending \(re-test of T2, unit-b again\)/); assert.match(s, /Last checkpoint: 2 min ago, saved/);
+  saveCheckpoint(ctx, 'before the conversation was shortened', 'State checked'); assert.match(statusText(ctx), /Last checkpoint: just now, before the conversation was shortened/); assert.match(statusText(ctx, { plain: true }), /Last checkpoint: 2026-01-05 10:00 UTC/);
+});
+
 test('doctor reports what it saw, and repairs only a derived snapshot', async (t) => {
   const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const of = (l, n) => l.find((x) => x.name === n); let l = await doctor(ctx); assert.equal(of(l, 'Saved state').ok, true, of(l, 'Saved state').text); assert.equal(of(l, 'Hooks').ok, null, 'nothing is claimed that was not observed'); assert.equal(of(await doctor(null), 'Project').ok, null);
   const snap = path.join(ctx.store.stateDir, 'snapshot.json'); const file = fs.existsSync(snap) ? snap : path.join(ctx.store.stateDir, fs.readdirSync(ctx.store.stateDir).find((f) => /snap|state.*\.json$/.test(f))); fs.writeFileSync(file, '{"broken":'); const again = createContext(root, { session: 'session-1' }); l = await doctor(again, { repair: true }); assert.equal(of(l, 'Saved state').ok, true, JSON.stringify(of(l, 'Saved state'))); assert.ok(again.state.items.T1);

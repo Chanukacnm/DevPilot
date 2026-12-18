@@ -2,26 +2,22 @@
 // process, Claude is asked to go on. It never blocks while only people or running agents are awaited, and it gives up
 // after a few blocks without real progress, so it cannot loop.
 import { nowIso } from './util.mjs';
-import { progressMark, runnerNeeded, running, slowWork, startable } from './engine.mjs';
-import { activeWorkers } from './workers.mjs';
-import { openBlockers } from './blockers.mjs';
-import { leaves } from './plan.mjs';
-import { heldBy, isVerified, openGates } from './lifecycle.mjs';
-import { progress, runnerAlive } from './report.mjs';
+import { progressMark, recordWakeups, runnerNeeded, running, slowWork, startable, syncWakeups, wakeConditions } from './engine.mjs';
+import { openWakeups, progress } from './report.mjs';
 
 export function stopDecision(ctx) {
-  const d = ctx.state; const allow = (why) => ({ block: false, why });
+  const d = ctx.state; const allow = (why) => ({ block: false, why }); const wait = (why) => { recordWakeups(ctx); return allow(why); }; // the coordinator waits: keep what for
   if (!ctx.config.continuation.enabled) return allow('continuation is off');
   if (d.meta.activation?.status !== 'ACTIVE') return allow('not active');
   if (!d.meta.coordinator || d.meta.coordinator.session !== ctx.session || d.meta.coordinator.released) return allow('another session coordinates');
-  if (!running(d)) return allow(d.meta.run.state);
+  if (!running(d)) return wait(d.meta.run.state);
   const todo = startable(ctx, d); const slow = runnerNeeded(ctx, d);
-  if (!todo.length && !slow) return allow(waitingFor(ctx, d));
+  if (!todo.length && !slow) return wait(waitingFor(ctx, d));
   return ctx.store.transact((x, emit) => {
     const mark = progressMark(x); const c = x.meta.continuation ?? {}; const count = c.mark === mark ? (c.blocks ?? 0) + 1 : 1; const at = nowIso(ctx.now());
     const m = { ...x.meta.metrics };
     if (count > ctx.config.continuation.blocksWithoutProgress) {
-      x.meta.continuation = { mark, blocks: count, stoppedAt: at }; if (!m.idleSince) m.idleSince = at; x.meta.metrics = m;
+      x.meta.continuation = { mark, blocks: count, stoppedAt: at }; if (!m.idleSince) m.idleSince = at; x.meta.metrics = m; syncWakeups(ctx, x);
       emit('continuation.gave-up', { key: `gaveup:${mark}`, summary: 'Work is ready, but the last attempts made no progress, so the turn was allowed to end' });
       return allow('no progress');
     }
@@ -31,31 +27,19 @@ export function stopDecision(ctx) {
   });
 }
 
-export function waitingFor(ctx, d = ctx.state) {
-  const w = activeWorkers(d).filter((x) => x.status === 'running').length; const launched = activeWorkers(d).filter((x) => x.status === 'reserved' && x.toolUseId).length; const handed = activeWorkers(d).length - w - launched; const a = Object.values(d.approvals).filter((x) => x.status === 'pending'); const p = progress(ctx, d); const out = [];
-  if (w) out.push(`${w} agent(s) working`);
-  if (launched) out.push(`${launched} agent(s) launched and about to start`);
-  if (handed) out.push(`${handed} agent(s) handed out but not started: run "devpilot next" and start them`);
-  if (runnerAlive(ctx, d) && slowWork(ctx, d)) out.push('tests or delivery in the background');
-  if (a.length) out.push(`your answer to ${a.map((x) => x.id).join(', ')}`);
-  if (openBlockers(d).length) out.push(`${openBlockers(d).length} blocker(s)`);
-  const list = leaves(d.items); const no = Object.values(d.approvals).filter((x) => x.kind === 'scope').at(-1);
-  if (no?.status === 'rejected') out.push(`a changed plan, because the user rejected ${no.id}${no.note ? ` ("${no.note}")` : ''}. Ask what should be different`);
-  const gates = [...new Set(list.filter((i) => !isVerified(i) && !heldBy(d, i)).flatMap((i) => openGates(d, i)).map((g) => `${g.id} (${g.title})`))]; if (gates.length && !a.length && !w) out.push(`gates: ${gates.slice(0, 5).join(', ')}`);
-  const own = list.filter((i) => isVerified(i) && i.delivery === 'none' && i.commitAnswer?.status === 'rejected').map((i) => i.id); if (own.length && !p.finished) out.push(`a commit of ${own.join(', ')}, which the user declined`);
-  if (!w && !handed && startable(ctx, d).length) out.unshift(`nothing: ${startable(ctx, d).length} task(s) can start. Run "devpilot next"`);
-  if (!out.length) out.push(p.finished ? 'nothing: all approved work is finished' : p.total ? 'nothing can start yet' : 'a goal or a plan');
-  return out.join(', ');
-}
+export const waitingFor = (ctx, d = ctx.state) => wakeConditions(ctx, d).map((c) => c.what).join(', ');
 
 /** "continue", "go on" and similar messages mean that the automatic part did not do its job. They are counted. */
 export const isContinuePrompt = (text) => /^\s*(please\s+)?(continue|go on|go ahead|keep going|carry on|proceed|resume|next)(\s+(please|working|with (it|the (work|plan|implementation))))?\s*[.!]*\s*$/i.test(String(text ?? ''));
+
+const utc = (iso) => `${String(iso).slice(0, 16).replace('T', ' ')} UTC`;
 
 /** The facts a session needs after a start, a resume or a compaction. Short on purpose: details are one command away. */
 export function briefing(ctx, source = 'startup') {
   const d = ctx.state; const p = progress(ctx, d); const a = d.meta.activation ?? {}; const out = [];
   if (a.status !== 'ACTIVE') return '';
   out.push(`DevPilot Flow coordinates the development work in this project (${ctx.config.project.name}). Status: ${d.meta.run?.state ?? 'running'}${p.total ? `, ${p.verified} of ${p.total} tasks verified` : ''}. Waiting for: ${waitingFor(ctx, d)}.`);
+  const kept = openWakeups(d); if (kept.length) out.push(`Wake-up conditions on record:\n${kept.map((r) => `- ${r.what}, since ${utc(r.since)}. Ends when ${r.endsWhen}`).join('\n')}`);
   if (source === 'compact') out.push('The conversation was shortened. The saved state is complete and is the only source for what is done. Do not repeat finished work.');
   out.push([
     'How to work here:',

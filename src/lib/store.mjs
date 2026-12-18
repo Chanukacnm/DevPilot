@@ -9,7 +9,7 @@ import path from 'node:path';
 import { clone, fail, nowIso, readJson, redactDeep, sha256, shortId, sleepSync, writeFileAtomic } from './util.mjs';
 
 export const SCHEMA_VERSION = 1;
-const COLLECTIONS = ['items', 'findings', 'reviews', 'snapshots', 'workers', 'evidence', 'runs', 'decisions', 'blockers', 'approvals', 'commits', 'prs', 'routes', 'sources', 'instructions', 'notifications', 'stages', 'sessions', 'capabilities', 'patterns'];
+const COLLECTIONS = ['items', 'findings', 'reviews', 'snapshots', 'workers', 'evidence', 'runs', 'decisions', 'blockers', 'approvals', 'commits', 'prs', 'routes', 'sources', 'instructions', 'notifications', 'stages', 'sessions', 'capabilities', 'patterns', 'wakeups'];
 const LOCK_STALE_MS = 30_000; // for owners that cannot be checked, for example on another computer
 const LOCK_REUSED_MS = 600_000; // after this the process number must belong to another program
 

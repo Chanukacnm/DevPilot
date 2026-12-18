@@ -64,3 +64,9 @@ Corrections from the fifth independent review:
 - Python: a module of the project anywhere is a reason for doubt unless the name is a declared package or part of the standard library; `pythonpath` over several lines in an ini file is followed. `npm run` in a template string over several lines and YAML comments at the start of a line are read correctly.
 - Sensitive areas by default also include names such as `auth-utils`, `user_auth`, `AuthService`, `authorisation`, `schemas/` and `user.schema.ts`, and a `spec` folder is no longer taken for tests.
 
+Corrections from the final acceptance audit:
+
+- Status and dashboard show the objective, the last checkpoint with its reason, tasks being fixed and being tested, verified commits, invalidated test evidence and pending regression checks.
+- Release readiness is reported apart from progress, as five conditions: tasks verified, open blockers, failing checks, open high or critical findings and delivery.
+- How every figure is counted is described in [docs/progress.md](docs/progress.md).
+- What the work waits for is kept as wake-up records in the state, with what is awaited, since when and what ends it. The engine updates them as it runs, the status and the briefing at a session start show them, and a restart reads them back. State saved by an earlier version loads unchanged.

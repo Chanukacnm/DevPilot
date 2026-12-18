@@ -19,6 +19,7 @@ The engine decides and the model thinks. Everything that can be calculated is or
 3. A hook receives the result directly from Claude Code. The engine checks it and refuses incomplete ones, so the agent can correct them.
 4. `devpilot run` works in the background: it tests, verifies, commits and delivers. It ends when there is something to start.
 5. When a turn would end although work is ready, the stop hook says what to do next. It gives up after two attempts without progress, so it cannot loop.
+6. When the work waits, what it waits for is kept as a wake-up record in the state: what is awaited, since when and what ends it. A new session reads the records after a restart. How every figure on screen is counted is in [progress](progress.md).
 
 ## Parts
 
@@ -34,6 +35,7 @@ The engine decides and the model thinks. Everything that can be calculated is or
 | `src/lib/delivery.mjs`, `src/providers/` | Pull requests |
 | `src/lib/capabilities.mjs` | Own skills, agents and scripts |
 | `src/lib/activation.mjs`, `continuation.mjs` | Other plugins, stop hook, session start |
+| `src/lib/report.mjs` | Progress, release readiness, status and reports. The rules are in [progress](progress.md) |
 | `src/dashboard/` | Local read-only dashboard |
 | `hooks/`, `skills/`, `agents/`, `bin/` | What Claude Code loads |
 

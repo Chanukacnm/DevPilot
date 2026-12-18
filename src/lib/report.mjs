@@ -2,12 +2,13 @@
 // hidden: blocked tasks stay in the total, and deferred tasks are always listed separately.
 import { approvalCheck } from './approvals.mjs';
 import { leaves } from './plan.mjs';
-import { rows } from './lifecycle.mjs';
+import { heldBy, rows } from './lifecycle.mjs';
 import { UNCHECKED, findingsOf, isBlocking } from './review.mjs';
 import { ACTIVE, capacity } from './workers.mjs';
 import { openBlockers } from './blockers.mjs';
 import { coverage } from './registry.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
+import { clip } from './util.mjs';
 
 const pct = (a, b) => (b ? Math.floor((a / b) * 1000) / 10 : 0); // rounded down, so 100 % always means all of it
 const ago = (ctx, iso) => { const m = Math.max(0, Math.round((ctx.now() - Date.parse(iso)) / 60_000)); return m < 1 ? 'now' : m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`; };
@@ -25,8 +26,9 @@ export function progress(ctx, d = ctx.state) {
   const crit = scope.flatMap((r) => r.item.acceptance ?? []);
   return {
     total: scope.length, verified: done.length, completed: in_('completed').length, percent: pct(done.length, scope.length),
-    active: in_('active').length, ready: in_('ready').length, waiting: in_('waiting').length, blocked: in_('blocked').length, failed: in_('failed').length, deferred: all.length - scope.length,
+    active: in_('active').length, fixing: scope.filter((r) => r.e.key === 'fixing').length, testing: scope.filter((r) => r.e.key === 'testing').length, ready: in_('ready').length, waiting: in_('waiting').length, blocked: in_('blocked').length, failed: in_('failed').length, deferred: all.length - scope.length,
     committed: scope.filter((r) => r.item.delivery !== 'none').length,
+    verifiedCommits: Object.values(d.commits).filter((c) => c.status === 'verified' && !isCapability(d.items[c.item])).length,
     delivery: deliver ? { delivered: in_('completed').length, queued: scope.filter((r) => ['committed', 'queued', 'held'].includes(r.item.delivery)).length, inReview: scope.filter((r) => r.item.delivery === 'pr_open').length, percent: pct(in_('completed').length, scope.length) } : null,
     acceptance: { met: crit.filter((a) => a.result === 'MET').length, total: crit.length },
     gatedForProduction: scope.filter((r) => ['gated'].includes(r.item.activation)).map((r) => r.item.id),
@@ -36,6 +38,42 @@ export function progress(ctx, d = ctx.state) {
     rows: all,
   };
 }
+
+// A result is no longer valid when the content it was taken for changed: replaced by a newer result, or files changed while it ran.
+const STALE = new Set(['INVALIDATED', 'REQUIRES_RETEST']);
+const stateOf = (e) => e.state ?? (e.validity && e.validity !== 'valid' ? 'INVALIDATED' : e.status); // results saved before states existed
+/** Test evidence that no longer counts, and the checks that have to run again because of a change. */
+export function evidenceState(d) {
+  const newest = new Map(); for (const e of Object.values(d.evidence)) if (!newest.has(e.unit) || newest.get(e.unit).n < e.n) newest.set(e.unit, e);
+  const latest = [...newest.values()];
+  return {
+    invalidated: Object.values(d.evidence).filter((e) => STALE.has(stateOf(e))).length,
+    // Tested before and waiting to be tested again: after a fix, a change after review or a conflict with newer commits.
+    retest: leaves(d.items).filter((i) => i.verification === 'testing' && (i.testing || i.cycle > 0) && !heldBy(d, i) && !isCapability(i)).map((i) => i.id),
+    rerun: latest.filter((e) => stateOf(e) === 'REQUIRES_RETEST').map((e) => e.unit),
+    failing: latest.filter((e) => stateOf(e) === 'FAILED').map((e) => e.unit),
+  };
+}
+
+/**
+ * Whether the approved work could be released, as conditions that each hold or not. Kept apart from progress: a task
+ * can be verified while a blocker or a failing check still stands in the way of a release.
+ */
+export function releaseReadiness(ctx, d = ctx.state, p = progress(ctx, d), t = evidenceState(d)) {
+  const high = Object.values(d.findings).filter((f) => ['OPEN', 'REOPENED', 'FIXED', 'DISPUTED'].includes(f.status) && ['critical', 'high'].includes(f.severity) && !isCapability(d.items[f.item]));
+  const blockers = openBlockers(d).length; const delivered = p.delivery ? p.delivery.delivered : p.committed;
+  const conditions = [
+    { id: 'verified', met: p.total > 0 && p.verified === p.total, text: `${p.verified} of ${p.total} approved tasks verified` },
+    { id: 'blockers', met: !blockers, text: `${blockers} open blocker(s)` },
+    { id: 'checks', met: !t.failing.length, text: `${t.failing.length} failing check(s)${t.failing.length ? `: ${t.failing.slice(0, 5).join(', ')}` : ''}` },
+    { id: 'findings', met: !high.length, text: `${high.length} open high or critical finding(s)` },
+    { id: 'delivery', met: p.total > 0 && delivered === p.total, text: `${delivered} of ${p.total} approved tasks ${p.delivery ? 'merged' : 'committed'}` },
+  ];
+  return { ready: conditions.every((c) => c.met), met: conditions.filter((c) => c.met).length, of: conditions.length, conditions };
+}
+
+/** The kept wake-up records that still wait, oldest first. */
+export const openWakeups = (d) => Object.values(d.wakeups ?? {}).filter((r) => r.status === 'waiting').sort((a, b) => (a.since < b.since ? -1 : 1));
 
 export function metrics(ctx, d = ctx.state) {
   const t = d.meta.testTotals ?? { executed: 0, reused: 0, avoided: 0, ms: 0 }; const reviews = Object.values(d.reviews); const f = Object.values(d.findings); const m = d.meta.metrics ?? {};
@@ -62,9 +100,11 @@ export function overview(ctx, d = ctx.state) {
   });
   const prs = Object.values(d.prs).map((x) => ({ key: x.key, route: x.route, id: x.id, url: x.url, title: x.title, source: x.branch, target: x.target, state: x.state, review: x.review, checks: x.checks, items: x.items, at: x.createdAt }));
   const pending = Object.values(d.approvals).filter((a) => a.status === 'pending').map(({ id, title, details, kind }) => ({ id, title, details, kind }));
-  const caps = Object.values(d.capabilities ?? {});
+  const caps = Object.values(d.capabilities ?? {}); const tests = evidenceState(d); const cp = d.meta.checkpoint;
   return {
-    project: ctx.config.project.name, mode: ctx.config.mode, run: d.meta.run?.state ?? 'running', reason: d.meta.run?.reason ?? '', activation: d.meta.activation ? { status: d.meta.activation.status, phase: d.meta.activation.phase ?? null, mode: d.meta.activation.mode, notes: d.meta.activation.notes ?? [], restrictions: d.meta.activation.restrictions ?? [] } : { status: 'INACTIVE', mode: null, notes: [], restrictions: [] },
+    project: ctx.config.project.name, objective: d.meta.objective || clip(String(d.meta.idea ?? '').split('\n')[0], 300) || null,
+    checkpoint: cp ? { at: cp.at, what: cp.what ?? 'saved', head: cp.head ?? null } : null, waits: openWakeups(d).map(({ id, what, since, endsWhen }) => ({ id, what, since, endsWhen })),
+    tests, release: releaseReadiness(ctx, d, p, tests), mode: ctx.config.mode, run: d.meta.run?.state ?? 'running', reason: d.meta.run?.reason ?? '', activation: d.meta.activation ? { status: d.meta.activation.status, phase: d.meta.activation.phase ?? null, mode: d.meta.activation.mode, notes: d.meta.activation.notes ?? [], restrictions: d.meta.activation.restrictions ?? [] } : { status: 'INACTIVE', mode: null, notes: [], restrictions: [] },
     coordinator: !c ? 'none' : c.released ? 'ended' : Date.parse(c.expires) > now ? 'active' : 'expired', coordinatorSeen: c?.renewedAt ?? null, runner: runnerAlive(ctx, d),
     progress: { ...p, rows: undefined }, capacity: cap, workers, tasks,
     stages: Object.values(d.stages).sort((a, b) => a.order - b.order).map((s) => ({ id: s.id, title: s.title, status: s.status, attempts: s.attempts })),
@@ -79,15 +119,24 @@ export function overview(ctx, d = ctx.state) {
 const bar = (p) => { const n = Math.floor(p / 5); return `${'█'.repeat(n)}${'░'.repeat(20 - n)}`; };
 export function statusText(ctx, { p = null, plain = false } = {}) {
   const o = overview(ctx); p ??= o.progress; const out = [];
+  // The saved status document shows clock times, which stay true; the terminal shows how long ago.
+  const when = (iso) => (plain ? `${String(iso).slice(0, 16).replace('T', ' ')} UTC` : ago(ctx, iso) === 'now' ? 'just now' : `${ago(ctx, iso)} ago`);
   out.push(`${o.project}: ${o.run}${o.reason ? ` (${o.reason})` : ''}`);
+  if (o.objective) out.push(`Objective: ${clip(o.objective, 200)}`);
   if (p.total) out.push(`${bar(p.percent)} ${p.percent} %  ${p.verified} of ${p.total} tasks verified`);
   else { const s = o.stages.find((x) => !['done', 'skipped'].includes(x.status)); out.push(s ? `Preparing: ${s.title}${s.status === 'running' ? ' (running)' : s.status === 'blocked' ? ' (blocked)' : ''}` : 'There is no plan yet'); }
   if (p.total) out.push(['active', 'ready', 'waiting', 'blocked', 'failed', 'deferred'].filter((k) => p[k]).map((k) => `${p[k]} ${k}`).join(', ') || 'Nothing open');
+  if (p.total) out.push(`Being fixed ${p.fixing}, being tested ${p.testing}, verified commits ${p.verifiedCommits}`);
   if (p.delivery) out.push(`Delivered ${p.delivery.delivered}, in an open pull request ${p.delivery.inReview}, queued ${p.delivery.queued}`);
+  if (p.total) { const r = o.release; out.push(`Release readiness: ${r.met} of ${r.of} conditions met${r.ready ? ', ready' : `. Not yet: ${r.conditions.filter((c) => !c.met).map((c) => c.text).join('; ')}`}`); }
+  const t = o.tests; const regression = t.retest.length + t.rerun.length;
+  if (o.metrics.tests.executed || t.invalidated || regression) out.push(`Checks: ${o.metrics.tests.executed} run, ${o.metrics.tests.reused} reused, ${t.invalidated} result(s) invalidated by changes, ${regression} regression check(s) pending${regression ? ` (${[...t.retest.map((x) => `re-test of ${x}`), ...t.rerun.map((x) => `${x} again`)].slice(0, 6).join(', ')})` : ''}`);
   out.push(`Workers: ${o.capacity.active} of ${o.capacity.limit}${o.workers.length ? `\n${o.workers.map((w) => `  ${w.id} ${w.agent}: ${w.item ?? 'other work'}${w.cycle ? `, review ${w.cycle}` : ''} (${w.status}, ${w.elapsed})`).join('\n')}` : ''}`);
   const open = o.delivery.prs.filter((x) => x.state === 'open'); if (open.length) out.push(`Pull requests${ctx.config.delivery.provider === 'simulated' ? ' (simulated on this computer, not a real service)' : ''}:\n${open.map((x) => `  ${x.url || x.id}: ${x.source} → ${x.target}, review ${x.review}, checks ${x.checks}`).join('\n')}`);
   if (o.blockers.length) out.push(`Blockers:\n${o.blockers.map((b) => `  ${b.id}${b.item ? ` (${b.item})` : ''}: ${b.title}${b.recommended ? `\n     Recommended: ${b.recommended}` : ''}`).join('\n')}`);
   if (o.approvals.length) out.push(`Waiting for you:\n${o.approvals.map((a) => `  ${a.title}. Answer: approve ${a.id}`).join('\n')}`);
+  if (o.waits.length) out.push(`Waiting for:\n${o.waits.map((w) => `  ${w.what}, since ${when(w.since)}. Ends when ${w.endsWhen}`).join('\n')}`);
+  out.push(`Last checkpoint: ${o.checkpoint ? `${when(o.checkpoint.at)}, ${o.checkpoint.what}` : 'none yet'}`);
   const PHASES = { RELOADING_RUNTIME: 'Activation: a plugin was turned off and stops after /reload-plugins or a new session', DISABLE_FAILED: 'Activation: a plugin could not be turned off, see the note', ADMINISTRATIVE_BLOCKER: 'Activation: a plugin is kept on by your organization. Ask your administrator if it should be off here' };
   if (!plain && o.activation?.phase && PHASES[o.activation.phase]) out.push(PHASES[o.activation.phase]);
   if (!plain && o.activation.mode && !['STANDALONE', 'EXCLUSIVE'].includes(o.activation.mode)) out.push([...o.activation.restrictions.map((r) => `Not available: ${r.operation} (${r.evidence})`), ...o.activation.notes.map((n) => n.text)].join('\n'));
@@ -95,7 +144,7 @@ export function statusText(ctx, { p = null, plain = false } = {}) {
 }
 
 export function finalReport(ctx, d = ctx.state) {
-  const p = progress(ctx, d); const m = metrics(ctx, d); const cov = coverage(d); const work = projectWork(leaves(d.items)); const ev = Object.values(d.evidence); const last = new Map(); for (const e of ev) last.set(e.unit, e);
+  const p = progress(ctx, d); const m = metrics(ctx, d); const r = releaseReadiness(ctx, d, p); const cov = coverage(d); const work = projectWork(leaves(d.items)); const ev = Object.values(d.evidence); const last = new Map(); for (const e of ev) last.set(e.unit, e);
   const L = (a) => (a.length ? a.map((x) => `- ${x}`).join('\n') : '- None');
   return `# ${ctx.config.project.name}: implementation report
 
@@ -112,7 +161,9 @@ ${p.finished ? 'All approved work is verified.' : `${p.verified} of ${p.total} a
 | Blocked or failed | ${p.blocked + p.failed} |
 | Deferred | ${p.deferred} |
 ${p.delivery ? `| Delivered (merged) | ${p.delivery.delivered} |\n| In an open pull request | ${p.delivery.inReview} |\n| Queued for delivery | ${p.delivery.queued} |\n` : ''}
-Acceptance criteria met: ${p.acceptance.met} of ${p.acceptance.total}. Requirements verified: ${cov.rows.filter((r) => r.state === 'verified').length} of ${cov.rows.length}.
+Acceptance criteria met: ${p.acceptance.met} of ${p.acceptance.total}. Requirements verified: ${cov.rows.filter((x) => x.state === 'verified').length} of ${cov.rows.length}.
+
+Release readiness: ${r.met} of ${r.of} conditions met${r.ready ? '' : ` (not yet: ${r.conditions.filter((c) => !c.met).map((c) => c.text).join('; ')})`}.
 
 ## Tasks
 
