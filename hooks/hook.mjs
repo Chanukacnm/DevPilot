@@ -13,7 +13,7 @@ import { activate } from '../src/lib/activation.mjs';
 import { looksLikeAnswer, parseAnswer, resolveApproval, typed, unclear } from '../src/lib/approvals.mjs';
 import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
 import { applyStage } from '../src/lib/bootstrap.mjs';
-import { applyInbox } from '../src/lib/engine.mjs';
+import { applyInbox, recordWakeups, saveCheckpoint } from '../src/lib/engine.mjs';
 import { desktopNotices, takeNotices } from '../src/lib/notify.mjs';
 import { briefing, isContinuePrompt, stopDecision } from '../src/lib/continuation.mjs';
 
@@ -91,6 +91,7 @@ const handlers = {
     // Plugins, hooks and agents are loaded when a session starts, so this is the moment to confirm what really runs.
     activate(ctx, { sessionStarted: e.source !== 'compact' });
     if (['startup', 'resume'].includes(e.source) && !same && isCoordinator(ctx)) ctx.store.transact((d, emit) => interruptSession(ctx, d, emit));
+    if (isCoordinator(ctx)) recordWakeups(ctx); // interrupted agents no longer count as awaited
     context('SessionStart', briefing(ctx, e.source));
   },
 
@@ -188,7 +189,7 @@ const handlers = {
     }
     fs.rmSync(file, { force: true });
   },
-  'pre-compact'(ctx) { if (active(ctx)) ctx.store.transact((d, emit) => { d.meta.checkpoint = { at: nowIso(), session: ctx.session, head: ctx.git.head() }; emit('checkpoint.saved', { summary: 'State checked before the conversation is shortened' }); }); },
+  'pre-compact'(ctx) { if (active(ctx)) saveCheckpoint(ctx, 'before the conversation was shortened', 'State checked before the conversation is shortened'); },
   stop(ctx) {
     if (active(ctx) && isCoordinator(ctx)) applyInbox(ctx);
     const r = stopDecision(ctx); const mine = active(ctx) && isCoordinator(ctx); if (mine) desktopNotices(ctx);

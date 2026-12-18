@@ -6,7 +6,8 @@ import { spawnSync } from 'node:child_process';
 import { approveAll, defaults, drive, finish, launch, makeProject, start, task, tempDir, write } from './helpers.mjs';
 import { advance, run, setRun } from '../src/lib/engine.mjs';
 import { claimCoordinator, createContext } from '../src/lib/context.mjs';
-import { stopDecision } from '../src/lib/continuation.mjs';
+import { briefing, stopDecision } from '../src/lib/continuation.mjs';
+import { statusText } from '../src/lib/report.mjs';
 import { commitTask } from '../src/lib/commit.mjs';
 
 const ROOT = path.resolve('.');
@@ -34,6 +35,19 @@ test('a turn cannot end while work could start, and it gives up without progress
 });
 test('the turn may end while only the user is needed, after a pause and after everything is done', async (t) => {
   const { ctx } = makeProject(t); start(ctx, [task('T1')], { approve: false }); await advance(ctx); assert.match(stopDecision(ctx).why, /your answer to A-1/); approveAll(ctx); assert.equal(stopDecision(ctx).block, true); setRun(ctx, 'paused'); assert.equal(stopDecision(ctx).block, false); assert.equal((await advance(ctx)).started.length, 0); setRun(ctx, 'running'); await drive(ctx); assert.match(stopDecision(ctx).why, /all approved work is finished/);
+});
+
+test('what the work waits for is kept as records that end when the wait ends and that a restart reads back', async (t) => {
+  let time = Date.parse('2026-01-05T10:00:00Z'); const { root, ctx } = makeProject(t, { now: () => time }); start(ctx, [task('T1')], { approve: false }); await advance(ctx); stopDecision(ctx);
+  const asked = ctx.state.wakeups.approval; assert.equal(asked.status, 'waiting'); assert.match(asked.what, /your answer to A-1/); assert.equal(asked.endsWhen, 'the user answers'); assert.deepEqual(asked.refs, ['A-1']);
+  time += 5 * 60_000; stopDecision(ctx); assert.equal(ctx.state.wakeups.approval.since, asked.since, 'a wait that goes on keeps the time it began');
+  assert.match(statusText(ctx), /Waiting for:\n {2}your answer to A-1, since 5 min ago\. Ends when the user answers/);
+  approveAll(ctx); const [w] = (await advance(ctx)).started; assert.ok(w); const d = ctx.state;
+  assert.equal(d.wakeups.approval.status, 'ended'); assert.equal(d.wakeups.approval.endedAt, '2026-01-05T10:05:00.000Z'); assert.equal(d.wakeups.handed.status, 'waiting', 'the engine records the new wait as it runs');
+  time += 60_000; const again = createContext(root, { session: 'session-2', now: () => time }); assert.equal(again.state.wakeups.handed.since, d.wakeups.handed.since, 'a restart finds the records');
+  assert.match(briefing(again, 'resume'), /Wake-up conditions on record:\n- 1 agent\(s\) handed out but not started[^\n]*, since 2026-01-05 10:05 UTC\. Ends when the coordinator starts the agents/);
+  setRun(ctx, 'paused', 'lunch'); const paused = ctx.state.wakeups.run; assert.equal(paused.status, 'waiting'); assert.match(paused.what, /paused \(lunch\)/); assert.match(paused.endsWhen, /resume/);
+  setRun(ctx, 'running'); assert.equal(ctx.state.wakeups.run.status, 'ended');
 });
 
 test('hooks: approvals come only from what the user typed', async (t) => {

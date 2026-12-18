@@ -8,7 +8,7 @@ import { advance, run } from '../src/lib/engine.mjs';
 import { agentStarted, completeWorker, launchDecision } from '../src/lib/workers.mjs';
 import { clearGate, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
 import { acceptPlan } from '../src/lib/bootstrap.mjs';
-import { progress } from '../src/lib/report.mjs';
+import { progress, releaseReadiness } from '../src/lib/report.mjs';
 import { findingsOf, reviewsOf } from '../src/lib/review.mjs';
 
 test('a task goes from plan to verified commit through five reviews', async (t) => {
@@ -23,6 +23,7 @@ test('a task goes from plan to verified commit through five reviews', async (t) 
   assert.equal(read(root, 'src/t1.mjs').includes("'t1'"), true);
   assert.equal(git(root, 'status', '--porcelain'), '');
   assert.equal(progress(ctx).percent, 100);
+  assert.equal(progress(ctx).verifiedCommits, 1); assert.deepEqual(releaseReadiness(ctx).conditions.filter((c) => !c.met), [], 'verified, committed, nothing open: ready for a release');
   assert.equal(new Set(reviewsOf(d, i).map((r) => r.agentId)).size, 5);
 });
 

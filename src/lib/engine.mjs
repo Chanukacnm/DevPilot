@@ -21,7 +21,7 @@ import { checkCombined, deliveryDue, deliveryEnabled, deliverOnce } from './deli
 import { adoptFinished, syncTeam } from './team.mjs';
 import { reconcileCapabilities } from './capabilities.mjs';
 import { writeDocuments } from './documents.mjs';
-import { runnerAlive } from './report.mjs';
+import { progress, runnerAlive } from './report.mjs';
 import { desktopNotices } from './notify.mjs';
 
 export const running = (d) => (d.meta.run?.state ?? 'running') === 'running';
@@ -326,7 +326,7 @@ export async function advance(ctx, { takeover = false } = {}) {
   }
   if (started.length) noteIdle(ctx, false); else reportStalled(ctx);
   // Agents that never report back are noticed by the background process, so one is wanted as long as agents work.
-  const d = ctx.state; writeDocuments(ctx);
+  recordWakeups(ctx); const d = ctx.state; writeDocuments(ctx);
   return { started, skipped, capacity: capacity(ctx, d), runner: runnerNeeded(ctx, d), ...waiting(ctx, d) };
 }
 
@@ -355,6 +355,50 @@ export function runnerNeeded(ctx, d = ctx.state) {
 
 function waiting(ctx, d) {
   return { approvals: Object.values(d.approvals).filter((a) => a.status === 'pending'), blockers: openBlockers(d), workers: activeWorkers(d), run: d.meta.run ?? { state: 'running' } };
+}
+
+/**
+ * What the work waits for, one entry per kind of wait. `what` is the text the stop hook and status show, `endsWhen` the
+ * event that ends the wait. Entries with wait: false say that nothing is awaited; they are not kept as records.
+ */
+export function wakeConditions(ctx, d = ctx.state) {
+  const all = activeWorkers(d); const w = all.filter((x) => x.status === 'running').length; const launched = all.filter((x) => x.status === 'reserved' && x.toolUseId).length; const handed = all.length - w - launched;
+  const a = Object.values(d.approvals).filter((x) => x.status === 'pending'); const p = progress(ctx, d); const out = []; const add = (key, what, endsWhen, refs = []) => out.push({ key, what, endsWhen, refs, wait: true });
+  if (!running(d)) add('run', `the user, because work is ${d.meta.run.state}${d.meta.run.reason ? ` (${d.meta.run.reason})` : ''}`, 'the user resumes the work with /devpilot:resume');
+  const c = d.meta.continuation; if (c?.stoppedAt && c.mark === progressMark(d)) add('no-progress', 'a change, because the last automatic continuations made no progress', 'a task, review, check or approval moves on, or the user asks to continue');
+  if (w) add('agents', `${w} agent(s) working`, 'an agent finishes, or goes silent and is taken back', all.filter((x) => x.status === 'running').map((x) => x.id));
+  if (launched) add('launched', `${launched} agent(s) launched and about to start`, 'the agents report their first step');
+  if (handed) add('handed', `${handed} agent(s) handed out but not started: run "devpilot next" and start them`, 'the coordinator starts the agents');
+  if (runnerAlive(ctx, d) && slowWork(ctx, d)) add('background', 'tests or delivery in the background', 'the background process finishes a test run, a commit or a delivery step');
+  if (a.length) add('approval', `your answer to ${a.map((x) => x.id).join(', ')}`, 'the user answers', a.map((x) => x.id));
+  const blockers = openBlockers(d); if (blockers.length) add('blockers', `${blockers.length} blocker(s)`, 'the blockers are resolved', blockers.map((b) => b.id));
+  const list = leaves(d.items); const no = Object.values(d.approvals).filter((x) => x.kind === 'scope').at(-1);
+  if (no?.status === 'rejected') add('scope', `a changed plan, because the user rejected ${no.id}${no.note ? ` ("${no.note}")` : ''}. Ask what should be different`, 'the user approves a changed plan', [no.id]);
+  const gates = [...new Set(list.filter((i) => !isVerified(i) && !heldBy(d, i)).flatMap((i) => openGates(d, i)).map((g) => `${g.id} (${g.title})`))]; if (gates.length && !a.length && !w) add('gates', `gates: ${gates.slice(0, 5).join(', ')}`, 'the gates are cleared');
+  const own = list.filter((i) => isVerified(i) && i.delivery === 'none' && i.commitAnswer?.status === 'rejected').map((i) => i.id); if (own.length && !p.finished) add('declined-commit', `a commit of ${own.join(', ')}, which the user declined`, 'the user commits the work or agrees to the commit', own);
+  const prs = Object.values(d.prs).filter((x) => x.state === 'open'); if (prs.length) add('pull-request', `pull request(s) ${prs.map((x) => x.id ?? x.key).join(', ')} to be merged`, 'a pull request is merged or closed', prs.map((x) => x.key));
+  const ready = startable(ctx, d).length; if (!w && !handed && ready) out.unshift({ key: 'ready', what: `nothing: ${ready} task(s) can start. Run "devpilot next"`, wait: false });
+  if (!out.length) out.push(p.finished ? { key: 'finished', what: 'nothing: all approved work is finished', wait: false } : p.total ? { key: 'unknown', what: 'nothing can start yet', endsWhen: 'the state changes', refs: [], wait: true } : { key: 'goal', what: 'a goal or a plan', endsWhen: 'the user gives a goal or a plan', refs: [], wait: true });
+  return out;
+}
+
+/**
+ * Keeps each wake-up condition as a record in the state: what is awaited, since when and what ends it. A condition
+ * that holds on keeps the time it began; one that no longer holds is marked as ended. A restart reads them back.
+ */
+export function syncWakeups(ctx, d) {
+  const at = nowIso(ctx.now()); const live = wakeConditions(ctx, d).filter((c) => c.wait); d.wakeups ??= {};
+  for (const c of live) {
+    const r = d.wakeups[c.key]; const facts = { what: c.what, endsWhen: c.endsWhen, refs: c.refs };
+    if (r?.status === 'waiting') Object.assign(r, facts); else d.wakeups[c.key] = { id: c.key, ...facts, since: at, status: 'waiting' };
+  }
+  for (const r of Object.values(d.wakeups)) if (r.status === 'waiting' && !live.some((c) => c.key === r.id)) Object.assign(r, { status: 'ended', endedAt: at });
+}
+export const recordWakeups = (ctx) => ctx.store.transact((d) => syncWakeups(ctx, d));
+
+/** A checkpoint keeps the time, the commit and why it was taken. The wake-up records are brought up to date with it. */
+export function saveCheckpoint(ctx, what, summary) {
+  ctx.store.transact((d, emit) => { d.meta.checkpoint = { at: nowIso(ctx.now()), session: ctx.session, head: ctx.git.head(), what }; syncWakeups(ctx, d); emit('checkpoint.saved', { summary }); });
 }
 
 /** Work a coordinator could start right now. The stop hook and the background process both ask this. */
@@ -418,7 +462,7 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
         // Claude Code wakes the coordinator itself when an agent finishes. Only when nothing happens then is it called from here.
         const last = Math.max(0, ...Object.values(ctx.state.workers).map((w) => Date.parse(w.endedAt ?? 0) || 0));
         if (!watch || ctx.now() - last > 60_000) return 'work is ready';
-        seen = fs.statSync(ctx.store.journalFile).size; continue;
+        recordWakeups(ctx); seen = fs.statSync(ctx.store.journalFile).size; continue;
       }
       const due = deliveryDue(ctx, ctx.state);
       if (due) { const r = await deliverOnce(ctx, { provider, log }); if (r.changed) continue; }
@@ -429,11 +473,11 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
       if (!agents && !prs) return 'nothing left to do';
       if (!watch) return agents ? 'waiting for agents' : 'waiting for a pull request';
       desktopNotices(ctx);
-      seen = fs.statSync(ctx.store.journalFile).size; // agents finishing and answers from the user arrive as new entries
+      recordWakeups(ctx); seen = fs.statSync(ctx.store.journalFile).size; // agents finishing and answers from the user arrive as new entries
     }
   } finally {
     clearInterval(beat); desktopNotices(ctx);
-    ctx.store.transact((d) => { if (d.meta.runner?.pid === process.pid) d.meta.runner = null; });
+    ctx.store.transact((d) => { if (d.meta.runner?.pid === process.pid) { d.meta.runner = null; syncWakeups(ctx, d); } });
   }
 }
 
@@ -447,7 +491,7 @@ function over(ctx) {
 export function setRun(ctx, state, reason = '') {
   return ctx.store.transact((d, emit) => {
     const at = nowIso(ctx.now()); if (d.meta.run?.state === state) return d.meta.run;
-    d.meta.run = { state, reason, since: at }; emit(`run.${state}`, { summary: state === 'running' ? 'Work continues' : `Work is ${state}${reason ? `: ${reason}` : ''}` });
+    d.meta.run = { state, reason, since: at }; syncWakeups(ctx, d); emit(`run.${state}`, { summary: state === 'running' ? 'Work continues' : `Work is ${state}${reason ? `: ${reason}` : ''}` });
     return d.meta.run;
   });
 }

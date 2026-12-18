@@ -9,7 +9,7 @@
 | `/devpilot:import <file> [--instructions]` | Read requirements or standing rules |
 | `/devpilot:plan [change]` | Show or change the plan |
 | `/devpilot:execute` | Continue the approved plan |
-| `/devpilot:status` | Progress, agents, what is waiting |
+| `/devpilot:status` | Progress, release readiness, agents, what is waiting and since when, last checkpoint |
 | `/devpilot:board` | Open the local dashboard |
 | `/devpilot:decisions` | Open questions and approvals |
 | `/devpilot:blockers` | What is stuck and how to solve it |
@@ -46,7 +46,8 @@ A few commands are kept out of the chat list so that it stays short. What they w
 The skills use one program, `devpilot`. Inside a session Claude Code makes it available by itself. Run `devpilot help` for the full list. The most useful for people:
 
 ```text
-devpilot status                 progress
+devpilot status                 progress, release readiness, waits and the last checkpoint
+devpilot status --wait          only what the work waits for now
 devpilot tasks [group]          tasks with their state
 devpilot show T7                everything about a task, finding, review or approval
 devpilot log                    what happened last
@@ -64,7 +65,7 @@ devpilot config set <key> <value>
 devpilot plan apply plan.json   use a plan you wrote yourself
 ```
 
-Add `--json` for output that programs can read.
+Add `--json` for output that programs can read. How each figure is counted is in [progress](progress.md).
 
 A review finding can be left open only with your typed approval of `devpilot finding accept`. It stays on record as accepted risk. Failing checks, unmet acceptance criteria and problems the engine found cannot be accepted; they are corrected.
 
