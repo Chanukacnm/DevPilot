@@ -33,8 +33,8 @@ Corrections and additions from the final acceptance audit:
 - Background process: it counts as running while its process exists, even when a long Git call holds up its heartbeat, and one that was replaced ends itself.
 - Coordinator lease: a session whose Claude Code process runs, or whose agents are working, keeps the lease; another session takes over only when you choose it.
 - Planning stages respect the worker limit, external workers and the team's share included.
-
 - Hybrid projects: the stack and architecture stages keep every layer that exists and design only the missing ones.
+- `docs/updating.md`: going back also works with `claude plugin update`.
 
 ## 0.1.0
 

@@ -40,7 +40,7 @@ Environment of the native runs: Windows 10, Node.js 22.21.1, Git 2.40, Claude Co
 | Dashboard | Tested | Its server and pages are tested. Not opened inside VS Code during a native run. |
 | Working beside another orchestration plugin | Native runtime verified | In a native run the plugin found another orchestration plugin that the organization keeps on, said so, and worked beside it. That the other plugin's own work is unaffected was not checked in the same run. |
 | Organization-managed settings and instruction precedence | Tested | Managed folders are simulated by a test folder. |
-| Installation, update and rollback | Native runtime verified | Installed with `claude plugin` from the release package, updated to a newer version and rolled back. After installation a new session loaded the plugin and `devpilot doctor` found no problems. |
+| Installation, update and rollback | Native runtime verified | In the real user configuration with Claude Code 2.1.351: installed 0.1.0 from a local folder, updated to 0.2.0, went back to 0.1.0 (with `plugin update`, then with `uninstall --keep-data` and `install`) and forward to 0.2.0 again. After each step a new session loaded the expected version and `devpilot doctor` found no problems. The other plugins were unchanged. |
 | Desktop and chat notices | Tested | |
 | Team coordination through shared claims, workstream skills and handoffs | Tested | Two developers on one test remote. Not run with two real people or two real machines. |
 | Token counts | Not verified | Claude Code does not report token use to plugins. Sizes and counts are reported instead. |
