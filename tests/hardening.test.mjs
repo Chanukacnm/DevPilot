@@ -187,6 +187,7 @@ test('hooks: an agent of the plugin whose step cannot be checked changes nothing
 
 test('an unreadable journal entry names its way out, and the last snapshot brings the project back', async (t) => {
   const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const { doctor } = await import('../src/lib/doctor.mjs');
+  const whole = fs.readFileSync(ctx.store.journalFile, 'utf8'); const healthy = await doctor(createContext(root), { restore: true }); assert.match(healthy.find((c) => c.name === 'Restore').text, /nothing to restore/); assert.equal(fs.readFileSync(ctx.store.journalFile, 'utf8'), whole, 'a sound journal is kept as it is');
   fs.appendFileSync(ctx.store.journalFile, '{not json}\n');
   const before = await doctor(createContext(root)); assert.match(before.find((c) => c.name === 'Saved state').text, /--restore-snapshot/); assert.doesNotMatch(before.find((c) => c.name === 'Saved state').text, /--repair/);
   // A repair is refused here: it would rebuild the snapshot from a journal that is not whole.

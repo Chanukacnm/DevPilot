@@ -16,7 +16,7 @@ export async function doctor(ctx, { repair = false, restore = false } = {}) {
   add('Claude Code session', process.env.CLAUDE_CODE_SESSION_ID ? true : null, process.env.CLAUDE_CODE_SESSION_ID ? 'Commands run inside a session' : 'This command runs outside a Claude Code session');
   if (!ctx) { add('Project', null, 'This folder is not set up. Use /devpilot:start or /devpilot:init'); return out; }
   try { void ctx.config; add('Configuration', true, 'valid'); } catch (e) { add('Configuration', false, e.message); return out; }
-  if (restore) ctx.store.restoreFromSnapshot();
+  if (restore) { try { ctx.store.restoreFromSnapshot(); } catch (e) { if (e.code !== 'NOTHING_TO_RESTORE') throw e; add('Restore', null, e.message); } }
   let s; try { s = ctx.store.verify(); } catch (e) { s = { ok: false, problems: [e.message], entries: 0 }; }
   if (!s.ok && repair && s.repairable) { ctx.store.rebuildSnapshot(); ctx.store.transact((d, emit) => emit('state.repaired', { summary: 'The snapshot was rebuilt from the journal' })); s = ctx.store.verify(); }
   add('Saved state', s.ok, s.ok ? `${s.entries} entries, all intact` : `${s.problems.join('; ')}${s.repairable ? '. Repair with: devpilot doctor --repair' : /--restore-snapshot/.test(s.problems.join(' ')) ? '' : '. Continue from the last snapshot with: devpilot doctor --restore-snapshot'}`);

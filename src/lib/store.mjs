@@ -17,6 +17,50 @@ export const emptyState = () => ({ schema: SCHEMA_VERSION, meta: {}, ...Object.f
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
+/** Whether a lock record may be taken: its process is gone here, or it is older than any holder could be. */
+function isStale(owner, age, staleMs) {
+  if (!owner) return age > 2_000; // being written, or left half-written by a killed process
+  return owner.host === os.hostname() ? !alive(owner.pid) || age > Math.max(staleMs, LOCK_REUSED_MS) : age > staleMs;
+}
+/** The lock's owner and age. The age is -1 when there is no lock. */
+function lockRecord(file) {
+  let age; try { age = Date.now() - fs.statSync(file).mtimeMs; } catch { return { age: -1, owner: null }; }
+  let owner = null; try { owner = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* being written or removed */ }
+  return { age, owner };
+}
+const tokenOf = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')).token; } catch { return undefined; } };
+
+/**
+ * Remove a stale lock file. An owner may release its lock and end between the reading of its record and the check of its
+ * process, so the record is read once more after the check: only a record that is still there once its process is gone
+ * is abandoned. A lock that turns out to be another one after all is put back, never deleted.
+ */
+function removeStale(file, grave, staleMs) {
+  const { owner, age } = lockRecord(file); const token = owner?.token;
+  if (age < 0 || !isStale(owner, age, staleMs) || tokenOf(file) !== token) return;
+  try { fs.renameSync(file, grave); } catch { return; } // already gone
+  if (tokenOf(grave) === token) { fs.rmSync(grave, { force: true }); return; }
+  try { fs.linkSync(grave, file); fs.rmSync(grave, { force: true }); } catch { /* yet another owner exists: the moved lock stays beside it as a .stale file */ }
+}
+
+/**
+ * Take over a stale lock. Only one waiter at a time may do it: it holds the "<lock>.steal" marker, made with "wx", and
+ * judges the lock again under it. Without the marker, two waiters could each judge the same dead lock, and the second
+ * would remove the lock the first had just taken. Returns false when another waiter is taking it over.
+ */
+function takeOver(file, token, staleMs) {
+  const steal = `${file}.steal`;
+  try { fs.writeFileSync(steal, JSON.stringify({ pid: process.pid, host: os.hostname(), token }), { flag: 'wx' }); } catch {
+    // A waiter killed during a takeover leaves its marker. A takeover lasts milliseconds, so an old marker is removed.
+    removeStale(steal, `${steal}.${token}.stale`, Math.min(staleMs, 10_000));
+    return false;
+  }
+  try { removeStale(file, `${file}.${token}.stale`, staleMs); } finally {
+    if (tokenOf(steal) === token) fs.rmSync(steal, { force: true });
+  }
+  return true;
+}
+
 /**
  * Cross-process lock. It is not taken from a process that still runs here for LOCK_REUSED_MS: after that its number may
  * belong to another program, because process numbers are reused.
@@ -33,20 +77,8 @@ export function withLock(file, fn, { timeoutMs = 15_000, staleMs = LOCK_STALE_MS
       break;
     } catch (e) {
       if (!['EEXIST', 'EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
-      let owner = null; let age = 0;
-      try { age = Date.now() - fs.statSync(file).mtimeMs; owner = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* being created or removed */ }
-      const here = owner?.host === os.hostname();
-      if (!owner ? age > 2_000 : here ? !alive(owner.pid) || age > Math.max(staleMs, LOCK_REUSED_MS) : age > staleMs) {
-        // Rename first: only one waiter can win the rename, so two waiters never both remove a lock.
-        const grave = `${file}.${token}.stale`;
-        try {
-          fs.renameSync(file, grave);
-          const moved = readJson(grave, null);
-          if (owner && moved && moved.token !== owner.token) { try { fs.linkSync(grave, file); } catch { /* a newer owner exists */ } }
-          fs.rmSync(grave, { force: true });
-        } catch { /* another waiter took it */ }
-        continue;
-      }
+      const { owner, age } = lockRecord(file);
+      if (isStale(owner, age, staleMs) && takeOver(file, token, staleMs)) continue;
       if (Date.now() > deadline) fail('LOCKED', `${what} is locked by process ${owner?.pid ?? 'unknown'}. Try again shortly.`, { lock: what });
       sleepSync(8 + Math.floor(Math.random() * 20));
     }
@@ -164,9 +196,15 @@ export class Store {
     }, { timeoutMs: this.lockWaitMs });
   }
 
-  /** The journal was lost, but the snapshot is readable. The person decides to go on from it. The damaged journal is kept. */
+  /**
+   * The journal was lost, but the snapshot is readable. The person decides to go on from it. The damaged journal is kept.
+   * A journal that is whole is never replaced: it may hold entries newer than the snapshot, which a restore would discard.
+   */
   restoreFromSnapshot() {
     return withLock(this.lockFile, () => {
+      const v = this.verify();
+      if (v.ok) fail('NOTHING_TO_RESTORE', 'The journal is whole, so there is nothing to restore. Nothing was changed.');
+      if (v.repairable) fail('NOTHING_TO_RESTORE', 'The journal is whole, so nothing is restored from the snapshot. Nothing was changed. Rebuild the snapshot from the journal with: devpilot doctor --repair');
       const snap = readJson(this.snapshotFile, null); if (!snap?.state) fail('NO_SNAPSHOT', 'There is no readable snapshot.');
       if (fs.existsSync(this.journalFile)) fs.renameSync(this.journalFile, `${this.journalFile}.damaged-${Date.now()}`);
       fs.renameSync(this.snapshotFile, `${this.snapshotFile}.used-${Date.now()}`);

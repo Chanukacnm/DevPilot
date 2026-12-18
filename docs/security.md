@@ -34,7 +34,7 @@ It never changes settings that your organization manages.
 
 ## The saved state
 
-One process writes at a time. A lock held by a running process is not taken away for 10 minutes. After that it is taken, because Windows and other systems reuse process numbers, so a lock can seem to belong to a process that is really another program. A journal that became shorter, or a snapshot that is newer than the journal, stops all changes with a message. `devpilot doctor --restore-snapshot` continues from the last snapshot if you have no backup. State that was copied from another clone of the project is ignored.
+One process writes at a time. A lock held by a running process is not taken away for 10 minutes. A lock left by a process that ended is taken over by one waiting process at a time, and only after its record is read again, so a lock that a living process has just taken is never removed. After that it is taken, because Windows and other systems reuse process numbers, so a lock can seem to belong to a process that is really another program. A journal that became shorter, or a snapshot that is newer than the journal, stops all changes with a message. `devpilot doctor --restore-snapshot` continues from the last snapshot if you have no backup. It refuses while the journal is whole, because the journal can hold newer entries than the snapshot. State that was copied from another clone of the project is ignored.
 
 ## Permissions
 
