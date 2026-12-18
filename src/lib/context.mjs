@@ -36,7 +36,8 @@ export function createContext(root, { session = process.env.CLAUDE_CODE_SESSION_
       if (!c || !holds(c, session)) fail('NOT_COORDINATOR', c ? `Another session coordinates this project (last active ${c.renewedAt}).` : 'No session coordinates this project yet. Run "devpilot next".');
       if (c.released) fail('NOT_COORDINATOR', 'The session that coordinated this project has stepped back. Run "devpilot next".');
       if (ctx.fence !== null && c.fence !== ctx.fence) fail('FENCED', 'This process belongs to an earlier coordinator, so its changes are not accepted.');
-      Object.assign(c, claudeProcess()); c.renewedAt = nowIso(now()); c.expires = nowIso(now() + ctx.config.continuation.leaseMinutes * 60_000);
+      // A resumed session may run in a new process: its start time goes with its number.
+      const me = claudeProcess(); if (me.pid && me.pid !== c.pid) me.start = processStart(me.pid); Object.assign(c, me); c.renewedAt = nowIso(now()); c.expires = nowIso(now() + ctx.config.continuation.leaseMinutes * 60_000);
     },
   };
   return ctx;
@@ -56,29 +57,37 @@ export const hostId = () => sha256(os.hostname()).slice(0, 12);
 function claudeProcess() { const pid = Number(process.env.CLAUDE_PID); return Number.isInteger(pid) && pid > 0 ? { pid, host: hostId() } : {}; }
 const starts = new Map();
 /**
- * When a process started, as the system gives it, or null where that cannot be read. After a crash its number may go to
- * another program; the start time tells the two apart. Read once for each process number.
+ * When a process started, in milliseconds since 1970 (UTC), or null where that cannot be read. After a crash its number
+ * may go to another program; the start time tells the two apart. Read once for each process number.
  */
 export function processStart(pid) {
   if (starts.has(pid)) return starts.get(pid);
   const run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', windowsHide: true, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
   let v = null;
   try {
-    if (process.platform === 'linux') v = fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop().split(' ')[19] ?? null;
-    else if (process.platform !== 'win32') v = run('ps', ['-o', 'lstart=', '-p', String(pid)]).trim() || null;
+    if (process.platform === 'linux') {
+      const ticks = Number(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop().split(' ')[19]);
+      const boot = Number(/^btime (\d+)/m.exec(fs.readFileSync('/proc/stat', 'utf8'))?.[1]);
+      v = boot * 1000 + ticks * 10; // the kernel counts 100 ticks a second on the usual builds
+    } else if (process.platform !== 'win32') v = Date.parse(run('ps', ['-o', 'lstart=', '-p', String(pid)]).trim());
     else {
-      try { v = run('wmic', ['process', 'where', `processid=${pid}`, 'get', 'CreationDate', '/value']).match(/CreationDate=(\S+)/)?.[1] ?? null; }
-      catch { v = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToFileTimeUtc()`]).trim() || null; }
+      // Local time with its offset in minutes, such as 20261218113745.286188+330.
+      try { const m = /CreationDate=(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.(\d{3})\d*([+-]\d+)/.exec(run('wmic', ['process', 'where', `processid=${pid}`, 'get', 'CreationDate', '/value']));
+        v = m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], +m[7]) - Number(m[8]) * 60_000 : null; }
+      catch { v = Number(run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().Subtract([datetime]'1970-01-01').TotalMilliseconds`]).trim()); }
     }
   } catch { v = null; }
+  v = Number.isFinite(v) && v > 0 ? Math.floor(v) : null;
   starts.set(pid, v); return v;
 }
+/** Two start times of one process, read in different ways, differ by less than this. */
+export const sameStart = (a, b) => !Number.isFinite(a) || !Number.isFinite(b) || Math.abs(a - b) < 2000;
 /** Whether the coordinator's process still runs: true or false on the computer it ran on, null where it cannot be seen. */
 function processRuns(c) {
   if (!c.pid || c.host !== hostId()) return null;
   try { process.kill(c.pid, 0); } catch (e) { return e.code === 'ESRCH' ? false : e.code === 'EPERM' ? true : null; }
   // The number runs, but a process that started at another time is not the coordinator's.
-  if (c.start) { const now = processStart(c.pid); if (now && now !== c.start) return false; }
+  if (c.start && !sameStart(processStart(c.pid), c.start)) return false;
   return true;
 }
 /**

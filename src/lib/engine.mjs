@@ -13,7 +13,7 @@ import { closeWorkspace, dropDrafts, restoreWorkspace, takeSnapshot, taskDir } f
 import { addBlocker, applyDecision, askAboutGates, clearGate, openBlockers, openDecidedGates, pruneBlockers, resolveBlocker } from './blockers.mjs';
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
-import { claimCoordinator, hostId } from './context.mjs';
+import { claimCoordinator, hostId, processStart } from './context.mjs';
 import { afterPlanning, applyRejectedScope, applyStage, dispatchStage, importConfigured, nextStage } from './bootstrap.mjs';
 import { restricted } from './activation.mjs';
 import { isCapability, scoped } from './spaces.mjs';
@@ -172,12 +172,17 @@ export function settle(ctx) {
 const mayCommit = (ctx, i) => ctx.config.commits.auto || isCapability(i) || (i.commitAnswer?.status === 'approved' && i.commitAnswer.snapshot === i.snapshot);
 /**
  * Tasks this one waits for. Tasks that need each other's files are committed one right after the other, but only when
- * every one of them is ready: a commit of one alone would leave the branch with imports that do not resolve.
+ * every one of them is ready: a commit of one alone would leave the branch with imports that do not resolve. When one of
+ * them is refused at its commit, the others of its group wait for it.
  */
+const openAfter = (d, x) => (x.after ?? []).filter((id) => d.items[id] && !['committed', 'merged'].includes(d.items[id].delivery));
+const reachesTask = (d, from, to, seen = new Set()) => from.id === to.id || (!seen.has(from.id) && (seen.add(from.id), openAfter(d, from).some((id) => reachesTask(d, d.items[id], to, seen))));
+/** Two tasks that use each other's files belong to one group. */
+const linked = (d, a, b) => a.id !== b.id && reachesTask(d, a, b) && reachesTask(d, b, a);
 const waitsFor = (ctx, d, i) => {
-  const open = (x) => (x.after ?? []).filter((id) => d.items[id] && !['committed', 'merged'].includes(d.items[id].delivery));
-  const reaches = (from, to, seen = new Set()) => from.id === to.id || (!seen.has(from.id) && (seen.add(from.id), open(from).some((id) => reaches(d.items[id], to, seen))));
-  const ready = (x) => isVerified(x) && x.delivery === 'none' && mayCommit(ctx, x) && !heldBy(d, x);
+  const open = (x) => openAfter(d, x);
+  const reaches = (from, to) => reachesTask(d, from, to);
+  const ready = (x) => isVerified(x) && x.delivery === 'none' && mayCommit(ctx, x) && !heldBy(d, x) && !openBlockers(d).some((b) => b.item === x.id && b.source === 'commit');
   return open(i).filter((id) => {
     if (!reaches(d.items[id], i)) return true;
     const group = new Set(); const walk = (x) => { if (group.has(x.id) || x.id === i.id) return; group.add(x.id); for (const y of open(x)) if (reaches(d.items[y], i)) walk(d.items[y]); };
@@ -191,13 +196,17 @@ export function commitVerified(ctx, { quick = false } = {}) {
   // With Git busy, a quick pass leaves the commits to the background process, which waits for Git.
   const busy = (e) => { if (!quick || e?.code !== 'LOCKED') return false; ctx.gitBusy = true; return true; };
   for (const it of leaves(ctx.state.items).filter((i) => i.moving)) { try { moveOntoHead(ctx, it.id, null, wait); } catch (e) { if (busy(e)) return made; contained(ctx, it.id, 'commit', e); } } // an earlier run was interrupted here
+  const failed = [];
   for (const it of toCommit(ctx, ctx.state).sort((a, b) => (a.history.at(-1).at < b.history.at(-1).at ? -1 : 1))) {
+    // When one task of a group could not be committed, the others of the group wait for it too.
+    if (failed.some((f) => linked(ctx.state, ctx.state.items[f], ctx.state.items[it.id]))) continue;
     try {
       const sha = commitTask(scoped(ctx, it), it.id, wait); if (sha) made.push({ item: it.id, sha });
       if (openBlockers(ctx.state).some((b) => b.source === 'commit' && b.item === it.id)) ctx.store.transact((d, emit) => { for (const b of openBlockers(d)) if (b.source === 'commit' && b.item === it.id) resolveQuietly(ctx, d, emit, b, 'Committed'); });
     } catch (e) {
       if (!(e instanceof DevPilotError)) throw e;
       if (busy(e)) break;
+      failed.push(it.id);
       if (e.code === 'CONFLICT') { try { moveOntoHead(ctx, it.id, e.details, wait); } catch (x) { if (busy(x)) break; contained(ctx, it.id, 'commit', x); } continue; }
       // A commit hook that formats files is normal. What it made is reviewed like any other change, and then committed.
       if (e.code === 'NOT_VERIFIED' || (e.code === 'COMMIT_MISMATCH' && (it.hookRounds ?? 0) < 2)) {
@@ -433,7 +442,7 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
   ctx.store.transact((d) => {
     ctx.assertCoordinator(d);
     if (runnerAlive(ctx, d) && d.meta.runner.pid !== process.pid) fail('RUNNER_ACTIVE', 'The background process is already running.');
-    ctx.fence ??= d.meta.coordinator.fence; d.meta.runner = { pid: process.pid, host: hostId(), id: me, fence: d.meta.coordinator.fence, at: nowIso(ctx.now()), since: nowIso(ctx.now()) };
+    ctx.fence ??= d.meta.coordinator.fence; d.meta.runner = { pid: process.pid, start: processStart(process.pid), host: hostId(), id: me, fence: d.meta.coordinator.fence, at: nowIso(ctx.now()), since: nowIso(ctx.now()) };
   });
   const beat = setInterval(() => { try { ctx.store.transact((d) => { if (d.meta.runner?.id === me) { ctx.assertCoordinator(d); d.meta.runner.at = nowIso(ctx.now()); } }); } catch { /* the next beat tries again */ } }, 45_000); beat.unref?.();
   const before = new Set(Object.values(ctx.state.approvals).filter((a) => a.status === 'pending').map((a) => a.id)); const blocked = new Set(openBlockers(ctx.state).map((b) => b.id));

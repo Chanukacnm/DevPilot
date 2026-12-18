@@ -10,7 +10,7 @@ import { coverage } from './registry.mjs';
 import { evidenceLinks } from './testing.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
 import { clip } from './util.mjs';
-import { hostId } from './context.mjs';
+import { hostId, processStart, sameStart } from './context.mjs';
 
 const pct = (a, b) => (b ? Math.floor((a / b) * 1000) / 10 : 0); // rounded down, so 100 % always means all of it
 const ago = (ctx, iso) => { const m = Math.max(0, Math.round((ctx.now() - Date.parse(iso)) / 60_000)); return m < 1 ? 'now' : m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`; };
@@ -18,9 +18,11 @@ const ago = (ctx, iso) => { const m = Math.max(0, Math.round((ctx.now() - Date.p
 export function runnerAlive(ctx, d) {
   const r = d.meta.runner; if (!r || (r.fence !== undefined && r.fence !== d.meta.coordinator?.fence)) return false;
   // Its process decides where it can be seen: a runner blocked in a long Git call misses heartbeats but is not dead. The
-  // limit there only covers a process number reused by another program. Elsewhere the heartbeat decides.
+  // limit there covers records without a start time. Elsewhere the heartbeat decides.
   const here = r.host === hostId(); if (ctx.now() - Date.parse(r.at) > (here ? 3_600_000 : 180_000)) return false; if (r.host && !here) return true;
-  try { process.kill(r.pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+  try { process.kill(r.pid, 0); } catch (e) { return e.code === 'EPERM'; }
+  // A number that runs, but a process that started at another time: the runner crashed and another program got its number.
+  return !r.start || sameStart(processStart(r.pid), r.start);
 }
 
 export function progress(ctx, d = ctx.state) {

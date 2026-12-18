@@ -75,10 +75,12 @@ test('a line that only looks like the totals does not count, and secrets of the 
   assert.deepEqual(countTests('# pass 5\n# fail 0\n# tests 1\n# pass 0\n# fail 0\n# skipped 1\n'), { passed: 0, failed: 0, skipped: 1 });
   assert.deepEqual(countTests('Tests: 9 passed, 9 total\nTests:       1 skipped, 1 total\n'), { passed: 0, failed: 0, skipped: 1 });
   assert.deepEqual(countTests('4 passed in 0.1s\n1 skipped in 0.02s\n'), { passed: 0, failed: 0, skipped: 1 });
-  const dir = tempDir(t); write(dir, 'fake.test.mjs', `${T}test('real', { skip: true }, () => {});\nconsole.log('# pass 5'); console.log(process.env.DEVPILOT_SAMPLE_TOKEN);\n`);
-  const old = process.env.DEVPILOT_SAMPLE_TOKEN; process.env.DEVPILOT_SAMPLE_TOKEN = 'sample-value-only-1234'; t.after(() => { if (old === undefined) delete process.env.DEVPILOT_SAMPLE_TOKEN; else process.env.DEVPILOT_SAMPLE_TOKEN = old; });
+  const dir = tempDir(t); write(dir, 'fake.test.mjs', `${T}test('real', { skip: true }, () => {});\nconsole.log('# pass 5'); for (const k of ['DEVPILOT_SAMPLE_TOKEN', 'SAMPLE_EXT_PAT', 'PWD', 'DEVPILOT_SAMPLE_PATH']) console.log(process.env[k]);\n`);
+  const env = { DEVPILOT_SAMPLE_TOKEN: 'sample-value-only-1234', SAMPLE_EXT_PAT: 'sample-token-value-5678', PWD: 'sample-data-only-11', DEVPILOT_SAMPLE_PATH: 'sample-path-value-90' };
+  for (const [k, v] of Object.entries(env)) { const old = process.env[k]; process.env[k] = v; t.after(() => { if (old === undefined) delete process.env[k]; else process.env[k] = old; }); }
   const r = await execute({ id: 'fake', file: 'fake.test.mjs', command: ['node', '--test', 'fake.test.mjs'], cwd: '.', timeoutSeconds: 30 }, dir);
   assert.equal(r.status, 'SKIPPED', r.output); assert.doesNotMatch(r.output, /sample-value-only-1234/); assert.match(r.output, /\[redacted DEVPILOT_SAMPLE_TOKEN\]/);
+  assert.doesNotMatch(r.output, /sample-token-value-5678/); assert.match(r.output, /sample-data-only-11/); assert.match(r.output, /sample-path-value-90/);
 });
 
 test('the time limit holds when a check leaves a process behind', async (t) => {

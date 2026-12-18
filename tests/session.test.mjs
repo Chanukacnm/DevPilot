@@ -5,12 +5,12 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { approveAll, defaults, drive, finish, launch, makeProject, start, task, tempDir, write } from './helpers.mjs';
 import { advance, run, runnerNeeded, setRun } from '../src/lib/engine.mjs';
-import { claimCoordinator, createContext, hostId, releaseCoordinator } from '../src/lib/context.mjs';
+import { claimCoordinator, createContext, hostId, processStart, releaseCoordinator } from '../src/lib/context.mjs';
 import { capacity, touchWorker } from '../src/lib/workers.mjs';
 import { replan } from '../src/lib/bootstrap.mjs';
 import { nowIso } from '../src/lib/util.mjs';
 import { briefing, stopDecision } from '../src/lib/continuation.mjs';
-import { statusText } from '../src/lib/report.mjs';
+import { runnerAlive, statusText } from '../src/lib/report.mjs';
 import { commitTask } from '../src/lib/commit.mjs';
 
 const ROOT = path.resolve('.');
@@ -126,7 +126,11 @@ test('a process number that another program got after a crash does not keep the 
   const c = mine.state.meta.coordinator; assert.equal(c.pid, other.pid); assert.ok(c.start, 'the start time of the process is kept');
   delete process.env.CLAUDE_PID; const second = createContext(root, { session: 'session-2' });
   assert.throws(() => claimCoordinator(second), /Another Claude Code session/, 'its process still runs');
-  mine.store.transact((d) => { d.meta.coordinator.start = 'an earlier process'; });
+  // The same session goes on in a new process: the lease follows it, with the new start time (independent review R6-1).
+  const next = living(t); process.env.CLAUDE_PID = String(next.pid); claimCoordinator(mine); delete process.env.CLAUDE_PID;
+  assert.equal(mine.state.meta.coordinator.pid, next.pid); assert.equal(mine.state.meta.coordinator.start, processStart(next.pid), 'the start time of the new process'); assert.notEqual(processStart(next.pid), processStart(other.pid));
+  assert.throws(() => claimCoordinator(createContext(root, { session: 'session-2' })), /Another Claude Code session/, 'the resumed session keeps the project');
+  mine.store.transact((d) => { d.meta.coordinator.start -= 60_000; });
   assert.equal(claimCoordinator(createContext(root, { session: 'session-2' })).session, 'session-2', 'a crashed session loses the project at once');
 });
 
@@ -135,6 +139,9 @@ test('a background process whose process lives is not replaced, also when its he
   const record = (age) => ctx.store.transact((d) => { d.meta.runner = { pid: other.pid, host: hostId(), id: 'other', fence: d.meta.coordinator.fence, at: nowIso(Date.now() - age), since: nowIso(Date.now() - age) }; });
   record(0); await assert.rejects(run(ctx, { watch: false }), /already running/);
   record(4 * 60_000); await assert.rejects(run(ctx, { watch: false }), /already running/, 'a long Git call holds up the heartbeat, not the process'); assert.equal(runnerNeeded(ctx), false);
+  // Its number runs, but a program that started at another time has it: the runner crashed (independent review R6-4).
+  record(0); ctx.store.transact((d) => { d.meta.runner.start = processStart(other.pid) - 60_000; }); assert.equal(runnerAlive(ctx, ctx.state), false);
+  ctx.store.transact((d) => { d.meta.runner.start = processStart(other.pid); }); assert.equal(runnerAlive(ctx, ctx.state), true);
   ctx.store.transact((d) => { d.meta.runner = null; }); const mine = ends(ctx); record(0);
   assert.equal(await mine, 'another background process took over'); assert.equal(ctx.state.meta.runner.id, 'other', 'the record of the new one is kept');
 });

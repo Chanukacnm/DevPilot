@@ -285,6 +285,23 @@ test('a task about speed gets the performance reviewer in its concurrency cycle,
   assert.ok(seen.T1.includes('performance-reviewer'), seen.T1.join(', ')); assert.ok(!seen.T2.includes('performance-reviewer'), seen.T2.join(', '));
 });
 
+test('when one of two tasks that use each other is refused at its commit, the other is not committed alone', async (t) => {
+  const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' } } }); start(ctx, [task('T1'), task('T2')]);
+  const spec = (n) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { ${n} } from '../src/${n}.mjs';\ntest('${n}', () => assert.ok(${n}()));\n`;
+  const mark = (id, ...files) => ctx.store.transact((d) => { d.items[id].edited = [...new Set([...(d.items[id].edited ?? []), ...files])]; });
+  // The project's hook refuses every commit that holds T1's file.
+  const hook = path.join(root, '.git', 'hooks', 'pre-commit'); fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, '#!/bin/sh\nif git diff --cached --name-only | grep -q "src/t1.mjs"; then echo not now >&2; exit 1; fi\nexit 0\n', { mode: 0o755 });
+  await drive(ctx, {
+    builder(a) { const id = a.item.id; const n = id.toLowerCase(); const o = id === 'T1' ? 't2' : 't1';
+      write(a.dir, `src/${n}.mjs`, `import * as other from './${o}.mjs';\nexport const ${n} = () => '${n}';\nexport const both${id} = () => ${n}() + typeof other;\n`); write(a.dir, `tests/${n}.test.mjs`, spec(n)); mark(id, `src/${n}.mjs`, `tests/${n}.test.mjs`);
+      return { status: 'completed', summary: `${id} done` }; },
+  }, { rounds: 40 });
+  assert.ok(openBlockers(ctx.state).some((b) => b.item === 'T1' && b.source === 'commit'), 'T1 was refused');
+  assert.equal(ctx.state.items.T2.delivery, 'none', 'T2 waits for T1');
+  assert.doesNotMatch(git(root, 'ls-tree', '--name-only', '-r', 'HEAD'), /src\/t[12]\.mjs/);
+});
+
 test('two tasks that use each other are committed together or not at all, so a broken half is never committed', async (t) => {
   const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' } } }); start(ctx, [task('T1'), task('T2')]);
   const spec = (n) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { ${n} } from '../src/${n}.mjs';\ntest('${n}', () => assert.ok(${n}()));\n`;

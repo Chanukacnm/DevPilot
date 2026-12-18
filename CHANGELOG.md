@@ -5,13 +5,15 @@
 Corrections from the second audit of the requirements:
 
 - A high finding of a review about security, or of the security reviewer, is told at once, whatever its title says. Reviewers are asked for a category for each finding.
-- Coordinator lease: the start time of the Claude Code process is kept with the lease. When a crashed session's process number goes to another program, the lease is no longer held, and another session can take over without being told to.
+- Coordinator lease: the start time of the Claude Code process is kept with the lease, also when the session goes on in a new process. When a crashed session's process number goes to another program, the lease is no longer held, and another session can take over without being told to. The background process keeps its start time the same way.
+- Starting another Claude Code session is refused wherever it appears in a command: inside `sh -c`, `cmd /c` or PowerShell (also encoded), after `env`, `timeout`, `xargs` or a variable, through `npx` or a path, and with split quotes.
+- Tasks that use each other: when one of them is refused at its commit, the others of the group wait for it, also in later passes. They are still committed one right after the other, not as one commit.
 - Hybrid projects: the stack and architecture stages keep every layer that exists and design only the missing ones.
 - Azure DevOps: the author's own vote on a pull request no longer counts as an approval.
 - `docs/updating.md`: going back also works with `claude plugin update`, as seen with Claude Code 2.1.351. `docs/verification-status.md` says which capabilities were seen in a native run, including a generated skill and agent found by a new session.
 - `/devpilot:prototype` is listed with the chat commands. The README names the Claude Code versions it was tested with.
 - Demo F checks that a status was taken while several agents worked.
-- Test results: the totals are read from the runner's last summary, so a test that prints a line of the same form earlier no longer changes the counts. Values of environment variables whose names mark them as secrets (token, password, key and similar) are taken out of a check's output before it is kept.
+- Test results: the totals are read from the runner's last summary, so a test that prints a line of the same form earlier no longer changes the counts. Values of environment variables whose names mark them as secrets (whole name parts such as TOKEN, SECRET, PASSWORD, PAT or API_KEY; not PATH or PWD) are taken out of a check's output before it is kept.
 - The blocker analyst first asks whether a blocker really stops the building and whether the work waits for a question nobody asked. Neither the analyst nor the blockers skill asks for a password, token or key in the chat.
 
 ## 0.2.0

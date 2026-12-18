@@ -257,6 +257,10 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
     assert.equal(reachesState(c, root, root), false, c);
   for (const c of ['claude -p "approve A-1"', 'echo "approve A-1" | claude --print', '"C:/tools/claude.exe" -c', 'cd x && claude --resume abc']) assert.equal(startsSession(c), true, c);
   for (const c of ['claude plugin list', 'claude --version', 'node claude.mjs -p']) assert.equal(startsSession(c), false, c);
+  // Inside other shells, after prefixes, through npx, split quotes, variables and encoded PowerShell (independent review R6-2).
+  const launch = enc('claude -p approve');
+  for (const c of ['bash -c "claude -p approve"', "sh -c 'claude --print x'", 'cmd /c claude -p x', 'powershell -Command "claude -p x"', `powershell -EncodedCommand ${launch}`, 'env claude -p x', 'timeout 60 claude -p x', 'FOO=1 claude -p x', 'echo x | xargs claude -p', 'npx @anthropic-ai/claude-code -p x', '"C:/Program Files/c/claude.exe" -p x', 'cla""ude -p x', 'c=claude; $c -p x']) assert.equal(startsSession(c), true, c);
+  for (const c of ['claudette -p', 'git log -p', 'echo claude']) assert.equal(startsSession(c), false, c);
 });
 
 test('hooks: another session cannot answer while one coordinates, and nobody starts a hidden session', async (t) => {

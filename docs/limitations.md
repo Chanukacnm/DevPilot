@@ -21,6 +21,8 @@
 - **Team coordination** shares claims, not plans. Everybody needs the same plan file. A developer is known by the name in their settings, which is not checked: two people with the same name count as one.
 - **Windows, macOS, Linux.** Developed and tested on Windows 10. The others use the same code but have not been tested yet.
 - **Submodules and Git LFS** have not been tested.
+- **Other Claude Code sessions.** While DevPilot Flow runs, a command that starts a session (`claude -p`, `--resume`, `--continue` and similar) is refused wherever it appears in the command, so a command that only mentions such a call, for example in a commit message, is refused too.
+- **Tasks that use each other** are committed one right after the other, as separate commits. Between the two commits the branch holds one without the other for a moment.
 - **Branch rules.** Automatic commits and pushes do not read the branch rules of the hosting service. A push the service refuses is retried a few times and then becomes a blocker; set `commits.auto: false` or use pull requests where the branch is protected.
 - **Very large files.** In the shared folder, files over 8 MB are compared by size and modification time, not by content, when a shell command's changes are measured.
 - **Journal size.** The journal of a project is never shortened or rotated, because its hash chain is checked as a whole. A long project's `.devpilot/state` grows with it.
