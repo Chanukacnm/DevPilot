@@ -22,7 +22,9 @@ export function runnerAlive(ctx, d) {
   const here = r.host === hostId(); if (ctx.now() - Date.parse(r.at) > (here ? 3_600_000 : 180_000)) return false; if (r.host && !here) return true;
   try { process.kill(r.pid, 0); } catch (e) { return e.code === 'EPERM'; }
   // A number that runs, but a process that started at another time: the runner crashed and another program got its number.
-  return !r.start || sameStart(processStart(r.pid), r.start);
+  // A recent heartbeat already shows the runner itself, and reading a start time takes a while on Windows.
+  if (!r.start || ctx.now() - Date.parse(r.at) < 180_000) return true;
+  return sameStart(processStart(r.pid), r.start);
 }
 
 export function progress(ctx, d = ctx.state) {

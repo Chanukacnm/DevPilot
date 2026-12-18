@@ -74,7 +74,7 @@ export function processStart(pid) {
       // Local time with its offset in minutes, such as 20261218113745.286188+330.
       try { const m = /CreationDate=(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.(\d{3})\d*([+-]\d+)/.exec(run('wmic', ['process', 'where', `processid=${pid}`, 'get', 'CreationDate', '/value']));
         v = m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], +m[7]) - Number(m[8]) * 60_000 : null; }
-      catch { v = Number(run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().Subtract([datetime]'1970-01-01').TotalMilliseconds`]).trim()); }
+      catch { v = Number(run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `[long][Math]::Floor((Get-Process -Id ${pid}).StartTime.ToUniversalTime().Subtract([datetime]'1970-01-01').TotalMilliseconds)`]).trim()); }
     }
   } catch { v = null; }
   v = Number.isFinite(v) && v > 0 ? Math.floor(v) : null;

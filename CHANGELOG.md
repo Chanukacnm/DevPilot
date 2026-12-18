@@ -6,8 +6,8 @@ Corrections from the second audit of the requirements:
 
 - A high finding of a review about security, or of the security reviewer, is told at once, whatever its title says. Reviewers are asked for a category for each finding.
 - Coordinator lease: the start time of the Claude Code process is kept with the lease, also when the session goes on in a new process. When a crashed session's process number goes to another program, the lease is no longer held, and another session can take over without being told to. The background process keeps its start time the same way.
-- Starting another Claude Code session is refused wherever it appears in a command: inside `sh -c`, `cmd /c` or PowerShell (also encoded), after `env`, `timeout`, `xargs` or a variable, through `npx` or a path, and with split quotes.
-- Tasks that use each other: when one of them is refused at its commit, the others of the group wait for it, also in later passes. They are still committed one right after the other, not as one commit.
+- Starting another Claude Code session is refused wherever it appears in a command: inside `sh -c`, `cmd /c` or PowerShell (also encoded), after `env`, `timeout`, `xargs` or a variable, through `npx`, a path, the Windows launchers `claude.cmd` and `claude.ps1` or its `cli.js`, and with split quotes.
+- Tasks that use each other: when one of them is refused at its commit before the others, the others of the group wait for it, also in later passes. They are still committed one right after the other, not as one commit, so a task refused after its partner was committed leaves the partner committed alone until it is corrected (see docs/limitations.md).
 - Hybrid projects: the stack and architecture stages keep every layer that exists and design only the missing ones.
 - Azure DevOps: the author's own vote on a pull request no longer counts as an approval.
 - `docs/updating.md`: going back also works with `claude plugin update`, as seen with Claude Code 2.1.351. `docs/verification-status.md` says which capabilities were seen in a native run, including a generated skill and agent found by a new session.

@@ -140,7 +140,8 @@ test('a background process whose process lives is not replaced, also when its he
   record(0); await assert.rejects(run(ctx, { watch: false }), /already running/);
   record(4 * 60_000); await assert.rejects(run(ctx, { watch: false }), /already running/, 'a long Git call holds up the heartbeat, not the process'); assert.equal(runnerNeeded(ctx), false);
   // Its number runs, but a program that started at another time has it: the runner crashed (independent review R6-4).
-  record(0); ctx.store.transact((d) => { d.meta.runner.start = processStart(other.pid) - 60_000; }); assert.equal(runnerAlive(ctx, ctx.state), false);
+  record(0); ctx.store.transact((d) => { d.meta.runner.start = processStart(other.pid) - 60_000; }); assert.equal(runnerAlive(ctx, ctx.state), true, 'a recent heartbeat is enough');
+  record(4 * 60_000); ctx.store.transact((d) => { d.meta.runner.start = processStart(other.pid) - 60_000; }); assert.equal(runnerAlive(ctx, ctx.state), false);
   ctx.store.transact((d) => { d.meta.runner.start = processStart(other.pid); }); assert.equal(runnerAlive(ctx, ctx.state), true);
   ctx.store.transact((d) => { d.meta.runner = null; }); const mine = ends(ctx); record(0);
   assert.equal(await mine, 'another background process took over'); assert.equal(ctx.state.meta.runner.id, 'other', 'the record of the new one is kept');

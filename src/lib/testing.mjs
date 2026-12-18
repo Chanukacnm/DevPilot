@@ -100,8 +100,9 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
   return Object.defineProperty(out, 'graph', { value: graph, enumerable: false });
 }
 
-// Whole parts of a name, so PATH, PWD and OLDPWD are not taken for secrets, and AZURE_DEVOPS_EXT_PAT or MYSQL_PWD are.
-const SECRET_NAME = /(?:^|[_-])(?:tokens?|secrets?|passw(?:or)?ds?|pat|credentials?|api[_-]?keys?|private[_-]?keys?|access[_-]?keys?|connection[_-]?strings?|conn[_-]?str)(?:$|[_-])|[_-]pwd$/i;
+// A secret word at the end of a name or a part of it, also joined (PGPASSWORD, SYSTEM_ACCESSTOKEN, CLIENTSECRET), and
+// PAT or PWD as a part of their own. PATH, PWD and OLDPWD are not taken for secrets; AZURE_DEVOPS_EXT_PAT and MYSQL_PWD are.
+const SECRET_NAME = /(?:tokens?|secrets?|passw(?:or)?ds?|credentials?|api[_-]?keys?|private[_-]?keys?|access[_-]?keys?|signing[_-]?keys?|connection[_-]?strings?|conn[_-]?str)(?:$|[_-])|(?:^|[_-])pat(?:$|[_-])|[_-]pwd$/i;
 const NONE = { passed: 0, failed: 0, skipped: 0 };
 const sum = (l) => (l.length ? l.reduce((a, b) => ({ passed: a.passed + b.passed, failed: a.failed + b.failed, skipped: a.skipped + b.skipped })) : null);
 // The runner's totals come last. A test that prints a line of the same form earlier does not count.

@@ -27,7 +27,7 @@ export const fullPath = (p) => (win ? longName(path.resolve(p).split(/[\\/]/).ma
 const LAUNCH = { cmd: /^\/\/?[ck]$/i, sh: /^-\w*c$/, bash: /^-\w*c$/, zsh: /^-\w*c$/, dash: /^-\w*c$/, powershell: /^-(?:c|command|e|ec|enc|encodedcommand)$/i, pwsh: /^-(?:c|command|e|ec|enc|encodedcommand)$/i };
 const decoded = (flag, text) => (/^-e/i.test(flag) ? (() => { try { return Buffer.from(text, 'base64').toString('utf16le'); } catch { return ''; } })() : text);
 /** A command that starts another Claude Code session without a window: a hidden session that nobody coordinates. */
-const SESSION = /(?:^|[\s;&|(\n=\\/$])(?:claude(?:\.exe)?|claude-code)\s+(?:[^;&|\n]*\s)?(?:-p|--print|-r|--resume|-c|--continue|--session-id|--fork-session)(?=$|[\s=;&|])/i;
+const SESSION = /(?:^|[\s;&|(\n=\\/$])(?:claude(?:\.(?:exe|cmd|ps1|bat))?|claude-code|claude-code[\\/](?:cli\.m?js))\s+(?:[^;&|\n]*\s)?(?:-p|--print|-r|--resume|-c|--continue|--session-id|--fork-session)(?=$|[\s=;&|])/i;
 /**
  * A command that starts another Claude Code session, anywhere in it: after a prefix such as env, timeout or xargs,
  * inside sh -c, cmd /c or PowerShell (also encoded), through npx, a path, quotes, escapes or a variable.
