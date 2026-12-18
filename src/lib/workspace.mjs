@@ -45,6 +45,12 @@ function sharedFolders(ctx, dir) {
   const inside = ctx.git.at(dir).zlist(['ls-files', '-z', '--', 'package.json', ':(glob)**/package.json']).map((f) => path.posix.dirname(f)).filter((d) => d !== '.');
   return ctx.config.workspace.link.flatMap((name) => [name, ...(name.includes('/') ? [] : inside.map((d) => `${d}/${name}`))]);
 }
+/** Where the shared folders of a working copy are linked, and the real folder each leads to. */
+export function sharedLinks(ctx, dir) {
+  const home = homeDir(ctx); const out = [];
+  for (const at of sharedFolders(ctx, dir)) { try { out.push({ at, to: fs.realpathSync.native(path.join(home, at)) }); } catch { /* not installed */ } }
+  return out;
+}
 export function linkShared(ctx, dir) {
   const home = homeDir(ctx);
   for (const name of sharedFolders(ctx, dir)) {
@@ -67,6 +73,16 @@ export function unlinkShared(ctx, dir) {
 const contentOf = (dir, f) => { try { const p = path.join(dir, f); return fs.lstatSync(p).isFile() ? sha256(fs.readFileSync(p)).slice(0, 24) : 'other'; } catch { return 'gone'; } };
 const outsideState = (f) => !f.startsWith('.devpilot/');
 
+/** Copies of the user's uncommitted files as they were when a task started in the shared folder, so that none is lost. */
+export const draftsDir = (ctx, item) => path.join(ctx.root, '.devpilot', 'drafts', item.id);
+function keepDrafts(ctx, item, files) {
+  let room = 50 * 1024 * 1024;
+  for (const f of files.slice(0, 2000)) {
+    const p = path.join(ctx.root, f); const s = fs.lstatSync(p, { throwIfNoEntry: false }); if (!s?.isFile() || s.size > room) continue;
+    room -= s.size; const to = path.join(draftsDir(ctx, item), f); fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(p, to);
+  }
+}
+
 /** Prepare the place a task is built in. Returns the fields to store on the task. */
 export function openWorkspace(ctx, item) {
   const base = ctx.git.head(); const opened = nowIso(ctx.now());
@@ -75,6 +91,7 @@ export function openWorkspace(ctx, item) {
     if (item.base) return { workspace: '', base: item.base, opened: item.opened ?? opened, before: item.before ?? {} };
     const dirty = ctx.git.dirty().map((d) => d.file).filter(outsideState); const mine = dirty.filter((f) => matchesAny(f, item.files));
     if (mine.length) fail('DIRTY_FILES', `${item.id} needs files that have uncommitted changes: ${mine.slice(0, 5).join(', ')}. Commit or stash them, so that your changes and the task do not mix. Work continues by itself then.`, { files: mine });
+    keepDrafts(ctx, item, dirty);
     return { workspace: '', base, opened, before: Object.fromEntries(dirty.slice(0, 2000).map((f) => [f, contentOf(ctx.root, f)])) };
   }
   const rel = path.posix.join('.devpilot', 'worktrees', item.id);
@@ -168,18 +185,19 @@ function ownedByBusy(ctx, item, f) {
 
 /**
  * In the shared folder: files that changed while the task ran but are not part of it. `mixed` were named by the agent but
- * hold the user's earlier changes too; `unnamed` are tracked files the agent did not name. Each becomes a finding, so
- * nothing the change needs is silently left out and nothing of the user's is taken.
+ * hold the user's earlier changes too; `unnamed` are tracked files the agent edited but did not name; `others` changed
+ * without the agent editing them, so they may be the user's. None is committed: the first two become findings for the
+ * agent, the last a notice for the user.
  */
 export function leftBehind(ctx, item) {
-  if (item.workspace || !item.opened) return { mixed: [], unnamed: [] };
-  const mixed = []; const unnamed = [];
+  if (item.workspace || !item.opened) return { mixed: [], unnamed: [], others: [] };
+  const mixed = []; const unnamed = []; const others = [];
   for (const { file: f, code } of ctx.git.dirty()) {
     if (!outsideState(f) || matchesAny(f, item.files) || ownedByBusy(ctx, item, f)) continue;
     const was = item.before?.[f]; if (was !== undefined && was === contentOf(ctx.root, f)) continue;
-    if ((item.reported ?? []).includes(f)) { if (was !== undefined) mixed.push(f); } else if (code !== '??' && was === undefined) unnamed.push(f);
+    if ((item.reported ?? []).includes(f)) { if (was !== undefined) mixed.push(f); } else if (code !== '??' && was === undefined) ((item.edited ?? []).includes(f) ? unnamed : others).push(f);
   }
-  return { mixed: mixed.sort(), unnamed: unnamed.sort() };
+  return { mixed: mixed.sort(), unnamed: unnamed.sort(), others: others.sort() };
 }
 
 export function currentTree(ctx, item) {

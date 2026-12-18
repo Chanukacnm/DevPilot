@@ -14,9 +14,12 @@ const MAX_BYTES = 4 * 1024 * 1024;
  * organization's policies are enforced by Claude Code itself; here they matter for instructions that were imported from them.
  */
 export const PRECEDENCE = ['platform', 'organization', 'repository', 'requirements', 'decisions', 'responsibilities', 'configuration', 'session'];
-const MANAGED_PLACE = /(?:^|[\\/])(?:ProgramData[\\/]ClaudeCode|Library[\\/]Application Support[\\/]ClaudeCode|etc[\\/]claude-code)[\\/]/i;
+/** The folders in which an organization places managed instructions for Claude Code. A folder of the same name elsewhere is not one. */
+export const managedPlaces = (env = process.env) => (env.DEVPILOT_MANAGED_DIR ? [env.DEVPILOT_MANAGED_DIR] : process.platform === 'win32' ? [path.join(env.ProgramFiles ?? 'C:\\Program Files', 'ClaudeCode'), path.join(env.ProgramData ?? 'C:\\ProgramData', 'ClaudeCode')] : process.platform === 'darwin' ? ['/Library/Application Support/ClaudeCode'] : ['/etc/claude-code']).map((p) => path.resolve(p));
+const low = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+const isManaged = (abs) => managedPlaces().some((m) => { const r = path.relative(low(m), low(path.resolve(abs))); return !!r && !r.startsWith('..') && !path.isAbsolute(r); });
 /** The level of a source: managed instruction files are the organization's, other instruction files the repository's. */
-export const authorityOf = (abs, sourceKind) => (sourceKind === 'instructions' ? (MANAGED_PLACE.test(abs) ? 'organization' : 'repository') : PRECEDENCE.includes(sourceKind) ? sourceKind : 'requirements');
+export const authorityOf = (abs, sourceKind) => (sourceKind === 'instructions' ? (isManaged(abs) ? 'organization' : 'repository') : PRECEDENCE.includes(sourceKind) ? sourceKind : 'requirements');
 const rank = (d, r) => { const a = d.sources[r.source]?.authority; return a ? PRECEDENCE.indexOf(a) : -1; };
 export const TYPES = ['requirement', 'rule', 'constraint', 'acceptance', 'preference', 'context'];
 const STRONG = /\b(must(?: not|n't)?|shall(?: not)?|should(?: not)?|never|always|required?|do not|don't|only|at least|at most|cannot)\b/i;
@@ -88,6 +91,7 @@ export function importSource(ctx, d, emit, file, sourceKind = 'requirements', { 
     added.push(key); seen.push(key);
   }
   const removed = [...left.values()].map((r) => { const was = r.status; r.status = 'removed'; r.removedAt = at; if (was === 'active') passOn(r); return r.id; });
+  for (const r of Object.values(d.instructions)) if (removed.includes(r.overriddenBy)) delete r.overriddenBy; // what overrode it is gone
   d.sources[id] = { id, path: rel, kind: sourceKind, authority: authorityOf(abs, sourceKind), hash, bytes: buf.length, statements: list.length, at, versions: [...(old?.versions ?? []), { hash, at }].slice(-50) };
   emit('source.imported', { summary: `${rel}: ${added.length} new, ${changed.length} changed, ${removed.length} removed` });
   return { id, unchanged: false, added, changed, removed, affected: affectedItems(d, [...changed, ...removed]) };

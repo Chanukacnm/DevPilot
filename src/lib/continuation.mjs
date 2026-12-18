@@ -32,8 +32,9 @@ export function stopDecision(ctx) {
 }
 
 export function waitingFor(ctx, d = ctx.state) {
-  const w = activeWorkers(d).filter((x) => x.status === 'running').length; const handed = activeWorkers(d).length - w; const a = Object.values(d.approvals).filter((x) => x.status === 'pending'); const p = progress(ctx, d); const out = [];
+  const w = activeWorkers(d).filter((x) => x.status === 'running').length; const launched = activeWorkers(d).filter((x) => x.status === 'reserved' && x.toolUseId).length; const handed = activeWorkers(d).length - w - launched; const a = Object.values(d.approvals).filter((x) => x.status === 'pending'); const p = progress(ctx, d); const out = [];
   if (w) out.push(`${w} agent(s) working`);
+  if (launched) out.push(`${launched} agent(s) launched and about to start`);
   if (handed) out.push(`${handed} agent(s) handed out but not started: run "devpilot next" and start them`);
   if (runnerAlive(ctx, d) && slowWork(ctx, d)) out.push('tests or delivery in the background');
   if (a.length) out.push(`your answer to ${a.map((x) => x.id).join(', ')}`);

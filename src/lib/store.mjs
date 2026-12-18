@@ -17,7 +17,10 @@ export const emptyState = () => ({ schema: SCHEMA_VERSION, meta: {}, ...Object.f
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
-/** Cross-process lock. It is never taken from a process that still runs here, however long that one needs. */
+/**
+ * Cross-process lock. It is not taken from a process that still runs here for LOCK_REUSED_MS: after that its number may
+ * belong to another program, because process numbers are reused.
+ */
 export function withLock(file, fn, { timeoutMs = 15_000, staleMs = LOCK_STALE_MS, what = 'State' } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const token = `${process.pid}-${shortId(6)}`;
@@ -102,7 +105,7 @@ export class Store {
     const text = buf.subarray(0, lastBreak + 1).toString('utf8');
     for (const line of text.split('\n')) {
       if (!line) continue;
-      try { entries.push(JSON.parse(line)); } catch { fail('JOURNAL_CORRUPT', `The state journal has an unreadable entry after sequence ${entries.at(-1)?.seq ?? '(start)'}. Run "devpilot doctor".`); }
+      try { entries.push(JSON.parse(line)); } catch { fail('JOURNAL_CORRUPT', `The state journal has an unreadable entry after sequence ${entries.at(-1)?.seq ?? '(start)'}. Continue from the last snapshot with: devpilot doctor --restore-snapshot (the damaged journal is kept)`); }
     }
     return { entries, end: fromOffset + lastBreak + 1, torn };
   }

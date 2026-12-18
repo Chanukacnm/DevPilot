@@ -45,24 +45,8 @@ const cloneFile = (ctx) => { const dir = path.join(ctx.root, '.git'); return fs.
 /** Ties the saved state to this copy of the repository. The ID lies in the Git folder, which is never cloned or committed. */
 export function markOwnState(ctx, d) { d.meta.copy = shortId(16); const f = cloneFile(ctx); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, `${d.meta.copy}\n`); }
 const cloneId = (ctx) => { try { return fs.readFileSync(cloneFile(ctx), 'utf8').trim(); } catch { return null; } };
-/**
- * State saved by a version without the copy ID. It is taken as this copy's own only when Git never carried it and the
- * repository is older than the state: a clone or a new repository around unpacked files is younger than state it received.
- */
-export function legacyState(ctx) {
-  if (ctx.state.meta.copy || cloneId(ctx) !== null) return false;
-  const git = (args) => { try { return ctx.git.text(args); } catch { return 'unknown'; } };
-  if (git(['ls-files', '--', ':(icase).devpilot/state']) !== '' || git(['log', '--all', '-1', '--format=%H', '--', ':(icase).devpilot/state']) !== '') return false;
-  let born = NaN; try { const dir = path.resolve(ctx.root, git(['rev-parse', '--git-common-dir'])); const s = fs.statSync(path.join(dir, 'description'), { throwIfNoEntry: false }); born = Math.min(fs.statSync(dir).birthtimeMs || Infinity, s?.mtimeMs ?? Infinity); } catch { /* unknown */ }
-  const made = Date.parse(ctx.state.meta.createdAt ?? '');
-  return Number.isFinite(born) && Number.isFinite(made) && born < made;
-}
-/** With `adopt`, used by the commands that take up the project, earlier state of this copy becomes its own. */
-export function foreignState(ctx, { adopt = false } = {}) {
-  const own = ctx.state.meta.copy; const here = cloneId(ctx);
-  if (!own && adopt && ctx.store && legacyState(ctx)) { ctx.store.transact((d, emit) => { if (!d.meta.copy) { markOwnState(ctx, d); emit('state.adopted', { summary: 'State saved by an earlier version now belongs to this copy of the project' }); } }); return false; }
-  return !own || own !== here;
-}
+/** State that another copy of the repository saved, or that has no copy ID, is not this copy's: its approvals do not count. */
+export function foreignState(ctx) { const own = ctx.state.meta.copy; return !own || own !== cloneId(ctx); }
 export const FOREIGN = 'The saved state in .devpilot did not come from this copy of the project, so its approvals and settings do not count here. Look at it, delete .devpilot/state and set the project up again with /devpilot:start.';
 
 /** The Claude Code process this command belongs to, when it says so. The computer is stored as a hash, not by name. */

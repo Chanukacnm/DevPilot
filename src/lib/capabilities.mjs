@@ -13,6 +13,7 @@ import { scopeHash } from './plan.mjs';
 import { capabilityGit, isCapability, projectWork } from './spaces.mjs';
 import { loadTerms, scanText } from './identity.mjs';
 import { sandboxed, writableIn } from './sandbox.mjs';
+import { sharedLinks } from './workspace.mjs';
 
 const DAY = 86_400_000;
 export const ACTIVE_DIR = '.devpilot/active-capabilities';
@@ -173,7 +174,7 @@ export function inspectCapability(ctx, dir, { type, slug }) {
       // Rules run on the text as written and without comments: a comment cannot hide a name, a regular expression cannot hide a line.
       // Imports and escapes are checked in the raw text too. Name rules see the text without comments, and the raw text
       // without whole-line comments: a line hidden after a regular expression is not a whole-line comment.
-      const raw = `${bare(f.text)}\n${f.text}`; const plain = `${bare(f.text)}\n${f.text.replace(/^\s*(?:\/\/.*|\/?\*.*)$/gm, '')}`;
+      const raw = `${bare(f.text)}\n${f.text}`; const plain = `${bare(f.text)}\n${f.text.replace(/^\s*\/\/.*$/gm, '')}`;
       for (const m of raw.matchAll(/\b(?:import|from)\s*["']([^"']+)["']/g)) if (!IMPORTS.has(m[1]) && !(/^\.{1,2}\/.*\.mjs$/.test(m[1]) && !path.posix.normalize(path.posix.join(path.posix.dirname(f.rel), m[1])).startsWith('..'))) out.push(`${f.rel} imports ${m[1]}, which is not allowed`);
       for (const [re, why] of CODE_RULES) if (re.test(/escaped/.test(why) ? raw : plain)) out.push(`${f.rel} ${why}`);
     }
@@ -323,23 +324,30 @@ export function runScript(ctx, id, script, args, { cwd = ctx.root, write = ['.']
   const base = insideRoot(ctx.root, cwd).abs; const own = toPosix(path.relative(ctx.root, base)); const allowed = [];
   if (PRIVATE.test(own) && !/^\.devpilot\/worktrees\/[^/]+(\/|$)/i.test(own)) fail('PATH_OUTSIDE', `Scripts cannot run in ${own}.`);
   for (const w of write) { const p = insideRoot(base, w); if (PRIVATE.test(p.rel)) fail('PATH_OUTSIDE', `Scripts cannot write to ${p.rel}.`); if (p.rel === '') allowed.push(...writableIn(base)); else allowed.push(p.abs); }
-  const away = linksOut(base, ctx.root); if (away.length) fail('PATH_OUTSIDE', `Scripts do not run while the project contains a link that leads outside it: ${away.slice(0, 3).join(', ')}.`);
+  const copy = /^\.devpilot\/worktrees\/[^/]+/i.exec(own)?.[0]; const shared = copy ? sharedLinks(ctx, path.join(ctx.root, copy)).map((s) => ({ ...s, at: path.posix.relative(own, `${copy}/${s.at}`) })) : [];
+  const away = linksOut(base, { project: ctx.root, shared }); if (away.length) fail('PATH_OUTSIDE', `Scripts do not run while the folder contains a link that leads outside it or into saved records: ${away.slice(0, 3).join(', ')}.`);
   const r = sandboxed(file, args, { cwd: base, read: [dir, base], write: allowed });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
-/** Links and junctions in the project that lead outside it. A script could read and write through them. */
+/**
+ * Links and junctions that a script could read and write through. A link may lead only into the folder the script runs
+ * in, or, for the folders the plugin shares with a working copy (such as node_modules), into the project's own folder
+ * of that name. No link may lead into the records of DevPilot Flow, Git or Claude Code.
+ */
 export const LINK_SCAN_LIMIT = 200_000;
-export function linksOut(base, project = base) {
-  // Links inside the project are fine: the plugin itself links node_modules into each working copy.
-  const root = fs.realpathSync(project); const out = []; let n = 0; const copies = path.join(fs.realpathSync(base), '.devpilot', 'worktrees');
+export function linksOut(base, { project = base, shared = [] } = {}) {
+  const low = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const inside = (t, dir) => { const r = path.relative(low(dir), low(t)); return r === '' || (!r.startsWith('..') && !path.isAbsolute(r)); };
+  const top = fs.realpathSync.native(base); const home = fs.realpathSync.native(project); const closed = ['.devpilot', '.git', '.claude'].map((n) => path.join(home, n));
+  const allowed = (rel, t) => !closed.some((c) => inside(t, c)) && (inside(t, top) || shared.some((s) => (rel === s.at || rel.startsWith(`${s.at}/`)) && inside(t, s.to)));
+  const out = []; let n = 0;
   const walk = (dir, depth) => {
     let list; try { list = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of list) {
       if (out.length > 5) return; const p = path.join(dir, e.name);
       if (++n > LINK_SCAN_LIMIT) fail('TOO_MANY_FILES', `Scripts do not run here: the project has more than ${LINK_SCAN_LIMIT} files and folders, too many to check for links that lead outside it.`);
-      if (p === copies) continue; // the working copies of tasks are checked when a script runs in them
-      if (e.isSymbolicLink()) { let t = null; try { t = fs.realpathSync(p); } catch { /* broken: refused by the sandbox */ } const rel = t && path.relative(root, t); if (t && (rel.startsWith('..') || path.isAbsolute(rel))) out.push(toPosix(path.relative(base, p))); continue; }
+      if (e.isSymbolicLink()) { let t = null; try { t = fs.realpathSync.native(p); } catch { /* broken: refused by the sandbox */ } const rel = toPosix(path.relative(base, p)); if (t && !allowed(rel, t)) out.push(rel); continue; }
       // In node_modules only the packages themselves are looked at: their contents are not the project's.
       if (e.isDirectory() && e.name !== '.git' && (path.basename(dir) !== 'node_modules' || e.name.startsWith('@')) && depth < 40) walk(p, e.name === 'node_modules' ? 0 : depth + 1);
     }

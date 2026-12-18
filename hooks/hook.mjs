@@ -6,7 +6,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { clip, nowIso, redact, toPosix } from '../src/lib/util.mjs';
-import { continueSession, createContext, findRoot, foreignState, isCoordinator, legacyState, releaseCoordinator } from '../src/lib/context.mjs';
+import { continueSession, createContext, findRoot, foreignState, isCoordinator, releaseCoordinator } from '../src/lib/context.mjs';
+import { reachesState } from '../src/lib/guard.mjs';
 import { activate } from '../src/lib/activation.mjs';
 import { looksLikeAnswer, parseAnswer, resolveApproval, typed, unclear } from '../src/lib/approvals.mjs';
 import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
@@ -31,7 +32,7 @@ const STATE = /(^|\/)\.devpilot\/(?!docs\/)/i;
 // attempts. It cannot stop a program that hides what it does, because agents run with the rights of the user.
 // The second form sees spellings that put the words together only when the shell runs: quotes, escapes and variables.
 // Working copies and documents of the plugin are ordinary work, so they are left out first.
-const flat = (c, slash) => String(c).replace(/\\/g, slash ? '/' : '').replace(/["'`^]/g, '').replace(/\/\.(?=\/)/g, '').replace(/\.devpilot\/+(?:worktrees|docs)\/[^\s;|&]*/gi, ' ');
+const flat = (c, slash) => String(c).replace(/\\/g, slash ? '/' : '').replace(/["'`^]/g, '').replace(/\/\.(?=\/)/g, '').replace(/\.devpilot\/+(?:worktrees|docs)\/[^\s;|&]*/gi, (w) => (/(^|\/)\.\.(\/|$)|[*?[\]{]/.test(w) ? w : ' '));
 const EVENT = '(?:session-start|user-prompt|pre-tool|post-tool|agent-start|agent-stop|pre-compact|config-change|session-end)';
 const FORGED_FLAT = new RegExp(String.raw`hooks/+hook(?:\.mjs)?(?![\w.])|^(?=[\s\S]*\b(?:node|hook)\b)(?=[\s\S]*(?:^|[\s=;|&(])${EVENT}(?=$|[\s;|&)]))|\.devpilot/+(?:state|inbox)\b|\$?(\w+)\s*=\s*\.devpilot\b[\s\S]*\$\{?\1\}?/+(?:state|inbox)\b`, 'i');
 const forged = (c) => FORGED.test(String(c ?? '')) || FORGED_FLAT.test(flat(c ?? '', false)) || FORGED_FLAT.test(flat(c ?? '', true));
@@ -54,6 +55,11 @@ function finished(ctx, e) {
   const tries = ctx.store.transact((d) => { const x = d.workers[result?.ticket] ?? d.workers[w?.id]; if (!x) return 99; x.corrections = (x.corrections ?? 0) + 1; x.note = clip(r.reason, 600); return x.corrections; });
   if (tries <= 3) return out({ decision: 'block', reason: `DevPilot Flow could not accept the result. ${r.reason}\n\nCorrect it and send the complete JSON block again.` });
   workerLost(ctx, e.agent_id, `no usable result after ${tries - 1} corrections: ${clip(r.reason, 300)}`);
+}
+
+/** True only when the saved summary can be read and says that orchestration is off. */
+function inactive(root) {
+  try { const s = JSON.parse(fs.readFileSync(path.join(root, '.devpilot', 'state', 'snapshot.json'), 'utf8')); const a = (s.state ?? s).meta?.activation; return !!a && a.status !== 'ACTIVE'; } catch { return false; }
 }
 
 const handlers = {
@@ -94,6 +100,8 @@ const handlers = {
       const twin = !w.bound && Object.values(ctx.state.workers).some((x) => x.id !== w.id && x.agent === w.agent && x.toolUseId && ['reserved', 'running'].includes(x.status));
       if (item?.workspace && !rel.toLowerCase().startsWith(`${item.workspace}/`.toLowerCase())) return deny(!twin ? `Work on ${item.id} belongs in ${path.join(ctx.root, item.workspace)}. This file is outside it.` : 'Work only in the folder that your packet names. Read your packet first.');
       if (w.stage && !rel.toLowerCase().startsWith('.devpilot/docs/')) return deny('In this stage only documents in .devpilot/docs are written.');
+      // In the shared folder this tells the agent's edits apart from the user's.
+      if (item && !item.workspace && !(item.edited ?? []).includes(rel)) ctx.store.transact((d) => { const i = d.items[item.id]; if (i) i.edited = [...new Set([...(i.edited ?? []), rel])].slice(-300); });
       return;
     }
     if (tool === 'AskUserQuestion') { if (input.answers && Object.keys(input.answers).length) deny('Only the user answers questions. Ask again without answers.'); return; }
@@ -106,9 +114,10 @@ const handlers = {
       if (!r.allow) deny(r.reason);
       return;
     }
-    if (['Bash', 'PowerShell'].includes(tool) && forged(input.command)) return deny('Saved state and hooks of DevPilot Flow are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
+    if (['Bash', 'PowerShell'].includes(tool) && (forged(input.command) || reachesState(input.command, e.cwd, ctx.root))) return deny('Saved state and hooks of DevPilot Flow are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
     if (['Bash', 'PowerShell'].includes(tool) && agent) {
-      const c = String(input.command ?? ''); const w = settleAgent(ctx, agent, c) ?? last(ctx, agent); const ours = /^devpilot:/.test(String(e.agent_type ?? ''));
+      // Where the agent works, or its packet, shows its ticket. A command that names another copy proves nothing.
+      const c = String(input.command ?? ''); let w = e.cwd ? settleAgent(ctx, agent, path.resolve(e.cwd)) : null; if (!w?.bound) w = settleAgent(ctx, agent, c, { packetOnly: true }) ?? w; w = w ?? last(ctx, agent); const ours = /^devpilot:/.test(String(e.agent_type ?? ''));
       if ((!w || w.untracked) && !(ours && active(ctx))) return;
       if (w && !w.untracked && w.status !== 'running') return deny(WITHDRAWN(w));
       if (GIT_CHANGE.test(c)) return deny('DevPilot Flow makes commits and pushes itself after verification. Leave your changes in the working folder.');
@@ -169,12 +178,13 @@ try {
   if (root && handlers[event]) { const ctx = createContext(root, { session: e.session_id }); ctx.store.lockWaitMs = WAIT[event] ?? 8_000; if (ctx.store.exists) {
     // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
     if (!foreignState(ctx)) handlers[event](ctx, e);
-    else if (event === 'session-start') out({ systemMessage: legacyState(ctx) ? 'DevPilot Flow: saved state of an earlier version was found. Run /devpilot:resume to continue with it.' : 'DevPilot Flow: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
+    else if (event === 'session-start') out({ systemMessage: 'DevPilot Flow: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
   } }
 } catch (err) {
   try { if (root) { const f = path.join(root, '.devpilot', 'logs', 'hooks.log'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.appendFileSync(f, `${nowIso()} ${event}: ${redact(clip(err.stack ?? err.message, 1500)).replace(/\n\s*/g, ' | ')}\n`); } } catch { /* nothing else can be done here */ }
   process.stderr.write(`DevPilot Flow hook "${event}" failed: ${redact(err.message)}\n`);
-  // An agent of the plugin whose ticket could not be checked does not change anything. Other tools and the user's own work go on.
-  if (event === 'pre-tool' && err.code === 'LOCKED' && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny(`DevPilot Flow could not check this step (${clip(redact(err.message), 200)}). Try again in a moment.`);
+  // An agent of the plugin whose step could not be checked does not change anything, unless the last saved summary shows
+  // that DevPilot Flow is not active here. Other tools and the user's own work go on.
+  if (event === 'pre-tool' && root && !inactive(root) && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny(`DevPilot Flow could not check this step (${clip(redact(err.message), 200)}). ${err.code === 'LOCKED' ? 'Try again in a moment.' : 'Stop and say so in one sentence. The user can run "devpilot doctor".'}`);
   else process.exitCode = 1; // shown to the user, does not block
 }

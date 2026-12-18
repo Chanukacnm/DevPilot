@@ -120,7 +120,9 @@ const SECRET_PATTERNS = [
   ['storage or bus key', /\b(?:AccountKey|SharedAccessKey|SharedAccessSignature)\s*=\s*[A-Za-z0-9+/%=]{20,}/gi],
   ['source-host token', /(?<![A-Za-z0-9])(?:[A-Za-z0-9]{76}AZDO[A-Za-z0-9]{4})(?![A-Za-z0-9])/g],
   // Personal access tokens of Azure DevOps (52 characters) and other tokens kept under a name that says so.
-  ['access token', /(?<![A-Za-z0-9])[A-Za-z0-9_.-]{0,40}(?:[Pp][Aa][Tt]|[Tt][Oo][Kk][Ee][Nn])["'`]?\s*(?::=|=>|[:=])\s*["'`]?(?<value>(?!(?:test|dummy|fake|example|sample|mock))(?=[A-Za-z0-9]*[0-9])(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{20,})(?![A-Za-z0-9])/g],
+  ['access token', /(?<![A-Za-z0-9])[A-Za-z0-9_.-]{0,40}(?:[Pp][Aa][Tt]|[Tt][Oo][Kk][Ee][Nn])["'`]?\s*(?::=|=>|\?=|[:=])\s*["'`]?(?<value>(?=[A-Za-z0-9]{0,7}[0-9])(?=[A-Za-z0-9]{0,7}[A-Za-z])[A-Za-z0-9]{8}[A-Za-z0-9_+/=-]{12,})(?![A-Za-z0-9])/g],
+  ['access token', /<(?<tag>[\w-]*(?:token|secret|password|api[_-]?key))>\s*(?<value>(?=[^<\s]*[0-9])(?=[^<\s]*[A-Za-z])[^<\s]{16,})\s*<\/\k<tag>>/gi],
+  ['bearer token', /\bBearer\s+(?<value>(?=[A-Za-z0-9._~+/-]*[0-9])(?=[A-Za-z0-9._~+/-]*[A-Za-z])[A-Za-z0-9._~+/-]{20,}=*)/g],
   ['chat token', /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g],
   ['signed token', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
   ['credentials in a URL', /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@'"]+:[^\s/@'"]{3,}@/gi],
@@ -131,12 +133,14 @@ const SECRET_PATTERNS = [
 /** The value itself is a stand-in, not a secret that happens to contain such a word. */
 const PLACEHOLDER = /^(?:<.*>|\$\{?.*|%.*%|\{\{.*\}\}|process\.env.*|.*(?:\.env|getenv|config|settings|secrets?)[.([].*|[x*.]{4,}|(?:your|my|the|an?)[-_ ].*|(?:example|placeholder|change[-_]?me|dummy|fake|test|sample|redacted|secret|password|not[-_]a[-_]real)(?:[-_ ]?(?:example|placeholder|value|secret|password|passwd|token|key|only|here|data|please|\d{1,4}))*)$/i;
 
+/** A made-up token in a test or an example: a plain run of characters, not a random value. */
+const STAND_IN = /012345|123456|234567|345678|456789|abcdef|bcdefg|cdefgh|qwerty|(.)\1{5}/i;
 /** Secrets found in text, by kind only. The value itself is never returned. */
 export function findSecrets(text) {
   const hits = [];
   for (const [kind, re] of SECRET_PATTERNS) {
     for (const m of String(text).matchAll(re)) {
-      if (m.groups?.value !== undefined && PLACEHOLDER.test(m.groups.value)) continue;
+      if (m.groups?.value !== undefined && (PLACEHOLDER.test(m.groups.value) || (kind !== 'assigned secret' && STAND_IN.test(m.groups.value)))) continue;
       hits.push({ kind, line: String(text).slice(0, m.index).split('\n').length });
     }
   }

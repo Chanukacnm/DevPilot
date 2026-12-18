@@ -166,6 +166,8 @@ export function launchDecision(ctx, { prompt, agentType, toolUseId, parentAgentI
     if (!id) {
       const cap = capacity(ctx, d);
       if (cap.free <= 0) return { allow: false, reason: `All ${cap.limit} workers are in use. Wait for one to finish.` };
+      // Remembered, so that this agent is not taken for a ticket whose launch seemed lost.
+      d.meta.untrackedLaunch = { ...d.meta.untrackedLaunch, [String(agentType ?? '').replace(/^devpilot:/, '')]: nowIso(ctx.now()) };
       return { allow: true, untracked: true, parentAgentId };
     }
     const w = d.workers[id];
@@ -205,7 +207,7 @@ export function agentLaunched(ctx, { toolUseId, agentId }) {
 export function launchFailed(ctx, toolUseId) {
   return ctx.store.transact((d, emit) => {
     const w = Object.values(d.workers).find((x) => x.toolUseId === toolUseId && x.status === 'reserved' && !x.agentId); if (!w) return null;
-    w.launches = (w.launches ?? 0) + 1; if (w.launches >= 3) { finish(ctx, w, 'expired'); release(ctx, d, emit, w, 'the agent could not be started'); } else w.toolUseId = null;
+    w.launches = (w.launches ?? 0) + 1; if (w.launches >= 3) { finish(ctx, w, 'expired'); release(ctx, d, emit, w, 'the agent could not be started'); } else Object.assign(w, { toolUseId: null, staleLaunch: null });
     return w.id;
   });
 }
@@ -218,12 +220,16 @@ export function settleAgent(ctx, agentId, text, { packetOnly = false } = {}) {
   return Object.values(ctx.state.workers).find((x) => x.agentId === agentId && x.status === 'running') ?? null;
 }
 
-/** An agent started. The event has no prompt, so it is matched to the oldest launched ticket of that type. */
+/**
+ * An agent started. The event has no prompt, so it is matched to the oldest launched ticket of that type. A launch the
+ * reaper gave up on may still start; one that failed, or one after which an agent without a ticket was let through, does not.
+ */
 export function agentStarted(ctx, { agentId, agentType }) {
   return ctx.store.transact((d, emit) => {
     if (Object.values(d.workers).some((w) => w.agentId === agentId && ACTIVE.has(w.status))) return null;
     const bare = String(agentType ?? '').replace(/^devpilot:/, '');
-    const w = Object.values(d.workers).filter((x) => x.status === 'reserved' && (x.toolUseId || x.launches > 0) && !x.agentId && x.agent === bare).sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))[0];
+    const other = d.meta.untrackedLaunch?.[bare]; const late = (x) => x.staleLaunch && !(other && other >= x.staleLaunch);
+    const w = Object.values(d.workers).filter((x) => x.status === 'reserved' && (x.toolUseId || late(x)) && !x.agentId && x.agent === bare).sort((a, b) => (a.createdAt < b.createdAt ? -1 : 1))[0];
     const at = nowIso(ctx.now());
     if (w) {
       Object.assign(w, { status: 'running', agentId, startedAt: at, lastSeen: at });
@@ -276,7 +282,7 @@ export function reapWorkers(ctx, d, emit) {
   for (const w of activeWorkers(d)) {
     const quiet = (now - Date.parse(w.lastSeen)) / 60_000;
     // Launched, but no agent appeared: the launch was refused or cancelled. The ticket can be used again.
-    if (w.status === 'reserved' && w.toolUseId && quiet > 3 && (w.launches ?? 0) < 2) { Object.assign(w, { toolUseId: null, launches: (w.launches ?? 0) + 1, lastSeen: nowIso(now) }); n++; }
+    if (w.status === 'reserved' && w.toolUseId && quiet > 3 && (w.launches ?? 0) < 2) { Object.assign(w, { toolUseId: null, staleLaunch: nowIso(now), launches: (w.launches ?? 0) + 1, lastSeen: nowIso(now) }); n++; }
     else if (w.status === 'reserved' && quiet > RESERVED_MINUTES) { finish(ctx, w, 'expired'); release(ctx, d, emit, w, 'the agent was never started'); n++; }
     else if (w.status === 'running' && quiet > ctx.config.concurrency.timeoutMinutes) { finish(ctx, w, 'interrupted'); w.failed = true; release(ctx, d, emit, w, `no sign of life for ${Math.round(quiet)} minutes`); n++; }
   }
@@ -415,9 +421,12 @@ function acceptOutside(ctx, d, emit, item, snap) {
 }
 
 function noteLeftBehind(ctx, d, emit, item) {
-  const { mixed, unnamed } = leftBehind(scoped({ ...ctx, state: d }, item), item); const open = new Set(findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED', 'DISPUTED'].includes(f.status)).map((f) => f.key));
-  for (const f of mixed) if (!open.has(`mixed:${f}`)) addFinding(ctx, d, emit, item, { key: `mixed:${f}`, severity: 'high', title: `${f} holds uncommitted changes of the user from before the task`, file: f, expected: 'The task commits only its own work', actual: 'The file mixes the user\'s earlier changes with this task\'s change, so it is not committed', correction: `Undo your change to ${f}, or do the work in another file. The user's draft stays as it is`, evidence: 'Content at the start of the task' });
-  for (const f of unnamed) if (!open.has(`unnamed:${f}`)) addFinding(ctx, d, emit, item, { key: `unnamed:${f}`, severity: 'high', title: `${f} changed while the task ran, but the result does not name it`, file: f, expected: 'Every file the change needs is named and committed', actual: 'It is left out of the commit, so the commit may not work without it', correction: `If your change needs ${f}, name it in "files" of your result. If you did not change it, say so: an independent reviewer checks`, evidence: 'git status of the project folder' });
+  const { mixed, unnamed, others } = leftBehind(scoped({ ...ctx, state: d }, item), item); const open = new Set(findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED', 'DISPUTED', 'ACCEPTED_RISK'].includes(f.status)).map((f) => f.key));
+  for (const f of mixed) if (!open.has(`mixed:${f}`)) addFinding(ctx, d, emit, item, { key: `mixed:${f}`, severity: 'high', title: `${f} holds uncommitted changes of the user from before the task`, file: f, expected: 'The task commits only its own work', actual: 'The file mixes the user\'s earlier changes with this task\'s change, so it is not committed', correction: `Undo only your own edits in ${f}, never by restoring it from Git, or do the work in another file. A copy of the user's draft is kept in .devpilot/drafts/${item.id}`, evidence: 'Content at the start of the task' });
+  for (const f of unnamed) if (!open.has(`unnamed:${f}`)) addFinding(ctx, d, emit, item, { key: `unnamed:${f}`, severity: 'high', title: `${f} was edited by the task's agent, but the result does not name it`, file: f, expected: 'Every file the change needs is named and committed', actual: 'It is left out of the commit, so the commit may not work without it', correction: `If your change needs ${f}, name it in "files" of your result. Otherwise undo your edits to it`, evidence: 'git status of the project folder' });
+  // Changed, but not by the agent's own edits: probably the user's. Left out of the commit, and the user is told.
+  const left = others.filter((f) => !(item.leftOut ?? []).includes(f));
+  if (left.length) { item.leftOut = uniq([...(item.leftOut ?? []), ...left]).slice(-100); emit('task.left-out', { item: item.id, summary: `${item.id} is committed without ${left.slice(0, 5).join(', ')}: changed while it ran, but not by its agent. Commit it yourself if it belongs to the change` }); }
 }
 
 export function escalate(ctx, d, emit, item, { reason, findings = [] }) {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { approveAll, defaults, drive, finish, git, launch, makeProject, read, start, task, write } from './helpers.mjs';
+import { notices } from '../src/lib/notify.mjs';
 import { advance, run } from '../src/lib/engine.mjs';
 import { agentStarted, completeWorker, launchDecision } from '../src/lib/workers.mjs';
 import { clearGate, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
@@ -192,7 +193,7 @@ test('a commit by the user counts for a task only when it is exactly the reviewe
     git(root, 'checkout', snap.commit, '--', ...snap.files); if (extra) write(root, 'other.txt', 'x'); git(root, 'add', ...snap.files, ...(extra ? ['other.txt'] : [])); git(root, 'commit', '-q', '-m', 'mine');
     await advance(ctx);
     if (extra) { assert.equal(ctx.state.items.T1.delivery, 'none'); assert.equal(ask().status, 'pending'); } else { assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.equal(ctx.state.items.T1.commit, git(root, 'rev-parse', 'HEAD')); assert.equal(ask().status, 'superseded');
-      await advance(ctx); const sha = ctx.state.items.T1.commit; assert.ok(!Object.values(ctx.state.approvals).some((x) => x.kind === 'commit' && x.decision === sha && x.status === 'pending'), 'the adopted commit is not asked about again'); assert.equal(ctx.state.commits[sha].status, 'verified'); }
+      await advance(ctx); const sha = ctx.state.items.T1.commit; assert.ok(!Object.values(ctx.state.approvals).some((x) => x.kind === 'commit' && x.decision === sha && x.status === 'pending'), 'the adopted commit is not asked about again'); assert.equal(ctx.state.commits[sha].status, 'verified'); assert.equal(ctx.state.items.T1.workspace, '', 'its working copy is removed'); assert.ok(!fs.existsSync(path.join(root, '.devpilot', 'worktrees', 'T1'))); }
   }
 });
 
@@ -220,15 +221,22 @@ test('the user can accept the remaining risk of a review finding, never of a fai
 
 test('in the shared folder nothing the change needs is left out silently, and nothing of the user is taken', async (t) => {
   const shared = { workspace: { strategy: 'shared' }, capabilities: { enabled: false } };
-  // A tracked file changed but not named becomes a finding; naming it in the fix takes it into the commit.
-  let p = makeProject(t, { settings: shared, files: { 'docs/usage.md': '# Usage\n' } }); start(p.ctx, [task('T1')]);
-  await drive(p.ctx, { builder(a) { const r = defaults.builder(a); fs.appendFileSync(path.join(a.dir, 'docs/usage.md'), 'T1 is new.\n'); return r; }, fixer(a) { return { status: 'completed', summary: 'Named it', fixes: findingsOf(a.d, a.item).filter((f) => ['OPEN', 'REOPENED'].includes(f.status)).map((f) => ({ finding: f.id, result: 'fixed', files: f.file ? [f.file] : [], explanation: 'It is part of the change' })) }; } });
+  // A tracked file the agent edited but did not name becomes a finding; naming it in the fix takes it into the commit.
+  // (The hook records the agent's edits; here the scripted agent records its own.)
+  let p = makeProject(t, { settings: shared, files: { 'docs/usage.md': '# Usage\n' } }); start(p.ctx, [task('T1')]); const edited = (ctx, f) => ctx.store.transact((d) => { d.items.T1.edited = [f]; });
+  await drive(p.ctx, { builder(a) { const r = defaults.builder(a); fs.appendFileSync(path.join(a.dir, 'docs/usage.md'), 'T1 is new.\n'); edited(p.ctx, 'docs/usage.md'); return r; }, fixer(a) { return { status: 'completed', summary: 'Named it', fixes: findingsOf(a.d, a.item).filter((f) => ['OPEN', 'REOPENED'].includes(f.status)).map((f) => ({ finding: f.id, result: 'fixed', files: f.file ? [f.file] : [], explanation: 'It is part of the change' })) }; } });
   assert.ok(Object.values(p.ctx.state.findings).some((f) => f.key === 'unnamed:docs/usage.md'), 'reported'); assert.equal(p.ctx.state.items.T1.delivery, 'committed', JSON.stringify(Object.values(p.ctx.state.blockers)));
   assert.ok(git(p.root, 'show', '--name-only', '--format=', p.ctx.state.items.T1.commit).split('\n').includes('docs/usage.md')); assert.equal(p.ctx.state.items.T1.files.length, new Set(p.ctx.state.items.T1.files).size);
-  // A named file that holds the user's draft is not committed with it.
+  // A file the agent did not edit is probably the user's: it is left out, and the user is told.
+  p = makeProject(t, { settings: shared, files: { 'docs/usage.md': '# Usage\n' } }); start(p.ctx, [task('T1')]);
+  await drive(p.ctx, { builder(a) { const r = defaults.builder(a); fs.appendFileSync(path.join(a.dir, 'docs/usage.md'), 'USER: unfinished\n'); return r; } });
+  assert.equal(p.ctx.state.items.T1.delivery, 'committed'); assert.ok(!Object.values(p.ctx.state.findings).some((f) => /usage/.test(f.key ?? '')));
+  assert.ok(!git(p.root, 'show', '--name-only', '--format=', p.ctx.state.items.T1.commit).split('\n').includes('docs/usage.md')); assert.deepEqual(p.ctx.state.items.T1.leftOut, ['docs/usage.md']);
+  assert.ok(notices(p.ctx).some((n) => /leaves out docs\/usage\.md/.test(n.text))); assert.match(read(p.root, 'docs/usage.md'), /USER: unfinished/);
+  // A named file that holds the user's draft is not committed with it, and a copy of the draft is kept.
   p = makeProject(t, { settings: shared }); write(p.root, 'README.md', '# Readme\nmy private draft\n'); start(p.ctx, [task('T1')]); let undone = false;
   await drive(p.ctx, { builder(a) { const r = defaults.builder(a); fs.appendFileSync(path.join(a.dir, 'README.md'), '- T1 added\n'); return { ...r, files: ['README.md'] }; }, fixer(a) { write(a.dir, 'README.md', '# Readme\nmy private draft\n'); undone = true; return defaults.fixer(a); } });
-  assert.ok(undone); assert.ok(!git(p.root, 'log', '--name-only', '--format=').split('\n').includes('README.md') || !git(p.root, 'show', 'HEAD:README.md').includes('draft'), 'the draft is not committed'); assert.match(read(p.root, 'README.md'), /my private draft/);
+  assert.ok(undone); assert.ok(!git(p.root, 'log', '--name-only', '--format=').split('\n').includes('README.md') || !git(p.root, 'show', 'HEAD:README.md').includes('draft'), 'the draft is not committed'); assert.match(read(p.root, 'README.md'), /my private draft/); assert.match(read(p.root, '.devpilot/drafts/T1/README.md'), /my private draft/);
   // Untracked files of the user that the code reads by folder are not the task's problem.
   p = makeProject(t, { settings: shared }); write(p.root, 'data/my-notes.txt', 'mine'); start(p.ctx, [task('T1')]);
   await drive(p.ctx, { builder(a) { const r = defaults.builder(a); write(a.dir, 'src/t1.mjs', "import path from 'node:path';\nexport const t1 = () => 't1';\nexport const where = path.join(process.cwd(), 'data');\n"); return r; } });
@@ -239,4 +247,9 @@ test('the branch check does not blame a task for a check that failed before the 
   const old = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('old', () => assert.equal(1, 2));\n";
   const { ctx } = makeProject(t, { files: { 'tests/old.test.mjs': old } }); start(ctx, [task('T1')]); await drive(ctx);
   assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.deepEqual(ctx.state.meta.wholeChecked?.alreadyFailing, ['tests/old.test.mjs']); assert.equal(openBlockers(ctx.state).filter((b) => b.source === 'whole').length, 0);
+  // A new failure in a file that already had one is the work's.
+  const both = `${old}import fs from 'node:fs';\nconst { file } = JSON.parse(fs.readFileSync('tests/data.json', 'utf8'));\ntest('mode', () => assert.equal(fs.readFileSync(file, 'utf8'), 'on'));\n`;
+  const p = makeProject(t, { files: { 'tests/old.test.mjs': both, 'tests/data.json': '{ "file": "src/mode.txt" }', 'src/mode.txt': 'on' } }); start(p.ctx, [task('T1')]);
+  await drive(p.ctx, { builder(a) { const r = defaults.builder(a); write(a.dir, 'src/mode.txt', 'off'); return { ...r, files: ['src/mode.txt'] }; } });
+  assert.equal(openBlockers(p.ctx.state).filter((b) => b.source === 'whole').length, 1, JSON.stringify(p.ctx.state.meta.wholeChecked));
 });

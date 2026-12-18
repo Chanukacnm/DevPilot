@@ -49,7 +49,7 @@ export function askToAcceptRisk(ctx, d, emit, id, reason) {
 }
 /** Applied once the user approved. Only a finding that has not changed since the question is accepted. */
 export function acceptRisk(ctx, d, emit, a) {
-  const f = d.findings[a.decision]; if (!f || `${f.id}:${f.history.length}` !== a.binding || !(OPEN.has(f.status) || f.status === 'DISPUTED')) { a.problem = `${a.decision} changed after the question, so nothing was accepted`; return false; }
+  const f = d.findings[a.decision]; if (!f || `${f.id}:${f.history.length}` !== a.binding || !(OPEN.has(f.status) || f.status === 'DISPUTED')) { a.problem = `${a.decision} changed after the question, so nothing was accepted. Ask again if the risk is still acceptable`; emit('finding.not-accepted', { item: f?.item, summary: `${a.id}: ${a.problem}` }); return false; }
   setFinding(ctx, f, 'ACCEPTED_RISK', `Accepted by the user in ${a.id}`); f.acceptedIn = a.id;
   emit('finding.accepted', { item: f.item, summary: `${f.id}: the user accepted the remaining risk (${a.id})` });
   return true;

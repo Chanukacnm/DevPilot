@@ -8,8 +8,10 @@ import { progress } from './report.mjs';
 export function notices(ctx, d = ctx.state) {
   const out = []; const add = (key, text) => out.push({ key, text: redact(clip(text, 300)) });
   for (const a of Object.values(d.approvals)) if (a.status === 'pending') add(`approval:${a.id}`, `${a.kind === 'decision' ? 'A decision is needed' : 'Your approval is needed'}: ${a.title}. Answer with "approve ${a.id}" or "reject ${a.id}"`);
+  for (const a of Object.values(d.approvals)) if (a.problem) add(`problem:${a.id}`, `${a.id} was approved but not applied: ${a.problem}`);
   for (const b of openBlockers(d)) if (!b.decision) add(`blocker:${b.id}`, `${b.id}${b.item ? ` (${b.item})` : ''}: ${b.title}`);
   for (const f of Object.values(d.findings)) if (f.severity === 'critical' && ['OPEN', 'REOPENED'].includes(f.status)) add(`finding:${f.id}`, `Critical finding in ${f.item}: ${f.title}`);
+  for (const i of Object.values(d.items)) if (i.leftOut?.length) add(`left:${i.id}:${i.leftOut.length}`, `${i.id} leaves out ${i.leftOut.slice(0, 3).join(', ')}: changed while it ran, but not by its agent. Commit it yourself if it belongs to the change`);
   for (const w of Object.values(d.workers)) if (w.failed) add(`worker:${w.id}`, `An agent stopped without a result: ${w.item ?? w.stage}. Its task is started again`);
   for (const p of Object.values(d.prs)) if (p.id) {
     add(`pr:${p.key}:created`, `Pull request created for ${p.target}: ${p.title}${p.url ? ` (${p.url})` : ''}`);

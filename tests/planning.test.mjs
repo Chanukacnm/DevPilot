@@ -7,7 +7,7 @@ import { acceptPlan, applyStage, importConfigured, initProject, replan } from '.
 import { activate } from '../src/lib/activation.mjs';
 import { advance } from '../src/lib/engine.mjs';
 import { claimCoordinator, createContext } from '../src/lib/context.mjs';
-import { PRECEDENCE, classify, coverage, importSource, relevantInstructions, statements } from '../src/lib/registry.mjs';
+import { PRECEDENCE, authorityOf, classify, coverage, importSource, relevantInstructions, statements } from '../src/lib/registry.mjs';
 import { detectProject } from '../src/lib/detect.mjs';
 
 const env = (root) => ({ CLAUDE_CONFIG_DIR: path.join(root, '.no-config'), DEVPILOT_MANAGED_DIR: path.join(root, '.no-managed') });
@@ -104,6 +104,12 @@ test('a contradiction between levels of authority is settled by the higher one, 
   const ids = ctx.store.transact((d, emit) => { const a = importSource(ctx, d, emit, 'CLAUDE.md', 'instructions').added[0]; const b = importSource(ctx, d, emit, 'docs/req.md', 'requirements').added[0]; classify(ctx, d, emit, [{ id: b, conflictsWith: a }]); return [a, b]; });
   assert.equal(ctx.state.instructions[ids[1]].overriddenBy, ids[0]); assert.equal(Object.values(ctx.state.decisions).filter((q) => q.source === 'registry').length, 0);
   assert.deepEqual(['repository', 'requirements'], ids.map((i) => ctx.state.sources[ctx.state.instructions[i].source].authority)); assert.deepEqual(PRECEDENCE.slice(0, 4), ['platform', 'organization', 'repository', 'requirements']);
+  // When the overriding rule is removed, the requirement is no longer shown as overridden.
+  write(root, 'CLAUDE.md', '# Rules\n\n- Use short names.\n'); ctx.store.transact((d, emit) => importSource(ctx, d, emit, 'CLAUDE.md', 'instructions'));
+  assert.equal(ctx.state.instructions[ids[1]].overriddenBy, undefined);
+  // Only the real managed folder speaks for the organization, not a folder of the same name inside a project.
+  const was = process.env.DEVPILOT_MANAGED_DIR; process.env.DEVPILOT_MANAGED_DIR = path.join(root, 'managed');
+  try { assert.equal(authorityOf(path.join(root, 'managed', 'CLAUDE.md'), 'instructions'), 'organization'); assert.equal(authorityOf(path.join(root, 'x', 'ProgramData', 'ClaudeCode', 'CLAUDE.md'), 'instructions'), 'repository'); } finally { if (was === undefined) delete process.env.DEVPILOT_MANAGED_DIR; else process.env.DEVPILOT_MANAGED_DIR = was; }
 });
 
 test('a small goal in an existing project is planned by one agent and checked by another', async (t) => {

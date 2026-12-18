@@ -38,7 +38,7 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   const out = [`# ${w.id}: ${w.role} for ${item.id}`, `**${item.title}**${item.objective ? `\n\n${item.objective}` : ''}${parents.length ? `\n\nPart of: ${parents.map((p) => `${p.id} ${p.title}`).join(' › ')}` : ''}\n`];
   out.push(section('Working folder', `${taskDir(ctx, item)}\n\n${item.workspace ? 'This is a separate working copy. Change files only inside it.' : 'This is the shared project folder. Other tasks are changing other files in it.'}`));
   out.push(section('Acceptance criteria', bullets(criteria)));
-  if (item.requirements.length) out.push(section('Requirements', bullets(item.requirements.map((r) => { const q = d.instructions[r]; return q ? `${r}: ${q.text}${q.overriddenBy ? ` (overridden by ${q.overriddenBy}: ${d.instructions[q.overriddenBy]?.text ?? ''})` : ''}` : r; }))));
+  if (item.requirements.length) out.push(section('Requirements', bullets(item.requirements.map((r) => { const q = d.instructions[r]; return q ? `${r}: ${q.text}${d.instructions[q.overriddenBy]?.status === 'active' ? ` (overridden by ${q.overriddenBy}: ${d.instructions[q.overriddenBy].text})` : ''}` : r; }))));
   if (rules.length) out.push(section('Rules that apply', bullets(rules.map((r) => `${r.id}: ${r.text}`))));
 
   if (fit?.agent) out.push(section('Your specialization', `Read ${fit.agent.file} first. It was made for work like this (${fit.agent.id}, ${fit.agent.name}). The rules in this assignment come first.`));
@@ -93,6 +93,8 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   if (disputed.length) out.push(section('Disputed findings', `The fixer says these are wrong and changed nothing for them. Decide from the code and tests, not from either statement. "withdrawn" when the finding is wrong or the criterion is met, "reopened" when it stands.\n\n${disputed.map(findingText).join('\n\n')}`));
   const open = findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED'].includes(f.status));
   if (open.length) out.push(section('Already known', `Do not report these again.\n\n${bullets(open.map((f) => `${f.id} (${f.severity}): ${f.title}`))}`));
+  const accepted = findingsOf(d, item).filter((f) => f.status === 'ACCEPTED_RISK');
+  if (accepted.length) out.push(section('Risks the user accepted', `The user accepted these as they are. Do not report them again, unless the change made them worse.\n\n${bullets(accepted.map((f) => `${f.id} (${f.severity}): ${f.title}`))}`));
   out.push(section('Test evidence', bullets(tested.map((t) => `${t.unit}: ${t.status}${t.evidence ? ` (${t.evidence})` : ''}. ${t.why ?? ''}`), 'No checks apply')));
   const prior = reviewsOf(d, item);
   if (prior.length) out.push(section('Earlier reviews', bullets(prior.map((r) => `Review ${r.cycle} (${r.mode}): ${r.verdict === 'pass' ? 'clean' : 'changes requested'}. ${clip(r.summary, 300)}`))));

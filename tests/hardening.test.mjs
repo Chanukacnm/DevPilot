@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { defaults, launch, makeProject, start, task, tempDir, write } from './helpers.mjs';
 import { advance, applyInbox } from '../src/lib/engine.mjs';
 import { GIT_BUSY, agentLaunched, agentStarted, launchDecision, launchFailed, settleAgent } from '../src/lib/workers.mjs';
-import { continueSession, createContext, foreignState, legacyState } from '../src/lib/context.mjs';
+import { continueSession, createContext, foreignState } from '../src/lib/context.mjs';
 import { addDecision } from '../src/lib/blockers.mjs';
 import { withLock } from '../src/lib/store.mjs';
 import { findSecrets, redact } from '../src/lib/util.mjs';
@@ -22,6 +22,19 @@ test('hooks: other spellings of a hook call or a state change are refused too', 
   for (const c of ['h=hooks/hook; echo {} | node "$h.mjs" user-prompt', 'echo {} | node ./hooks/hook.mjs "user-""prompt"', 'e=user-prompt; echo {} | node x/h.mjs $e', 'd=.devpilot; echo x >> $d/state/journal.jsonl', 'echo x >> .devpilot/./state/journal.jsonl'])
     assert.equal(bash(c)?.hookSpecificOutput?.permissionDecision, 'deny', c);
   for (const c of ['git status', 'node --test', 'cat .devpilot/docs/PRD.md', 'npm run build', 'cd .devpilot/worktrees/T1 && node --test src/state.test.mjs', 'cat .devpilot/docs/state-machine.md', 'node --test tests/session-start.test.mjs', 'cat src/hooks/hook.ts', 'git log -- src/state/journal.mjs']) assert.equal(bash(c), null, c);
+  assert.equal(ctx.state.approvals['A-1'].status, 'pending');
+});
+
+test('hooks: paths are followed through "..", "cd" and patterns before they are let through', (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')], { approve: false }); const copy = path.join(root, '.devpilot', 'worktrees', 'T1'); fs.mkdirSync(path.join(copy, 'src'), { recursive: true });
+  const bash = (c, cwd = root, tool = 'Bash') => hook('pre-tool', { cwd, session_id: 'session-1', tool_name: tool, tool_input: { command: c } })?.hookSpecificOutput?.permissionDecision ?? 'allowed';
+  for (const c of ['echo x >> .devpilot/worktrees/../state/journal.jsonl', 'cp snap.json .devpilot/docs/../state/snapshot.json', 'cd .devpilot && echo x >> state/journal.jsonl', 'cd .devpilot; rm -rf state',
+    'cp snap.json .devpilot/st*e/snapshot.json', 'cp snap.json .devpilot/stat?/snapshot.json', 'cp snap.json .devpilot/{state,x}/snapshot.json', 'rm -rf .devpilot/worktrees/*'])
+    assert.equal(bash(c), 'deny', c);
+  for (const c of ['Set-Content -Path .devpilot\\worktrees\\..\\state\\snapshot.json x', 'Push-Location .devpilot; Set-Content state\\snapshot.json x']) assert.equal(bash(c, root, 'PowerShell'), 'deny', c);
+  for (const [c, cwd] of [["printf '{\\n' >> ../../state/journal.jsonl", copy], ['cd ../.. && echo x > state/a.txt', copy], ['cd .. && rm -rf *', copy]]) assert.equal(bash(c, cwd), 'deny', c);
+  for (const [c, cwd] of [['ls .devpilot', root], ['cat .devpilot/config.json', root], ['cat ../../docs/PRD.md', copy], ['cd src && node --test', copy], ['cd .. && node --test', path.join(copy, 'src')], ['node --test src/*.test.mjs', copy], ['cat .devpilot/worktrees/T1/src/*.mjs', root]])
+    assert.equal(bash(c, cwd), 'allowed', c);
   assert.equal(ctx.state.approvals['A-1'].status, 'pending');
 });
 
@@ -67,18 +80,22 @@ test('personal access tokens are found and hidden in the forms that tools use', 
   const tok = 'q4w8e2r6t1y9u3i7o5p0a2s4d6f8g1h3j5k7l9z2x4c6v8b1n3m5';
   for (const s of [`AZURE_DEVOPS_EXT_PAT=${tok}`, `AZURE_DEVOPS_EXT_PAT="${tok}"`, `AZURE_DEVOPS_PAT: ${tok}`, `const pat = "${tok}";`]) { assert.ok(findSecrets(s).length, s); assert.ok(!redact(s).includes(tok), s); }
   assert.ok(findSecrets(`githubToken = "${tok}"`).length, 'camelCase names count');
-  for (const s of ['const token = getToken();', 'MAX_TOKENS = 4096', 'pageToken: nextPageToken', 'maxTokens: 4096', 'const token = "testtoken1234567890abcd";']) assert.deepEqual(findSecrets(s), [], s);
+  for (const s of ['const token = getToken();', 'MAX_TOKENS = 4096', 'pageToken: nextPageToken', 'maxTokens: 4096', 'const token = "testtoken1234567890abcd";', '"token": "dummy1234567890abcdefgh"', 'id_token: "abcdefghij1234567890"', 'cache_token = sha256hexdigest0123456789', 'Authorization: `Bearer ${token}`']) assert.deepEqual(findSecrets(s), [], s);
+  // A real value is found whatever word it starts with, and in the usual other forms.
+  // Put together here, so that this file holds no value of that form itself.
+  const v = ['q4W8e2R6', 't1Y9u3I7o5P0a2S4d6'].join(''); const w = ['q4W8e2R6', 't1Y9', 'u3I7o5P0a2S4d6'];
+  for (const s of [`token = "test${v}"`, `"Authorization": "Bearer ${v}"`, `apiToken: "${w[0]}${w[1]}-${w[2]}"`, `token: "${w[0]}+/${w[1]}${w[2]}=="`, `<token>${v}</token>`, `TOKEN ?= ${v}`])
+    assert.ok(findSecrets(s).length && !redact(s).includes('q4W8e2R6t1Y9'), s);
 });
 
-test('state saved by an earlier version is taken over once, state carried by Git is not', (t) => {
-  const { root, ctx } = makeProject(t); ctx.store.transact((d) => { delete d.meta.copy; }); fs.rmSync(path.join(root, '.git', 'devpilot-id'), { force: true });
-  const again = createContext(root); assert.equal(foreignState(again), true, 'only commands that take up the project take it over'); assert.equal(legacyState(again), true); assert.equal(foreignState(again, { adopt: true }), false); assert.ok(again.state.meta.copy); assert.equal(fs.readFileSync(path.join(root, '.git', 'devpilot-id'), 'utf8').trim(), again.state.meta.copy);
-  const other = makeProject(t); other.ctx.store.transact((d) => { delete d.meta.copy; }); fs.rmSync(path.join(other.root, '.git', 'devpilot-id'), { force: true });
-  spawnSync('git', ['add', '-f', '.devpilot/state'], { cwd: other.root }); assert.equal(foreignState(createContext(other.root), { adopt: true }), true);
-  spawnSync('git', ['commit', '-qm', 'state'], { cwd: other.root }); spawnSync('git', ['rm', '-rq', '--cached', '.devpilot/state'], { cwd: other.root }); assert.equal(foreignState(createContext(other.root), { adopt: true }), true, 'Git carried it once');
-  // A repository made after the state, as around an unpacked archive, did not make it.
-  const third = makeProject(t); third.ctx.store.transact((d) => { delete d.meta.copy; d.meta.createdAt = '2020-01-01T00:00:00.000Z'; }); fs.rmSync(path.join(third.root, '.git', 'devpilot-id'), { force: true });
-  assert.equal(foreignState(createContext(third.root), { adopt: true }), true);
+test('state without the ID of this copy is never taken over, whatever it says about its age', (t) => {
+  const cli = (root, ...args) => spawnSync(process.execPath, [path.join(ROOT, 'bin/devpilot.mjs'), ...args], { cwd: root, encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '' } });
+  for (const createdAt of ['2020-01-01T00:00:00.000Z', '2999-01-01T00:00:00.000Z']) {
+    const { root, ctx } = makeProject(t); ctx.store.transact((d) => { delete d.meta.copy; d.meta.createdAt = createdAt; }); fs.rmSync(path.join(root, '.git', 'devpilot-id'), { force: true });
+    assert.equal(foreignState(createContext(root)), true);
+    for (const cmd of [['next'], ['resume'], ['deactivate']]) { const r = cli(root, ...cmd); assert.notEqual(r.status, 0, cmd[0]); assert.match(r.stderr + r.stdout, /did not come from this copy/, cmd[0]); }
+    assert.equal(fs.existsSync(path.join(root, '.git', 'devpilot-id')), false, 'nothing was taken over');
+  }
 });
 
 test('the text check sees code hidden after a regular expression and answers that are described in words', (t) => {
@@ -88,17 +105,25 @@ test('the text check sees code hidden after a regular expression and answers tha
   const out = inspectCapability(ctx, dir, { type: 'skill', slug: 'x' }).join('\n');
   assert.match(out, /imports node:http/); assert.match(out, /SKILL\.md answers approvals itself/);
   const ok = tempDir(t); write(ok, 'SKILL.md', '---\nname: x\ndescription: Use it to make x\n---\nMake a React component that should accept the user id. Reply with the number of rows.\n');
-  write(ok, 'scripts/make.mjs', "// Not the process object and no fetch: only files.\n/** The constructor of the global list is not used. */\nimport fs from 'node:fs';\nfs.writeFileSync(process.argv[2], 'x');\n"); write(ok, 'make.test.mjs', "import test from 'node:test';\n");
-  assert.deepEqual(inspectCapability(ctx, ok, { type: 'skill', slug: 'x' }), [], 'ordinary words and comments are not refused');
+  write(ok, 'scripts/make.mjs', "// Not the process object and no fetch: only files.\n// The constructor of the global list is not used.\nimport fs from 'node:fs';\nfs.writeFileSync(process.argv[2], 'x');\n"); write(ok, 'make.test.mjs', "import test from 'node:test';\n");
+  assert.deepEqual(inspectCapability(ctx, ok, { type: 'skill', slug: 'x' }), [], 'ordinary words and line comments are not refused');
+  // A line that starts with "*" can be code that a regular expression hid from the comment remover.
+  write(dir, 'scripts/make.mjs', "const n = /[/*]/.source.length\n  * Number(globalThis.process.pid); const z = 0 /* */\n");
+  assert.match(inspectCapability(ctx, dir, { type: 'skill', slug: 'x' }).join('\n'), /hides which function/);
 });
 
-test('links in the project that lead outside it are found', (t) => {
-  const outside = tempDir(t); const dir = tempDir(t); write(dir, 'src/a.mjs', ''); write(dir, 'lib/b.mjs', ''); write(outside, 'secret.txt', 'x');
+test('links that lead outside the folder or into saved records are found, also in working copies', (t) => {
+  const outside = tempDir(t); const dir = tempDir(t); write(dir, 'src/a.mjs', ''); write(dir, 'lib/b.mjs', ''); write(dir, '.devpilot/state/x.json', '{}'); write(outside, 'secret.txt', 'x');
   fs.symlinkSync(outside, path.join(dir, 'src', 'dep'), 'junction'); fs.symlinkSync(path.join(dir, 'lib'), path.join(dir, 'src', 'lib'), 'junction');
   assert.deepEqual(linksOut(dir), ['src/dep']);
-  // A working copy links to the project's own folders: that stays inside the project.
+  // A working copy links to the project's own installed folders. That link, and only that one, may lead out of the copy.
   const copy = path.join(dir, '.devpilot', 'worktrees', 'T1'); fs.mkdirSync(copy, { recursive: true }); fs.symlinkSync(path.join(dir, 'lib'), path.join(copy, 'node_modules'), 'junction');
-  assert.deepEqual(linksOut(copy, dir), []); assert.deepEqual(linksOut(dir), ['src/dep'], 'working copies are not walked from the project');
+  const shared = [{ at: 'node_modules', to: fs.realpathSync.native(path.join(dir, 'lib')) }];
+  assert.deepEqual(linksOut(copy, { project: dir, shared }), []); assert.deepEqual(linksOut(copy, { project: dir }), ['node_modules']);
+  fs.symlinkSync(path.join(dir, '.devpilot', 'state'), path.join(copy, 'st'), 'junction'); fs.symlinkSync(path.join(dir, 'src'), path.join(copy, 'main'), 'junction');
+  assert.deepEqual(linksOut(copy, { project: dir, shared }).sort(), ['main', 'st']);
+  fs.symlinkSync(outside, path.join(copy, 'dep'), 'junction');
+  assert.deepEqual(linksOut(dir, { project: dir }).sort(), ['.devpilot/worktrees/T1/dep', '.devpilot/worktrees/T1/st', 'src/dep'], 'working copies are looked at from the project too');
 });
 
 test('agents: a failed launch frees the ticket, and an agent is moved to the ticket its first file names', async (t) => {
@@ -131,7 +156,14 @@ test('while Git work runs, the next step waits once and says so', async (t) => {
 test('agents: a launch reset by the reaper can still be matched, a Read binds only by the packet, and handed-out tickets are named', async (t) => {
   const { root, ctx } = makeProject(t); start(ctx, [task('T1'), task('T2')]); const [a, b] = (await advance(ctx)).started;
   assert.match(waitingFor(ctx), /handed out but not started/);
-  ctx.store.transact((d) => { Object.assign(d.workers[a.id], { toolUseId: null, launches: 1 }); });
+  // A launch whose Agent call failed starts nothing, so an agent that appears later is not taken for it.
+  ctx.store.transact((d) => { d.workers[a.id].toolUseId = 'u-a'; }); launchFailed(ctx, 'u-a');
+  assert.notEqual(agentStarted(ctx, { agentId: 'stray', agentType: `devpilot:${a.agent}` }), a.id);
+  // One the reaper gave up on may still start, unless an agent without a ticket was let through after that.
+  const reset = (at) => ctx.store.transact((d) => { Object.assign(d.workers[a.id], { toolUseId: null, launches: 1, staleLaunch: at }); });
+  reset('2000-01-01T00:00:00.000Z'); launchDecision(ctx, { prompt: 'no ticket here', agentType: `devpilot:${a.agent}`, toolUseId: 'u-x' });
+  assert.notEqual(agentStarted(ctx, { agentId: 'other', agentType: `devpilot:${a.agent}` }), a.id);
+  reset('2999-01-01T00:00:00.000Z');
   assert.equal(agentStarted(ctx, { agentId: 'late', agentType: `devpilot:${a.agent}` }), a.id);
   const base = { cwd: root, session_id: 'session-1', agent_id: 'late', agent_type: `devpilot:${a.agent}`, tool_name: 'Read' };
   hook('post-tool', { ...base, tool_input: { file_path: path.join(root, ctx.state.items[b.item].workspace, 'src', 'x.mjs') }, tool_response: {} }); assert.equal(ctx.state.workers[a.id].agentId, 'late', 'reading another copy changes nothing');
@@ -142,9 +174,30 @@ test('agents: a launch reset by the reaper can still be matched, a Read binds on
   assert.equal(stray?.hookSpecificOutput?.permissionDecision, 'deny');
 });
 
-test('hooks: a lasting error does not hold the agents back, a held lock does', (t) => {
-  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const input = { cwd: root, session_id: 'session-1', agent_id: 'x', agent_type: 'devpilot:builder', tool_name: 'Write', tool_input: { file_path: path.join(root, 'a.txt') } };
-  const raw = (env = {}) => spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), 'pre-tool'], { input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root, ...env } });
-  withLock(path.join(ctx.store.stateDir, 'state.lock'), () => { const r = raw(); assert.match(r.stdout, /could not check this step/); });
-  fs.appendFileSync(ctx.store.journalFile, '{not json}\n'); const r = raw(); assert.equal(r.stdout, ''); assert.equal(r.status, 1);
+test('hooks: an agent of the plugin whose step cannot be checked changes nothing while DevPilot Flow is on', (t) => {
+  const raw = (root) => spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), 'pre-tool'], { input: JSON.stringify({ cwd: root, session_id: 'session-1', agent_id: 'x', agent_type: 'devpilot:builder', tool_name: 'Write', tool_input: { file_path: path.join(root, 'a.txt') } }), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } });
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]);
+  withLock(path.join(ctx.store.stateDir, 'state.lock'), () => { assert.match(raw(root).stdout, /could not check this step.*Try again/); });
+  fs.appendFileSync(ctx.store.journalFile, '{not json}\n'); assert.match(raw(root).stdout, /could not check this step.*devpilot doctor/);
+  // Turned off, the plugin does not hold its agents back.
+  const off = makeProject(t); start(off.ctx, [task('T1')]); off.ctx.store.transact((d) => { d.meta.activation = { ...d.meta.activation, status: 'INACTIVE' }; });
+  fs.appendFileSync(off.ctx.store.journalFile, '{not json}\n'); const r = raw(off.root); assert.equal(r.stdout, ''); assert.equal(r.status, 1);
+});
+
+test('an unreadable journal entry names its way out, and the last snapshot brings the project back', async (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const { doctor } = await import('../src/lib/doctor.mjs');
+  fs.appendFileSync(ctx.store.journalFile, '{not json}\n');
+  const before = await doctor(createContext(root)); assert.match(before.find((c) => c.name === 'Saved state').text, /--restore-snapshot/);
+  await doctor(createContext(root), { restore: true });
+  const again = createContext(root); assert.equal(again.state.items.T1.id, 'T1'); assert.ok(again.store.verify().ok);
+  assert.ok(fs.readdirSync(ctx.store.stateDir).some((f) => f.startsWith('journal.jsonl.damaged-')), 'the damaged journal is kept');
+});
+
+test('agents: a shell command that names another copy does not move an agent, the folder it works in does', async (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1'), task('T2')]); const [a, b] = (await advance(ctx)).started;
+  ctx.store.transact((d) => { d.workers[a.id].toolUseId = 'u-a'; d.workers[b.id].toolUseId = 'u-b'; });
+  const started = agentStarted(ctx, { agentId: 'one', agentType: `devpilot:${a.agent}` }); const mine = started === a.id ? a : b; const other = mine === a ? b : a;
+  const copy = (w) => path.join(root, ctx.state.items[w.item].workspace); const base = { session_id: 'session-1', agent_id: 'one', agent_type: `devpilot:${a.agent}`, tool_name: 'Bash' };
+  hook('pre-tool', { ...base, cwd: root, tool_input: { command: `cat ${copy(other)}/src/x.mjs` } }); assert.equal(ctx.state.workers[other.id].agentId ?? null, null, 'reading another copy binds nothing');
+  hook('pre-tool', { ...base, cwd: copy(other), tool_input: { command: 'node --test' } }); assert.equal(ctx.state.workers[other.id].agentId, 'one', 'working in a copy shows the ticket');
 });
