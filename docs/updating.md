@@ -15,7 +15,7 @@ Project data is in each project's `.devpilot` folder and is not touched. A newer
 
 ## Go back
 
-Put the earlier release into the folder and run `claude plugin uninstall devpilot@devpilot-local --keep-data`, then install it again.
+`claude plugin update` does not go to an older version. Put the earlier release into the folder, run `claude plugin marketplace update devpilot-local` and `claude plugin uninstall devpilot@devpilot-local --keep-data`, then `claude plugin install devpilot@devpilot-local` and start a new session.
 
 ## Remove
 

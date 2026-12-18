@@ -1,0 +1,44 @@
+# How each capability was verified
+
+Each capability has one of these labels. A label names the strongest evidence there is, and the ones below it hold too unless the line says otherwise.
+
+| Label | Meaning |
+|---|---|
+| **Native runtime verified** | Seen working in a real Claude Code session with the plugin loaded, with real agents and a real model. |
+| **Tested** | Automated tests run the real engine, Git, files and test runners. Scripted functions stand in for the agents, so the model's own behaviour is not part of the test. |
+| **Simulated** | Works against a simulated service or a local copy of its interface. Nothing was sent to the real service. |
+| **Implemented** | The code is there, but no test or run covers it. |
+| **Not verified** | Not tested in any way listed here. |
+
+Environment of the native runs: Windows 10, Node.js 22.21.1, Git 2.40, Claude Code 2.1.223 (terminal) and 2.1.351 (the one VS Code ships), model Sonnet. The plugin was loaded with `--plugin-dir` and, after installation, from its installed release.
+
+## Capabilities
+
+| Capability | Label | What the evidence shows, and what it does not |
+|---|---|---|
+| Start from an idea: requirements, plan, plan review, one approval | Native runtime verified | A short idea became a plan, an independent plan review and a single approval request. |
+| Work on an existing project | Native runtime verified | The native runs added to an existing repository and left its code unchanged. Larger code bases are tested only. |
+| Agents by role (planner, reviewers, builders) | Native runtime verified | The plugin's own agent types ran and returned results that the engine accepted. |
+| Several agents at once in separate working copies | Tested | The native runs had two tasks. Their concurrent run was not checked separately. |
+| Five independent reviews for each task | Native runtime verified | Each task had five recorded reviews before its commit. |
+| Reviews that look only at what changed | Tested | Shorter review packets are measured in the benchmarks. |
+| Change-aware test selection and reuse of results | Native runtime verified | Checks ran, and those the change could not affect were skipped. Precision on large projects is measured, not proven. |
+| Verified local commits, one for each task | Native runtime verified | Each task became one commit after its checks and reviews passed. |
+| Work goes on without typing "continue" | Native runtime verified | The native runs needed no manual "continue" within a session. Continuing after `/clear`, compaction or a restart is tested only. |
+| Recovery after an interruption, conflicts between tasks | Tested | Demonstration E and the tests cover them. Not run natively. |
+| Approvals typed by the user, refused when they come from an agent | Tested | The native runs used typed approvals. Approval dialogs were not run natively. |
+| Protection of saved state and hooks (file tools and shell commands) | Tested | The hooks ran in the native sessions. Attempts to bypass them were tested only. |
+| Generated skills, agents and scripts (capabilities) | Tested | Demonstration C and the tests make, review, test, activate and reuse one. No capability was generated in a native run. |
+| Pull requests on GitHub and Azure DevOps | Simulated | Tested against local copies of their interfaces. Never run against the real services. |
+| Continuous delivery: a stable first pull request, the second made without asking | Simulated | Demonstration D, with the simulated service. |
+| Dashboard | Tested | Its server and pages are tested. Not opened inside VS Code during a native run. |
+| Working beside another orchestration plugin | Native runtime verified | In a native run the plugin found another orchestration plugin that the organization keeps on, said so, and worked beside it. That the other plugin's own work is unaffected was not checked in the same run. |
+| Organization-managed settings and instruction precedence | Tested | Managed folders are simulated by a test folder. |
+| Installation, update and rollback | Native runtime verified | Installed with `claude plugin` from the release package, updated to a newer version and rolled back. After installation a new session loaded the plugin and `devpilot doctor` found no problems. |
+| Desktop and chat notices | Tested | |
+| Team coordination through shared claims | Tested | |
+| Token counts | Not verified | Claude Code does not report token use to plugins. Sizes and counts are reported instead. |
+| macOS and Linux | Not verified | The same code runs there, but nothing was tested on them. |
+| Git submodules and Git LFS | Not verified | |
+
+See [limitations.md](limitations.md) for what each capability cannot do.
