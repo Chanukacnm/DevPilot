@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { approveAll, drive, git, makeProject, read, start, task, tempDir, write } from './helpers.mjs';
+import { approveAll, drive, git, launch, makeProject, read, start, task, tempDir, write } from './helpers.mjs';
 import { claimCoordinator, createContext } from '../src/lib/context.mjs';
 import { activate } from '../src/lib/activation.mjs';
 import { acceptPlan, afterPlanning, initProject, skipStages } from '../src/lib/bootstrap.mjs';
@@ -116,4 +116,19 @@ test('a profile brings settings, rules, a stack and deferred scope, and never an
   const bad = (x) => { const f = path.join(tempDir(t), 'p.json'); fs.writeFileSync(f, JSON.stringify({ schema: 1, name: 'x', ...x })); return () => loadProfile(f); };
   assert.throws(bad({ settings: { delivery: { authorized: true } } }), /cannot authorize/); assert.throws(bad({ settings: { team: {} } }), /belong to one project/); assert.throws(bad({ settings: { nonsense: 1 } }), /configuration/); assert.throws(bad({ extra: 1 }), /not valid/);
   const out = exportProfile(ctx, d, JSON.parse(read(root, '.devpilot/config.json')), 'mine'); assert.deepEqual(Object.keys(out.settings).filter((k) => ['project', 'sources', 'delivery'].includes(k)), []); normaliseConfig({ schema: 1, project: { name: 'x' }, ...out.settings });
+});
+
+test('a worker that has been silent too long is shown as having no recent activity, in the status and the dashboard data', async (t) => {
+  let clock = Date.parse('2026-03-02T09:00:00Z'); const { ctx } = makeProject(t, { now: () => clock }); start(ctx, [task('T1')]); for (const w of (await advance(ctx)).started) launch(ctx, w);
+  const one = () => overview(ctx).workers[0]; assert.equal(one().status, 'running');
+  clock += (ctx.config.concurrency.staleMinutes + 1) * 60_000; assert.equal(one().status, 'no recent activity');
+  assert.match(statusText(ctx, { plain: true }), /no recent activity/);
+});
+
+test('a prototype is shown as one, holds made-up data only and never counts as work', async (t) => {
+  const skill = fs.readFileSync(path.join(import.meta.dirname, '..', 'skills', 'prototype', 'SKILL.md'), 'utf8');
+  assert.match(skill, /Prototype with made-up data\. Nothing here is saved\./); assert.match(skill, /never part of the product, does not count as progress/); assert.match(skill, /\.devpilot\/docs\/prototype\/index\.html/); assert.match(skill, /ask for no password/);
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const { progress } = await import('../src/lib/report.mjs'); const before = progress(ctx);
+  write(root, '.devpilot/docs/prototype/index.html', '<p>Prototype with made-up data. Nothing here is saved.</p>');
+  const after = progress(ctx); assert.deepEqual([after.total, after.verified, after.percent], [before.total, before.verified, before.percent]); assert.deepEqual(Object.keys(ctx.state.items), ['T1']);
 });

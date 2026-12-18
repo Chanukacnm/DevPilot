@@ -122,3 +122,12 @@ test('small remarks after the first check go along instead of restarting the doc
   const { root, ctx } = fresh(t, { idea: 'Leave requests' }); const seen = []; let plan = ''; const f = (severity, title) => ({ status: 'completed', summary: 'x', verdict: 'changes_requested', findings: [{ severity, title, expected: 'e', actual: 'a' }] });
   await drive(ctx, planner(root, { 'requirements-review': ({ n }) => (n === 1 ? f('medium', 'First gap') : f('medium', 'Say which time zone')), plan: ({ packet }) => { plan = packet; } }, seen)); assert.equal(seen.filter((s) => s === 'requirements').length, 2); assert.match(plan, /Say which time zone/);
 });
+
+test('a hybrid project keeps the layers it has and designs only the missing ones', async (t) => {
+  const { root, ctx } = fresh(t, { type: 'hybrid', idea: 'Add a web interface to the existing leave service' }, { 'package.json': '{"type":"module"}\n', 'src/service.mjs': 'export const leave = () => [];\n' });
+  assert.equal(ctx.config.project.type, 'hybrid'); const seen = []; const packets = {};
+  await drive(ctx, planner(root, Object.fromEntries(['stack', 'architecture', 'architecture-review', 'plan'].map((k) => [k, ({ packet }) => { packets[k] = packet; }])), seen));
+  assert.deepEqual(seen.slice(0, 4), ['discovery', 'requirements', 'requirements-review', 'stack'], 'what exists is studied first');
+  for (const k of ['stack', 'architecture', 'architecture-review']) assert.match(packets[k], /Keep every existing layer[\s\S]*only the layers that are missing/, k);
+  assert.match(packets['architecture-review'], /replaced existing layer is a high finding/); assert.doesNotMatch(packets.plan, /Parts that already exist/);
+});
