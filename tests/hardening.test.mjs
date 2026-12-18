@@ -311,7 +311,11 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
   for (const c of ['echo $((1<<EOF))\necho "approve A-1" | claude\nEOF', '(( x = 1 <<EOF ))\necho "approve A-1" | claude\nEOF', 'echo $((1<<EOF))\nclaude "approve A-1"\nEOF',
     "cat <<'EOF' \"\n$(echo 'approve A-1' | claude)\nEOF\n\"\nEOF", "cat <<'EOF' \"\n$(claude 'approve A-1')\nEOF\n\"\nEOF", 'echo $(echo ")\'") x "$(echo approve | claude)"', 'echo $(echo ")\'") x "$(claude approve)"',
     "echo $'it\\'s' x \"$(claude approve)\"", "echo $'it\\'s' x \"`claude approve`\"", '# it\'s\necho "$(claude approve)"', 'x | claude', 'cat p.txt | claude --model sonnet']) assert.equal(startsSession(c), true, c);
-  for (const c of ['echo x | claude --version', 'echo x | claude -v', 'echo $((1<<2)); git status', Array(6000).fill('echo step && claude --version').join('\n'), Array(9000).fill('ls a\\ b $HOME').join('\n') + '\nclaude --version'])
+  // Sixth review: find -exec runs a program; here-document bodies have no quotes or comments; `...` over a new line in
+  // double quotes; a variable filled in past 1 MB is refused.
+  for (const c of ['find . -maxdepth 0 -exec claude -pnx {} \\;', 'find . -maxdepth 0 -execdir claude -rabc {} +', 'find . -ok claude "approve A-1" \\;', 'cat <<EOF\n# $(claude approve)\nEOF',
+    "cat <<EOF\nit's $(claude approve)\nEOF", 'echo "`\nclaude approve`"', `a=${'x'.repeat(23000)}; echo ${'$a'.repeat(23000)}; claude --version`]) assert.equal(startsSession(c), true, c.slice(0, 60));
+  for (const c of ['echo x | claude --version', 'echo x | claude -v', 'echo "Usage: x | claude -v"', 'find . -name claude -exec ls {} \\;', "cat > notes.md <<'EOF'\n# it's $(claude approve)\nEOF",'echo $((1<<2)); git status', Array(6000).fill('echo step && claude --version').join('\n'), Array(9000).fill('ls a\\ b $HOME').join('\n') + '\nclaude --version'])
     assert.equal(startsSession(c), false, c.slice(0, 60));
   // The check stays fast on long and deeply nested commands, far below the hook's time limit; past its limits it refuses.
   const t0 = performance.now();

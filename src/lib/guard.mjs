@@ -14,7 +14,8 @@ const words = (command) => [...String(command ?? '').matchAll(/([;|&()<>`\n]+)|(
   .map((m) => (m[1] ? { sep: m[1] } : { text: m[2].replace(/\$(?=["'])/g, '').replace(/"([^"]*)"|'([^']*)'/g, (x, a, b) => a ?? b).replace(/\^/g, '') }));
 /** Variables set in the same command (d=.dev; ... ${d}pilot) put in where they are used. Others stay as they are. */
 const expand = (command) => { const vars = {}; for (const m of String(command).matchAll(/(?:^|[\s;&|(])\$?(\w+)\s*=\s*("[^"]*"|'[^']*'|[^\s;&|)]*)/g)) vars[m[1].toLowerCase()] = m[2].replace(/^(["'])(.*)\1$/, '$2');
-  return Object.keys(vars).length ? String(command).replace(/\$\{(\w+)\}|\$(\w+)/g, (x, a, b) => vars[(a ?? b).toLowerCase()] ?? x) : String(command); };
+  let size = String(command).length; const grow = (x, v) => { size += v.length - x.length; if (size > 1048576) throw new RangeError('expansion too long'); return v; };
+  return Object.keys(vars).length ? String(command).replace(/\$\{(\w+)\}|\$(\w+)/g, (x, a, b) => { const v = vars[(a ?? b).toLowerCase()]; return v === undefined ? x : grow(x, v); }) : String(command); };
 /** Windows short names such as DEVPIL~1 stand for the long name. The part of the path that exists is looked up. */
 export function longName(p) {
   if (!win || !/~\d/.test(p)) return p;
@@ -34,7 +35,7 @@ const decoded = (flag, text) => (/^-e/i.test(flag) ? (() => { try { return Buffe
 // nesting or time, a command that names Claude Code counts as one.
 const FLAG = /^(?:-(?!-)(?=[cdhnprvw]*[pcr])[cdhnprvw]+|--(?:print|resume|continue|session-id|fork-session|bg|background))(?:=.*)?$/i;
 // Text piped into Claude Code, with no argument or with an option: echo x | claude, ... | claude --model m (as 0.2.2 read it).
-const PIPED = /\|\s*(?:[^\s;&|]*[\\/])?(?:claude(?:\.(?:exe|cmd|ps1|bat))?|claude-code)(?=\s*$|\s*[;&|)\n]|\s+-(?!-?(?:v|version|h|help)(?:\s|$|[;&|)])))/i;
+const PIPED = /\|\s*(?:[^\s;&|]*[\\/])?(?:claude(?:\.(?:exe|cmd|ps1|bat))?|claude-code)(?=\s*$|\s*[;&|)\n]|\s+-(?!-?(?:v|version|h|help)(?:\s|$|[;&|)"'])))/i;
 const NAME = /(?:^|[\s({=\\/$"'`@&])(?:claude(?:\.(?:exe|cmd|ps1|bat))?|claude-code(?:@[\w.^~-]+)?|claude-code[\\/]cli\.m?js|claude[\\/]versions[\\/][\w.-]+)(?=$|[\s"')}`])/i;
 // Subcommands of Claude Code (claude --help) that start no session and act on no other session, and flags that take no value before them.
 const NOT_SESSION = new Set(['-v', '--version', '-h', '--help', 'doctor', 'mcp', 'plugin', 'plugins', 'auth', 'auto-mode', 'setup-token', 'install', 'update', 'upgrade', 'import']);
@@ -78,8 +79,9 @@ function textSession(text) {
 /**
  * What runs inside $( ) and backticks, outermost only, and whether it stands where a command runs. As in the shell, they
  * count outside quotes and within double quotes, not within single quotes or when escaped. Without ticks, only $( ) counts.
+ * In a here-document body (body), quotes and # are plain letters outside $( ).
  */
-function inner(text, ticks = true) {
+function inner(text, ticks = true, body = false) {
   const s = String(text); const out = []; const stack = []; let open = 0; let st = -1; let tick = -1;
   const atCommand = (i) => { let p = i - 1; while (p >= 0 && /[\s"']/.test(s[p])) p--; return p < 0 || /[;&|\n({]/.test(s[p]); };
   // Contexts on the stack: '$' a substitution, '(' a parenthesis inside one, '"' double quotes. Outside them nothing nests.
@@ -90,6 +92,7 @@ function inner(text, ticks = true) {
     if (c === '$' && s[i + 1] === '(') { if (open++ === 0) st = i; stack.push('$'); i++; continue; }
     if (c === '`' && (ticks || open > 0)) { tick = i; continue; }
     if (top === '"') { if (c === '"') stack.pop(); continue; }
+    if (body && open === 0) continue;
     if (c === "'") { if (s[i - 1] === '$') { let k = i + 1; while (k < s.length && s[k] !== "'") k += s[k] === '\\' ? 2 : 1; i = k; } else { const e = s.indexOf("'", i + 1); i = e < 0 ? s.length : e; } continue; }
     if (c === '"') { stack.push('"'); continue; }
     if (c === '#' && (i === 0 || /[\s;&|(]/.test(s[i - 1]))) { const e = s.indexOf('\n', i); i = e < 0 ? s.length : e; continue; }
@@ -207,6 +210,10 @@ function runsSession(ws, budget, depth) {
       i++; while (i < ws.length && /^-/.test(ws[i])) { if (/^-[pilFJLRDbcEemOQSWwo]$/.test(ws[i])) i++; i++; }
       const rest = ws.slice(i + 1); return rest.length > 0 && (startsSession(rest.join(' '), budget, depth + 1) || runsSession(rest, budget, depth + 1));
     }
+    if (lw === 'find') { // find ... -exec program args ; runs the program for each file
+      for (let k = i + 1; k < ws.length; k++) { if (!/^-(?:exec|execdir|ok|okdir)$/i.test(ws[k])) continue; let e = k + 1; while (e < ws.length && !/^(?:\\?;|\+)$/.test(ws[e])) e++; if (runsSession(ws.slice(k + 1, e), budget, depth + 1)) return true; k = e; }
+      return false;
+    }
     if (lw === 'git') { // git rebase -x and git bisect run run a command
       const k = ws.findIndex((x, j) => j > i && /^(?:-x|--exec)(?:=|$)/.test(x)); if (k > 0 && startsSession(ws[k].includes('=') ? ws[k].replace(/^[^=]*=/, '') : ws[k + 1] ?? '', budget, depth + 1)) return true;
       const b = ws.findIndex((x, j) => j > i && x === 'bisect'); return b > 0 && ws[b + 1] === 'run' && runsSession(ws.slice(b + 2), budget, depth + 1);
@@ -250,17 +257,19 @@ function commands(text, bodies) {
 export function startsSession(command, budget = { n: 0, t0: performance.now() }, depth = 0) {
   if (depth > 6) return true;
   const raw = String(command ?? '').replace(/[\\`]\r?\n/g, ' '); const forms = [raw, raw.replace(/\\(.)/g, '$1')]; // lines continued with \ or `
-  try { forms.push(expand(raw)); } catch { /* the plain forms are still checked */ }
+  let long = false; try { forms.push(expand(raw)); } catch (x) { long = x instanceof RangeError; /* otherwise the plain forms are still checked */ }
+  // Bash runs `...` across a new line in double quotes; the form above joins PowerShell's continued lines.
+  const ticked = String(command ?? '').replace(/\\\r?\n/g, ' '); if (ticked !== raw) forms.push(ticked);
   for (const m of raw.matchAll(/(?:^|\s)-e\w*\s+["']?([A-Za-z0-9+/=]{8,})/gi)) forms.push(Buffer.from(m[1], 'base64').toString('utf16le'));
   // Without Claude Code's name in any form (quotes, carets and escapes taken out) there is nothing to find.
   if (!forms.some((f) => /claude/i.test(f.replace(/["'`^\\]/g, '')))) return false;
-  if (over(budget, depth) || raw.length > 262144) return true; // a command of more than 256 KB that names Claude Code is not read further
+  if (over(budget, depth) || raw.length > 262144 || long) return true; // more than 256 KB, or more than 1 MB with its variables filled in, is not read further
   return forms.some((f) => textSession(f) || textSession(f.replace(/["'`]/g, ''))) || forms.some((f, at) => {
     if (forms.indexOf(f) !== at) return false; // a form that is the same as an earlier one is read once
     // What runs inside $( ) and backticks is a command; so is what it prints, where it stands as a command: $(cat <<EOF ...).
     // Here-documents with a quoted delimiter are plain text; in others the shell runs $( ) and backticks too. In the form with
     // escapes taken out, a backtick was escaped (\`), which no shell runs; PowerShell does run "\$( )".
-    const { text, bodies } = heredocs(f); const subs = [...inner(text, at !== 1).map((x) => ({ ...x, text: bodies.restore(x.text) })), ...bodies.flatMap((b, n) => (bodies.quoted[n] ? [] : inner(b)))];
+    const { text, bodies } = heredocs(f); const subs = [...inner(text, at !== 1).map((x) => ({ ...x, text: bodies.restore(x.text) })), ...bodies.flatMap((b, n) => (bodies.quoted[n] ? [] : inner(b, true, true)))];
     for (const sub of subs) { if (sub.text.trim() && startsSession(sub.text, budget, depth + 1)) return true; const out = sub.command ? printed(sub.text) : null; if (out && startsSession(out, budget, depth + 1)) return true; } const list = commands(text, bodies); const found = list.map((c) => !c.input && runsSession(c.ws, budget, depth)); if (found.includes(true)) return true;
     // A shell that reads its commands from input (echo "claude x" | sh, bash <<< "..."): what is piped or given into it counts as a command.
     return found.some((r, at) => {
