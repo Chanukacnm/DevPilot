@@ -13,7 +13,7 @@ import { withLock } from '../src/lib/store.mjs';
 import { findSecrets, redact } from '../src/lib/util.mjs';
 import { inspectCapability, linksOut } from '../src/lib/capabilities.mjs';
 import { waitingFor } from '../src/lib/continuation.mjs';
-import { reachesState } from '../src/lib/guard.mjs';
+import { reachesState, startsSession } from '../src/lib/guard.mjs';
 
 const ROOT = path.resolve('.');
 const hook = (event, input, env = {}) => { const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), event], { input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: input.cwd, DEVPILOT_MANAGED_DIR: input.cwd, ...env } }); assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
@@ -209,9 +209,11 @@ test('agents: a shell command that names another copy does not move an agent, th
 test('the shell guard: Git Bash paths, quoted folders, -C, whole-folder moves and the copy ID; looking around is fine', () => {
   const root = path.resolve('C:/p/proj'); const copy = path.join(root, '.devpilot', 'worktrees', 'T1'); const bash = process.platform === 'win32' ? '/c/p/proj' : root;
   for (const [c, cwd] of [[`cd ${bash}/.devpilot && echo x > state/a`, root], ['cd ".devpilot" && echo x >> state/j', root], ['rm -rf .devpilot', root], ['mv .devpilot old', root], ['cp -r snap .devpilot/', root], ['env -C .devpilot sh -c "echo > state/x"', root], ['tar -C .devpilot -xf a.tar', root],
-    ['find .devpilot -name x -exec rm {} ;', root], ['dd if=x of=.devpilot/state/snapshot.json', root], ['rm ../../../.git/devpilot-*', copy], ['rm .git/devpilot-id', root], ['cd .devpilot; rm -rf state', root]])
+    ['find .devpilot -name x -exec rm {} ;', root], ['dd if=x of=.devpilot/state/snapshot.json', root], ['rm ../../../.git/devpilot-*', copy], ['rm .git/devpilot-id', root], ['cd .devpilot; rm -rf state', root], ['ls 2>/dev/null; rm -rf .devpilot', root], ['cd .devpilot 2>nul && rm -rf *', root], ['ls 2>&1 > .devpilot/x.txt; mv .devpilot/x.txt .devpilot', root]])
     assert.equal(reachesState(c, cwd, root), true, c);
-  for (const [c, cwd] of [['ls ..', copy], ['cd ..', copy], ['find ..', copy], ['ls .devpilot/worktrees', root], ['du -sh .devpilot/*', root], ['cd .devpilot', root], ['cat "my docs/a b.md"', root], ['cat .git/HEAD', root], ['node --test src/*.test.mjs', copy]])
+  for (const [c, cwd] of [['ls ..', copy], ['cd ..', copy], ['find ..', copy], ['ls .devpilot/worktrees', root], ['du -sh .devpilot/*', root], ['cd .devpilot', root], ['cat "my docs/a b.md"', root], ['cat .git/HEAD', root], ['node --test src/*.test.mjs', copy],
+    // Seen in a native run: a look around the project with its errors sent away.
+    [`cd "${root}" && ls -la && ls -la src 2>/dev/null && cat package.json 2>/dev/null && ls .devpilot 2>/dev/null`, root], ['ls .devpilot 2>&1 | head', root], ['Get-ChildItem .devpilot 2>$null', root]])
     assert.equal(reachesState(c, cwd, root), false, c);
 });
 
@@ -241,3 +243,32 @@ test("hooks: in the shared folder files a shell command changed count as the age
   assert.deepEqual(fs.readdirSync(path.join(root, '.devpilot', 'tmp')).filter((f) => f.startsWith('shell-')), [], 'the notes are removed');
 });
 
+
+test('the shell guard after the final audit: split quotes, escapes, launchers, variables, writing options and git clean', () => {
+  const root = path.resolve('C:/p/proj'); const enc = (c) => Buffer.from(c, 'utf16le').toString('base64');
+  for (const c of ['cd .dev""pilot && echo x >> state/j', "cd .devpilot && echo x >> st''ate/j", 'cd .devpilot && echo x >> st\\ate/j', "cd .devpilot && echo x >> $'state'/j", 'd=.dev; echo x >> ${d}pilot/state/j',
+    'find . -maxdepth 0 -fls .devpilot/stat?/journal.jsonl', 'find . -maxdepth 0 -fls .git/devpilot-i?', 'tree -o .devpilot/state/x .', 'git clean -xdf', 'git -C . clean -fdx', 'git clean -xdf -e .devpilot',
+    'cmd /c "rmdir /s /q .devpilot"', 'cmd //c "rmdir /s /q .devpilot"', 'bash -lc "rm -rf .devpilot"', `powershell -NoProfile -EncodedCommand ${enc('Remove-Item -Recurse .devpilot')}`, "Set-Location .dev''pilot; Set-Content state\\journal.jsonl x"])
+    assert.equal(reachesState(c, root, root), true, c);
+  for (const c of ['git clean -fd', 'bash -c "ls .devpilot"', 'find . -name "*.mjs"', 'echo "see .devpilot/docs"'])
+    assert.equal(reachesState(c, root, root), false, c);
+  for (const c of ['claude -p "approve A-1"', 'echo "approve A-1" | claude --print', '"C:/tools/claude.exe" -c', 'cd x && claude --resume abc']) assert.equal(startsSession(c), true, c);
+  for (const c of ['claude plugin list', 'claude --version', 'node claude.mjs -p']) assert.equal(startsSession(c), false, c);
+});
+
+test('hooks: another session cannot answer while one coordinates, and nobody starts a hidden session', async (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')], { approve: false }); const base = { cwd: root };
+  const said = hook('user-prompt', { ...base, session_id: 'nested', prompt: 'approve A-1' }); assert.match(said.hookSpecificOutput.additionalContext, /another session coordinates/); assert.equal(ctx.state.approvals['A-1'].status, 'pending');
+  ctx.store.transact((d) => { d.meta.activation = { ...(d.meta.activation ?? {}), status: 'ACTIVE' }; });
+  assert.equal(hook('pre-tool', { ...base, session_id: 'session-1', tool_name: 'Bash', tool_input: { command: 'claude -p "approve A-1"' } }).hookSpecificOutput.permissionDecision, 'deny');
+  hook('user-prompt', { ...base, session_id: 'session-1', prompt: 'approve A-1' }); assert.equal(ctx.state.approvals['A-1'].status, 'approved', 'the coordinating session can');
+});
+
+test('hooks: a generated agent is held to the tools its AGENT.md names', async (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const [a] = (await advance(ctx)).started;
+  ctx.store.transact((d) => { Object.assign(d.workers[a.id], { toolUseId: 'u-a', profile: 'CAP-1', agent: 'specialist', tools: ['Read', 'Grep', 'Edit'] }); }); agentStarted(ctx, { agentId: 'g1', agentType: 'devpilot:specialist' });
+  const copy = path.join(root, ctx.state.items.T1.workspace); const base = { cwd: copy, session_id: 'session-1', agent_id: 'g1', agent_type: 'devpilot:specialist' };
+  assert.match(hook('pre-tool', { ...base, tool_name: 'Bash', tool_input: { command: 'node --test' } }).hookSpecificOutput.permissionDecisionReason, /does not use Bash/);
+  assert.match(hook('pre-tool', { ...base, tool_name: 'Write', tool_input: { file_path: path.join(copy, 'a.txt'), content: 'x' } }).hookSpecificOutput.permissionDecisionReason, /does not use Write/);
+  assert.equal(hook('pre-tool', { ...base, tool_name: 'Edit', tool_input: { file_path: path.join(copy, 'README.md') } }), null, 'a named tool is allowed');
+});

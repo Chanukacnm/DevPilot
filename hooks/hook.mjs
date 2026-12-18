@@ -6,8 +6,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { clip, nowIso, redact, toPosix } from '../src/lib/util.mjs';
-import { continueSession, createContext, findRoot, foreignState, isCoordinator, releaseCoordinator } from '../src/lib/context.mjs';
-import { reachesState } from '../src/lib/guard.mjs';
+import { continueSession, createContext, findRoot, foreignState, isCoordinator, leaseHeld, releaseCoordinator } from '../src/lib/context.mjs';
+import { fullPath, reachesState, startsSession } from '../src/lib/guard.mjs';
 import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
 import { activate } from '../src/lib/activation.mjs';
 import { looksLikeAnswer, parseAnswer, resolveApproval, typed, unclear } from '../src/lib/approvals.mjs';
@@ -43,6 +43,8 @@ const FORGED = /\bhook\.mjs\b[^|;&\n]*\b(?:session-start|user-prompt|pre-tool|po
 function lateStart(ctx, e) {
   if (e.agent_id && active(ctx) && /^devpilot:/.test(String(e.agent_type ?? '')) && !Object.values(ctx.state.workers).some((x) => x.agentId === e.agent_id) && isCoordinator(ctx)) agentStarted(ctx, { agentId: e.agent_id, agentType: e.agent_type });
 }
+/** A generated agent declares its tools. MultiEdit and NotebookEdit count as Edit, PowerShell as Bash. Read, Grep and Glob are not checked here. */
+const outsideTools = (w, tool) => Array.isArray(w.tools) && w.tools.length > 0 && !w.tools.includes({ MultiEdit: 'Edit', NotebookEdit: 'Edit', PowerShell: 'Bash' }[tool] ?? tool);
 const last = (ctx, agent) => Object.values(ctx.state.workers).filter((x) => x.agentId === agent).at(-1) ?? null;
 const WITHDRAWN = (w) => `Your assignment ${w.id} is over (${w.status}${w.note ? `: ${clip(w.note, 200)}` : ''}). Its work may have been handed to another agent, so change nothing more. Stop and say so in one sentence.`;
 
@@ -88,6 +90,9 @@ const handlers = {
 
   'user-prompt'(ctx, e) {
     const text = typed(e.prompt); const a = parseAnswer(text);
+    // While a session coordinates the project, answers are taken only there. A session started from a command inside it
+    // (claude -p "approve ...") is another session and cannot answer for the user.
+    if (a && leaseHeld(ctx, ctx.state) && !isCoordinator(ctx) && !continueSession(ctx)) return context('UserPromptSubmit', `Not recorded: another session coordinates this project, so ${a.ids.join(', ')} can only be answered there.`);
     if (a) {
       const done = []; const bad = [];
       ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
@@ -102,13 +107,14 @@ const handlers = {
     lateStart(ctx, e);
     if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
       const file = input.file_path ?? input.notebook_path; if (!file) return;
-      const rel = toPosix(path.relative(ctx.root, path.resolve(e.cwd ?? ctx.root, file)));
+      const rel = toPosix(path.relative(fullPath(ctx.root), fullPath(path.resolve(e.cwd ?? ctx.root, file))));
       if (STATE.test(`/${rel}`) && !/^\.devpilot\/(worktrees\/|config\.json$)/i.test(rel)) return deny('DevPilot Flow keeps its records here and changes them only itself. Use the "devpilot" command.');
       const w = agent ? settleAgent(ctx, agent, path.resolve(e.cwd ?? ctx.root, file)) ?? last(ctx, agent) : null;
       if ((!w || w.untracked) && /^devpilot:/.test(String(e.agent_type ?? '')) && active(ctx)) return deny('This agent has no current assignment of DevPilot Flow, so it changes nothing. Stop and say so in one sentence.');
       if (!w || w.untracked) return;
       if (w.status !== 'running') return deny(WITHDRAWN(w));
       if (w.role === 'reviewer') return deny('A reviewer does not change files. Report a finding instead.');
+      if (outsideTools(w, tool)) return deny(`Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
       const item = ctx.state.items[w.item];
       // An agent that has not yet shown which ticket it holds may hold another of the same type, so no folder is named.
       const twin = !w.bound && Object.values(ctx.state.workers).some((x) => x.id !== w.id && x.agent === w.agent && x.toolUseId && ['reserved', 'running'].includes(x.status));
@@ -126,12 +132,14 @@ const handlers = {
       if (!r.allow) deny(r.reason);
       return;
     }
+    if (['Bash', 'PowerShell'].includes(tool) && active(ctx) && startsSession(input.command)) return deny('Starting another Claude Code session from a command is not allowed while DevPilot Flow runs: nobody would coordinate it, and it could answer approvals that only the user gives. Do the work in this session.');
     if (['Bash', 'PowerShell'].includes(tool) && (forged(input.command) || reachesState(input.command, e.cwd, ctx.root))) return deny('Saved state and hooks of DevPilot Flow are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
     if (['Bash', 'PowerShell'].includes(tool) && agent) {
       // Where the agent works, or its packet, shows its ticket. A command that names another copy proves nothing.
       const c = String(input.command ?? ''); let w = e.cwd ? settleAgent(ctx, agent, path.resolve(e.cwd)) : null; if (!w?.bound) w = settleAgent(ctx, agent, c, { packetOnly: true }) ?? w; w = w ?? last(ctx, agent); const ours = /^devpilot:/.test(String(e.agent_type ?? ''));
       if ((!w || w.untracked) && !(ours && active(ctx))) return;
       if (w && !w.untracked && w.status !== 'running') return deny(WITHDRAWN(w));
+      if (w && !w.untracked && outsideTools(w, tool)) return deny(`Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
       if (GIT_CHANGE.test(c)) return deny('DevPilot Flow makes commits and pushes itself after verification. Leave your changes in the working folder.');
       if (/\bdevpilot\b(?!\s+(capability\s+run|status|show|help))/.test(c.replace(/\.devpilot|devpilot-/g, ''))) return deny('Only the coordinator runs this command. Report your result in your final message.');
       if (w && !w.untracked && sharedItem(ctx, w)) { try { shellBefore(ctx, `${agent}-${e.tool_use_id ?? ''}`); } catch { /* without a note the command's files count as the user's */ } }
@@ -194,6 +202,8 @@ try {
   if (root && handlers[event]) { const ctx = createContext(root, { session: e.session_id }); ctx.store.lockWaitMs = WAIT[event] ?? 8_000; if (ctx.store.exists) {
     // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
     if (!foreignState(ctx)) handlers[event](ctx, e);
+    // The copy ID of an active project is gone or changed: an agent of the plugin changes nothing until "devpilot doctor" has looked.
+    else if (event === 'pre-tool' && ctx.state.meta.copy && ctx.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny('The saved state of DevPilot Flow does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
     else if (event === 'session-start') out({ systemMessage: 'DevPilot Flow: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
   } }
 } catch (err) {

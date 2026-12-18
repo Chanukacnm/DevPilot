@@ -44,6 +44,9 @@ const DEMOS = {
     console.log('\nB. An existing project');
     const { root, ctx } = makeProject(life, { files: { 'src/money.mjs': 'export const round = (x) => Math.round(x * 100) / 100;\n', 'tests/money.test.mjs': "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { round } from '../src/money.mjs';\ntest('round', () => assert.equal(round(1.005 * 2), 2.01));\n" } }); const before = git(root, 'rev-parse', 'HEAD');
     start(ctx, [task('T1'), task('T2')]); await drive(ctx); const s = summary(ctx); assert.equal(git(root, 'diff', '--name-only', before, 'HEAD', '--', 'src/money.mjs', 'src/base.mjs', 'tests/money.test.mjs'), ''); assert.equal(s.verified, 2);
+    // Both builders started before either finished: they worked at the same time.
+    const builds = ctx.store.readJournal(0).entries.filter((e) => /^worker\.(?:started|finished)$/.test(e.type) && /builder/.test(e.summary ?? '')); const done = builds.findIndex((e) => e.type === 'worker.finished');
+    assert.ok(builds.slice(0, done).filter((e) => e.type === 'worker.started').length >= 2, 'both builders ran at the same time');
     say('Both tasks were built at the same time in separate working copies'); say('The existing code is unchanged'); say(`Checks run: ${s.checks.executed}. Reused because nothing they depend on changed: ${s.checks.reused}. Not needed: ${s.checks.avoided}`); return s;
   },
   async C() {

@@ -215,6 +215,8 @@ const MARK = '<!-- made by DevPilot Flow -->';
 function publish(ctx, cap, from) {
   if (!ctx.config.capabilities.publish) return; const name = `devpilot-${cap.slug}`;
   const to = cap.type === 'agent' ? path.join(ctx.root, '.claude', 'agents', `${name}.md`) : path.join(ctx.root, '.claude', 'skills', name, 'SKILL.md');
+  // A link on the way (.claude, its skills folder or the target) could lead out of the project: then nothing is placed.
+  for (let p = to; path.relative(ctx.root, p) && !path.relative(ctx.root, p).startsWith('..'); p = path.dirname(p)) { try { if (fs.lstatSync(p).isSymbolicLink()) return; } catch { /* not there yet */ } }
   if (fs.existsSync(to) && !fs.readFileSync(to, 'utf8').includes(MARK)) return;
   const ex = path.resolve(ctx.root, ctx.git.text(['rev-parse', '--git-path', 'info/exclude'])); const now = fs.existsSync(ex) ? fs.readFileSync(ex, 'utf8') : '';
   for (const l of ['/.claude/skills/devpilot-*/', '/.claude/agents/devpilot-*.md']) if (!now.split(/\r?\n/).includes(l)) fs.appendFileSync(ex, `${l}\n`);
@@ -286,7 +288,9 @@ export function matchCapabilities(ctx, d, emit, item, role) {
   out.sort((a, b) => b.score - a.score);
   const skills = out.filter((x) => x.c.type === 'skill').slice(0, 3).map((x) => ({ id: x.c.id, name: x.c.name, file: path.join(x.dir, 'SKILL.md') }));
   const a = role === 'builder' ? out.find((x) => x.c.type === 'agent' && x.score >= 2) : null;
-  return { skills, agent: a ? { id: a.c.id, name: a.c.name, file: path.join(a.dir, 'AGENT.md') } : null };
+  // The tools its AGENT.md declares: the hook holds the specialist to them.
+  const tools = (file) => { try { return (frontMatter(fs.readFileSync(file, 'utf8'))?.tools ?? '').split(',').map((x) => x.trim()).filter((x) => AGENT_TOOLS.has(x)); } catch { return []; } };
+  return { skills, agent: a ? { id: a.c.id, name: a.c.name, file: path.join(a.dir, 'AGENT.md'), tools: tools(path.join(a.dir, 'AGENT.md')) } : null };
 }
 
 /** What happened when capabilities were used. Repeated failure leads to a better version, or back to the last good one. */

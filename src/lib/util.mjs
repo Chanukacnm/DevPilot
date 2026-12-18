@@ -112,7 +112,7 @@ export function globsOverlap(a, b) {
 
 const NAME = '(?<![A-Za-z0-9])[A-Za-z0-9_.-]{0,40}?(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|account[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|connection[_-]?string|credential)s?(?:[_-][A-Za-z0-9_-]{0,30})?';
 const SECRET_PATTERNS = [
-  ['private key', /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g],
+  ['private key', /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)/g],
   ['cloud access key', /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g],
   ['source-host token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{20,})\b/g],
   ['API key', /\bsk-[A-Za-z0-9_-]{20,}\b|\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}\b|\bAIza[A-Za-z0-9_-]{35}|\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g],
@@ -124,10 +124,16 @@ const SECRET_PATTERNS = [
   ['access token', /<(?<tag>[\w-]*(?:token|secret|password|api[_-]?key))>\s*(?<value>(?=[^<\s]*[0-9])(?=[^<\s]*[A-Za-z])[^<\s]{16,})\s*<\/\k<tag>>/gi],
   ['bearer token', /\bBearer\s+(?<value>(?=[A-Za-z0-9._~+/-]*[0-9])(?=[A-Za-z0-9._~+/-]*[A-Za-z])[A-Za-z0-9._~+/-]{20,}=*)/g],
   ['chat token', /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/g],
+  ['chat webhook', /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]{16,}/g],
+  ['storage or bus key', /[?&]sig=(?<value>[A-Za-z0-9%+/=]{30,})/g],
+  ['password in a connection string', /(?:^|[;"'\s])(?:Password|Pwd)\s*=\s*(?<value>[^;"'\s]{6,})(?=;|["'\s]|$)/gim],
+  ['basic credentials', /\bAuthorization["']?\s*[:=]\s*["']?Basic\s+(?<value>[A-Za-z0-9+/]{12,}={0,2})/gi],
   ['signed token', /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
   ['credentials in a URL', /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@'"]+:[^\s/@'"]{3,}@/gi],
   ['assigned secret', new RegExp(`${NAME}["'\`]?\\s*(?::=|=>|[:=])\\s*["'\`](?<value>[^"'\`\\s]{8,})["'\`]`, 'gi')],
   // Without quotes, as in .env and YAML files: only a whole line counts, and the value has to look like one.
+  // A YAML block value on the next line: "token: >-" or "password: |".
+  ['assigned secret', new RegExp(`^([ \\t]*)(?:${NAME}|[\\w-]*token)[ \\t]*:[ \\t]*[>|][-+]?[ \\t]*\\r?\\n\\1[ \\t]+(?<value>(?=[^\\s]*[0-9])(?=[^\\s]*[A-Za-z])[^\\s]{12,})[ \\t]*$`, 'gim')],
   ['assigned secret', new RegExp(`^[ \\t]*(?:export[ \\t]+|-[ \\t]+)?${NAME}[ \\t]*[:=][ \\t]*(?<value>(?=[^\\s]*[0-9])(?=[^\\s]*[A-Za-z])[A-Za-z0-9+/_=.~!@#$%^&*-]{12,})[ \\t]*$`, 'gim')],
 ];
 /** The value itself is a stand-in, not a secret that happens to contain such a word. */

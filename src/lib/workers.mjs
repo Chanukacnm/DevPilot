@@ -82,7 +82,7 @@ export function reserve(ctx, d, emit, { role, item = null, stage = null, agent, 
   };
   d.workers[w.id] = w;
   const fit = matchCapabilities(ctx, d, emit, item, role); w.capabilities = fit.skills.map((s) => s.id);
-  if (fit.agent) Object.assign(w, { profile: fit.agent.id, agent: 'specialist', capabilities: [...w.capabilities, fit.agent.id] });
+  if (fit.agent) Object.assign(w, { profile: fit.agent.id, agent: 'specialist', capabilities: [...w.capabilities, fit.agent.id], tools: fit.agent.tools });
   Object.assign(w, writePacket(scoped({ ...ctx, state: d }, item), d, w, { item, scope, fit }));
   emit('worker.reserved', { item: item?.id, summary: `${w.id}: ${agent} for ${item?.id ?? stage}${cycle ? `, review ${cycle}` : ''}` });
   return w;

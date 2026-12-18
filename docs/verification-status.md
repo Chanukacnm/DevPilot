@@ -19,13 +19,14 @@ Environment of the native runs: Windows 10, Node.js 22.21.1, Git 2.40, Claude Co
 | Start from an idea: requirements, plan, plan review, one approval | Native runtime verified | A short idea became a plan, an independent plan review and a single approval request. |
 | Work on an existing project | Native runtime verified | The native runs added to an existing repository and left its code unchanged. Larger code bases are tested only. |
 | Agents by role (planner, reviewers, builders) | Native runtime verified | The plugin's own agent types ran and returned results that the engine accepted. |
-| Several agents at once in separate working copies | Tested | The native runs had two tasks. Their concurrent run was not checked separately. |
+| Several agents at once in separate working copies | Native runtime verified | Builders and reviewers of two tasks ran side by side. Tasks that change the same file ran one after the other, as they should. Four at once was not reached natively. |
 | Five independent reviews for each task | Native runtime verified | Each task had five recorded reviews before its commit. |
 | Reviews that look only at what changed | Tested | Shorter review packets are measured in the benchmarks. |
 | Change-aware test selection and reuse of results | Native runtime verified | Checks ran, and those the change could not affect were skipped. Precision on large projects is measured, not proven. |
 | Verified local commits, one for each task | Native runtime verified | Each task became one commit after its checks and reviews passed. |
-| Work goes on without typing "continue" | Native runtime verified | The native runs needed no manual "continue" within a session. Continuing after `/clear`, compaction or a restart is tested only. |
-| Recovery after an interruption, conflicts between tasks | Tested | Demonstration E and the tests cover them. Not run natively. |
+| Work goes on without typing "continue" | Native runtime verified | The native runs needed no manual "continue". Continuing after `/clear` or compaction is tested only. |
+| Recovery after a crash | Native runtime verified | A session was killed while two reviewers ran. The next session found them lost, started their reviews again and finished both tasks with the saved state intact. |
+| Conflicts between tasks | Tested | Demonstration E and the tests cover them. Not run natively. |
 | Approvals typed by the user, refused when they come from an agent | Tested | The native runs used typed approvals. Approval dialogs were not run natively. |
 | Protection of saved state and hooks (file tools and shell commands) | Tested | The hooks ran in the native sessions. Attempts to bypass them were tested only. |
 | Generated skills, agents and scripts (capabilities) | Tested | Demonstration C and the tests make, review, test, activate and reuse one. No capability was generated in a native run. |

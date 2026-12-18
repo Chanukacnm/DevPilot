@@ -1,7 +1,7 @@
 # Claude Code capabilities the plugin relies on
 
 Checked on 18 Dec 2026 against the official documentation at [code.claude.com/docs](https://code.claude.com/docs/en/plugins/manifest-reference.md).
-Nothing here has been confirmed by running the plugin yet. Each item that the design depends on needs a runtime test.
+What has since been seen in real Claude Code sessions, and what is tested only, is listed in [verification-status.md](verification-status.md).
 
 ## Runtimes on the development machine
 

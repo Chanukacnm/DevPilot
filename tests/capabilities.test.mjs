@@ -47,12 +47,17 @@ test('an existing skill is used instead of making a second one', async (t) => {
 
 test('an agent can ask for missing expertise, and the new agent gets a real task', async (t) => {
   const { ctx } = makeProject(t, { settings: settings() }); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'], title: 'Make the tables accessible', objective: 'Screen readers announce table headers and focus order is logical' }), task('T3', { dependsOn: ['T1'] })]); let profile = '';
-  await drive(ctx, { builder(a) {
+  // T2 waits until the new agent is active, so that it is certain to be offered.
+  ctx.store.transact((d) => { d.items.T2.hold = { kind: 'deferred', reason: 'test', at: new Date().toISOString() }; });
+  const agents = { builder(a) {
     if (a.item.space === 'capabilities') { const s = a.d.capabilities[a.item.capability].slug; write(a.dir, `${s}/AGENT.md`, `---\nname: ${s}\ndescription: Builds accessible tables and forms\ntools: Read, Grep, Glob, Edit, Write, Bash\ncategories: frontend\ntechnologies: HTML\n---\n\n## Purpose\n\nAccessible tables.\n\n## When to stop and escalate\n\nWhen the design contradicts the rules.\n`); write(a.dir, `${s}/${s}.test.mjs`, "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\ntest('complete', () => assert.match(fs.readFileSync(new URL('./AGENT.md', import.meta.url), 'utf8'), /When to stop/));\n"); return { status: 'completed', summary: 'made' }; }
     const r = defaults.builder(a); if (a.item.id === 'T1') r.capabilities = [{ kind: 'agent', name: 'Accessibility specialist', purpose: 'Build accessible tables with screen readers, table headers and focus order', reason: 'No agent knows the accessibility rules for tables', expectedUses: ['T2'], technologies: ['HTML'] }];
     if (a.item.id === 'T2') { profile = `${a.w.agent} ${fs.readFileSync(path.join(ctx.root, a.w.packet), 'utf8')}`; } return r;
-  } }, { until: null });
-  const c = cap(ctx); assert.equal(c.type, 'agent'); assert.equal(c.status, 'ACTIVE', JSON.stringify(c.versions)); assert.equal(ctx.state.items.T2.delivery, 'committed'); if (!profile.startsWith('specialist')) t.diagnostic('T2 started before the agent was ready'); else assert.match(profile, /Your specialization/);
+  } };
+  await drive(ctx, agents, { until: (c) => Object.values(c.state.capabilities).some((x) => x.status === 'ACTIVE') });
+  ctx.store.transact((d) => { d.items.T2.hold = null; }); await drive(ctx, agents);
+  const c = cap(ctx); assert.equal(c.type, 'agent'); assert.equal(c.status, 'ACTIVE', JSON.stringify(c.versions)); assert.equal(ctx.state.items.T2.delivery, 'committed');
+  assert.match(profile, /^specialist /, 'T2 was built by the new agent'); assert.match(profile, /Your specialization/);
 });
 
 test('requests without a real use, from capability tasks or beyond the limits are refused', (t) => {

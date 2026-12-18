@@ -14,6 +14,7 @@ import path from 'node:path';
 import { asArray, fail, hashOf, insideRoot, nowIso, readJson, uniq, writeJson } from './util.mjs';
 import { requestApproval } from './approvals.mjs';
 import { unpublishAll } from './capabilities.mjs';
+import { managedPlaces } from './registry.mjs';
 
 export const OPERATIONS = ['agents', 'edits', 'commits', 'push', 'pull-requests'];
 const SELF = /^devpilot(?:-flow)?@/;
@@ -23,9 +24,8 @@ const CONTROL_EVENTS = ['Stop', 'SessionStart', 'UserPromptSubmit', 'SubagentSto
 
 export function claudeDirs(root, env = process.env) {
   const config = env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : path.join(os.homedir(), '.claude');
-  const managedRoot = env.DEVPILOT_MANAGED_DIR ?? (process.platform === 'win32' ? path.join(env.ProgramFiles ?? 'C:\\Program Files', 'ClaudeCode') : process.platform === 'darwin' ? '/Library/Application Support/ClaudeCode' : '/etc/claude-code');
-  const drop = path.join(managedRoot, 'managed-settings.d');
-  let extra = []; try { extra = fs.readdirSync(drop).filter((f) => f.endsWith('.json')).sort().map((f) => path.join(drop, f)); } catch { /* none */ }
+  // Every place an organization can put managed settings (on Windows also ProgramData), each with its drop-in folder.
+  const managed = managedPlaces(env).flatMap((m) => { const drop = path.join(m, 'managed-settings.d'); let extra = []; try { extra = fs.readdirSync(drop).filter((f) => f.endsWith('.json')).sort().map((f) => path.join(drop, f)); } catch { /* none */ } return [path.join(m, 'managed-settings.json'), ...extra]; });
   return {
     config,
     layers: [ // lowest first
@@ -33,7 +33,7 @@ export function claudeDirs(root, env = process.env) {
       { scope: 'project', file: path.join(root, '.claude', 'settings.json') },
       { scope: 'local', file: path.join(root, '.claude', 'settings.local.json') },
       { scope: 'managed', file: path.join(config, 'remote-settings.json') },
-      ...[path.join(managedRoot, 'managed-settings.json'), ...extra].map((file) => ({ scope: 'managed', file })),
+      ...managed.map((file) => ({ scope: 'managed', file })),
     ],
   };
 }
