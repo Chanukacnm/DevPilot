@@ -27,6 +27,9 @@ Environment of the native runs: Windows 10, Node.js 22.21.1, Git 2.40, Claude Co
 | Work goes on without typing "continue" | Native runtime verified | The native runs needed no manual "continue". Continuing after `/clear` or compaction is tested only. |
 | Recovery after a crash | Native runtime verified | A session was killed while two reviewers ran. The next session found them lost, started their reviews again and finished both tasks with the saved state intact. |
 | Conflicts between tasks | Tested | Demonstration E and the tests cover them. Not run natively. |
+| Blockers with risks and owner, decisions with consequences, superseded findings | Tested | Demonstration F raises a blocker and releases it with a decision. Not run natively. |
+| Later phases: live integration, user acceptance, release readiness, production | Tested | Gates of these kinds are tested; they never hold back implementation. No real acceptance or release was run. |
+| Operating modes beside other plugins (standalone, exclusive, coexistence, restricted) | Tested | Demonstration E and the activation tests use made-up plugin configurations. Coexistence was also seen natively (see below). |
 | Approvals typed by the user, refused when they come from an agent | Tested | The native runs used typed approvals. Approval dialogs were not run natively. |
 | Protection of saved state and hooks (file tools and shell commands) | Tested | The hooks ran in the native sessions. Attempts to bypass them were tested only. |
 | Generated skills, agents and scripts (capabilities) | Tested | Demonstration C and the tests make, review, test, activate and reuse one. No capability was generated in a native run. |
@@ -39,7 +42,7 @@ Environment of the native runs: Windows 10, Node.js 22.21.1, Git 2.40, Claude Co
 | Organization-managed settings and instruction precedence | Tested | Managed folders are simulated by a test folder. |
 | Installation, update and rollback | Native runtime verified | Installed with `claude plugin` from the release package, updated to a newer version and rolled back. After installation a new session loaded the plugin and `devpilot doctor` found no problems. |
 | Desktop and chat notices | Tested | |
-| Team coordination through shared claims | Tested | |
+| Team coordination through shared claims, workstream skills and handoffs | Tested | Two developers on one test remote. Not run with two real people or two real machines. |
 | Token counts | Not verified | Claude Code does not report token use to plugins. Sizes and counts are reported instead. |
 | macOS and Linux | Not verified | The same code runs there, but nothing was tested on them. |
 | Git submodules and Git LFS | Not verified | |

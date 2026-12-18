@@ -1,10 +1,42 @@
 # Changes
 
+## 0.2.0
+
+Corrections and additions from the final acceptance audit:
+
+- Shell guard: quotes split inside a word, escapes, `$'…'`, variables set in the same command, `cmd /c`, `sh -c`, `powershell -Command` and `-EncodedCommand`, short 8.3 names and trailing dots are followed. `git clean -x` is refused. Starting another Claude Code session with `-p`, `--resume` or `--continue` is refused while the plugin is active. An agent cannot change `.devpilot/config.json`.
+- Approvals: only the session that coordinates the project can answer them.
+- Generated agents are held to the tools their AGENT.md names. Managed settings folders of the system are read for the activation check.
+- Secrets: PGP private keys, Slack webhooks, SAS signatures, passwords in connection strings, `Authorization: Basic` and tokens in YAML blocks are found.
+- Tasks that use each other are committed together or not at all: one waits while the other is not verified.
+- The branch check also compares the output of checks that name no tests, such as a linter.
+- In the shared folder, a commit refused by a hook of the project leaves what you had staged as it was. A shell command of one agent no longer takes files another running agent edited or its task names, an edit's path is the name on disk, and very large files are compared by size and time.
+- A fixer that reports that it is blocked raises a blocker with its reason; the finding is not taken as disputed.
+- A task about speed or concurrency gets the performance reviewer in its concurrency review.
+- Sensitive areas by default also include `authz` and `openapi/` folders. `SECURITY.md` is part of the package.
+- Later phases: a plan can give a task `live-integration`, `uat` and `release` gates besides `qa` and `production`. They never hold back the work; `uat` and `release` are cleared only by your approval. `devpilot show` lists every phase of a task in order.
+- `docs/commands.md` says where the commands that have no chat command of their own are.
+- Teams: `team.skills` names the workstreams a developer takes, and `devpilot team handoff T7 ben` offers a task to one developer.
+- Demonstrations: demo D waits for the approval of pull request 1, demo E shows the four operating modes, and the new demo F shows a blocker, a decision, pause and resume, status, the dashboard and the final report.
+- Findings: a later review can replace a finding with a new one (`supersedes`). The old one becomes superseded, names its replacement and is no longer counted as open; the metrics and the report count it separately.
+- Blockers: each one names its risks and who has to act (user, coordinator, a named agent role or an outside party). One that nobody touched for `blockers.staleHours` is shown as stale in `devpilot blockers`, the status and the report, and you are told. `devpilot blocker analyse` records an analysis and changes nothing else.
+- Decisions: each one names its risks, what each option leads to and who may decide, keeps a reference to the typed answer, and shows the state of every task it affects.
+- Evidence: each test result names the acceptance criteria and the findings it was for.
+- Status and dashboard show the objective, the last checkpoint with its reason, tasks being fixed and being tested, verified commits, invalidated test evidence and pending regression checks.
+- Release readiness is reported apart from progress, as five conditions: tasks verified, open blockers, failing checks, open high or critical findings and delivery.
+- How every figure is counted is described in [docs/progress.md](docs/progress.md).
+- What the work waits for is kept as wake-up records in the state, with what is awaited, since when and what ends it. The engine updates them as it runs, the status and the briefing at a session start show them, and a restart reads them back. State saved by an earlier version loads unchanged.
+- The final report names tasks that still wait for a later phase.
+- The packed package.json names only the demo script, because tests and repository checks are not in the package.
+- State lock: a lock left by a process that ended is taken over by one waiting process at a time, and a lock that a living process holds is never removed, so no change is lost and the journal stays whole.
+- `doctor --restore-snapshot` refuses while the journal is whole and says there is nothing to restore.
+- Background process: it counts as running while its process exists, even when a long Git call holds up its heartbeat, and one that was replaced ends itself.
+- Coordinator lease: a session whose Claude Code process runs, or whose agents are working, keeps the lease; another session takes over only when you choose it.
+- Planning stages respect the worker limit, external workers and the team's share included.
+
 ## 0.1.0
 
 First version: planning from an idea or existing code, one approval, parallel agents in separate working copies, five-cycle reviews, change-aware tests, verified commits, pull requests for GitHub and Azure DevOps, continuation without prompts, recovery, own skills and agents, team coordination and a local dashboard.
-
-## Unreleased
 
 Corrections from the first independent review:
 
@@ -63,35 +95,3 @@ Corrections from the fifth independent review:
 - A task waits for another one only until the files it uses are committed, and only for tasks that do the work, not for a task that was split up. Commit work held by a restriction no longer keeps the next step waiting.
 - Python: a module of the project anywhere is a reason for doubt unless the name is a declared package or part of the standard library; `pythonpath` over several lines in an ini file is followed. `npm run` in a template string over several lines and YAML comments at the start of a line are read correctly.
 - Sensitive areas by default also include names such as `auth-utils`, `user_auth`, `AuthService`, `authorisation`, `schemas/` and `user.schema.ts`, and a `spec` folder is no longer taken for tests.
-
-Corrections from the final acceptance audit:
-
-- Shell guard: quotes split inside a word, escapes, `$'…'`, variables set in the same command, `cmd /c`, `sh -c`, `powershell -Command` and `-EncodedCommand`, short 8.3 names and trailing dots are followed. `git clean -x` is refused. Starting another Claude Code session with `-p`, `--resume` or `--continue` is refused while the plugin is active. An agent cannot change `.devpilot/config.json`.
-- Approvals: only the session that coordinates the project can answer them.
-- Generated agents are held to the tools their AGENT.md names. Managed settings folders of the system are read for the activation check.
-- Secrets: PGP private keys, Slack webhooks, SAS signatures, passwords in connection strings, `Authorization: Basic` and tokens in YAML blocks are found.
-- Tasks that use each other are committed together or not at all: one waits while the other is not verified.
-- The branch check also compares the output of checks that name no tests, such as a linter.
-- In the shared folder, a commit refused by a hook of the project leaves what you had staged as it was. A shell command of one agent no longer takes files another running agent edited or its task names, an edit's path is the name on disk, and very large files are compared by size and time.
-- A fixer that reports that it is blocked raises a blocker with its reason; the finding is not taken as disputed.
-- A task about speed or concurrency gets the performance reviewer in its concurrency review.
-- Sensitive areas by default also include `authz` and `openapi/` folders. `SECURITY.md` is part of the package.
-- Later phases: a plan can give a task `live-integration`, `uat` and `release` gates besides `qa` and `production`. They never hold back the work; `uat` and `release` are cleared only by your approval. `devpilot show` lists every phase of a task in order.
-- `docs/commands.md` says where the commands that have no chat command of their own are.
-- Teams: `team.skills` names the workstreams a developer takes, and `devpilot team handoff T7 ben` offers a task to one developer.
-- Demonstrations: demo D waits for the approval of pull request 1, demo E shows the four operating modes, and the new demo F shows a blocker, a decision, pause and resume, status, the dashboard and the final report.
-- Findings: a later review can replace a finding with a new one (`supersedes`). The old one becomes superseded, names its replacement and is no longer counted as open; the metrics and the report count it separately.
-- Blockers: each one names its risks and who has to act (user, coordinator, a named agent role or an outside party). One that nobody touched for `blockers.staleHours` is shown as stale in `devpilot blockers`, the status and the report, and you are told. `devpilot blocker analyse` records an analysis and changes nothing else.
-- Decisions: each one names its risks, what each option leads to and who may decide, keeps a reference to the typed answer, and shows the state of every task it affects.
-- Evidence: each test result names the acceptance criteria and the findings it was for.
-- Status and dashboard show the objective, the last checkpoint with its reason, tasks being fixed and being tested, verified commits, invalidated test evidence and pending regression checks.
-- Release readiness is reported apart from progress, as five conditions: tasks verified, open blockers, failing checks, open high or critical findings and delivery.
-- How every figure is counted is described in [docs/progress.md](docs/progress.md).
-- What the work waits for is kept as wake-up records in the state, with what is awaited, since when and what ends it. The engine updates them as it runs, the status and the briefing at a session start show them, and a restart reads them back. State saved by an earlier version loads unchanged.
-- The final report names tasks that still wait for a later phase.
-- The packed package.json names only the demo script, because tests and repository checks are not in the package.
-- State lock: a lock left by a process that ended is taken over by one waiting process at a time, and a lock that a living process holds is never removed, so no change is lost and the journal stays whole.
-- `doctor --restore-snapshot` refuses while the journal is whole and says there is nothing to restore.
-- Background process: it counts as running while its process exists, even when a long Git call holds up its heartbeat, and one that was replaced ends itself.
-- Coordinator lease: a session whose Claude Code process runs, or whose agents are working, keeps the lease; another session takes over only when you choose it.
-- Planning stages respect the worker limit, external workers and the team's share included.
