@@ -119,7 +119,7 @@ export function classify(ctx, d, emit, entries) {
       if (!asked && a >= 0 && b >= 0 && a !== b) {
         const [win, lose] = a < b ? [r, o] : [o, r]; lose.overriddenBy = win.id;
         emit('registry.resolved', { summary: `${win.id} (${PRECEDENCE[Math.min(a, b)]}) takes precedence over ${lose.id} (${PRECEDENCE[Math.max(a, b)]})` });
-      } else if (!asked) addDecision(ctx, d, emit, { question: `${r.id} and ${o.id} contradict each other. Which one applies?`, context: `${r.id}: ${clip(r.text, 400)}\n${o.id}: ${clip(o.text, 400)}`, options: [r.id, o.id], recommended: o.prohibits && !r.prohibits ? o.id : r.id, reason: clip(e.note ?? 'The stricter or more specific statement is the safer choice', 300), items: affectedItems(d, [r.id, o.id]), source: 'registry' });
+      } else if (!asked) addDecision(ctx, d, emit, { question: `${r.id} and ${o.id} contradict each other. Which one applies?`, context: `${r.id}: ${clip(r.text, 400)}\n${o.id}: ${clip(o.text, 400)}`, options: [r.id, o.id], recommended: o.prohibits && !r.prohibits ? o.id : r.id, reason: clip(e.note ?? 'The stricter or more specific statement is the safer choice', 300), items: affectedItems(d, [r.id, o.id]), source: 'registry', consequences: [`${o.id} is set aside for the affected tasks`, `${r.id} is set aside for the affected tasks`], risks: ['Work already built on the statement that is set aside has to change'] });
     }
     if (e.note) r.note = clip(e.note, 500);
     r.confirmed = true; n++;

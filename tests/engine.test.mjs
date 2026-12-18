@@ -277,3 +277,41 @@ test('sensitive areas include common spellings of authentication and schema file
   const files = ['src/auth-utils.ts', 'src/user_auth.py', 'src/AuthService.ts', 'src/authorisation.js', 'api/schemas/user.json', 'src/user.schema.ts', 'src/UserSchema.ts', 'api/spec/auth/login.ts'];
   assert.deepEqual(sensitiveFiles(ctx, [...files, 'src/author.ts', 'src/oauth-test.md', 'tests/auth/login.test.ts']), files);
 });
+
+test('a later review can replace a finding: it is superseded, names its replacement and counts nowhere as open', async (t) => {
+  const { metrics, finalReport } = await import('../src/lib/report.mjs'); const { verificationProblems } = await import('../src/lib/review.mjs');
+  const replace = (extra) => (a) => { const r = defaults.reviewer(a); if (a.w.cycle === 1) { r.verdict = 'changes_requested'; r.acceptance[0].result = 'PARTIAL'; r.findings = [finding({ severity: 'critical' })]; } if (a.w.cycle === 2) { r.verdict = 'changes_requested'; r.verified = r.verified.filter((v) => v.finding !== 'F-1'); r.findings = [finding({ title: 'The value comes from the wrong field', supersedes: ['F-1'], ...extra })]; } return r; };
+  let n = 0; const fixer = (a) => { write(a.dir, 'src/t1.mjs', `export const t1 = () => 't1'; // fix ${++n}\n`); return defaults.fixer(a); };
+  const { ctx } = makeProject(t); start(ctx, [task('T1')]); let packet = '';
+  await drive(ctx, { reviewer(a) { if (a.w.cycle === 2) packet = read(ctx.root, a.w.packet); return replace({})(a); }, fixer });
+  const d = ctx.state; const old = d.findings['F-1']; const now = d.findings['F-2'];
+  assert.equal(old.status, 'SUPERSEDED'); assert.equal(old.supersededBy, 'F-2'); assert.deepEqual(now.supersedes, ['F-1']); assert.equal(now.status, 'VERIFIED');
+  assert.deepEqual(old.history.map((h) => h.status), ['OPEN', 'FIXED', 'SUPERSEDED']); assert.deepEqual(reviewsOf(d, d.items.T1)[1].superseded, ['F-1']);
+  assert.match(packet, /"supersedes"/); assert.equal(d.items.T1.delivery, 'committed', JSON.stringify(Object.values(d.blockers)));
+  const m = metrics(ctx); assert.equal(m.findings.superseded, 1); assert.equal(m.findings.open, 0); assert.equal(m.findings.verified, 1);
+  assert.deepEqual(verificationProblems(ctx, d, d.items.T1).filter((p) => ['OPEN_FINDINGS', 'UNCHECKED_FIXES'].includes(p.code)), []);
+  assert.ok(!notices(ctx).some((x) => x.key === 'finding:F-1'), 'a replaced finding is not told as open');
+  assert.match(finalReport(ctx), /1 replaced by later findings/);
+  // A replacement must be about a finding of the task that is still being worked on, and must block what the old one blocked.
+  const bad = async (extra, why) => { const p = makeProject(t); start(p.ctx, [task('T1')]); await assert.rejects(drive(p.ctx, { reviewer: replace(extra), fixer }), why); };
+  await bad({ supersedes: ['F-9'] }, /F-9 is not a finding of T1/);
+  await bad({ severity: 'low' }, /must block it too/);
+});
+
+test('each evidence record names the acceptance criteria and the findings it was for', async (t) => {
+  const { finalReport } = await import('../src/lib/report.mjs');
+  const { ctx } = makeProject(t); start(ctx, [task('T1', { acceptance: ['returns its name', 'is tested'] })]);
+  await drive(ctx, {
+    builder(a) { const r = defaults.builder(a); write(a.dir, 'src/t1.mjs', "export const t1 = () => 'wrong';\n"); return r; },
+    fixer(a) { write(a.dir, 'src/t1.mjs', "export const t1 = () => 't1';\n"); return defaults.fixer(a); },
+  });
+  const d = ctx.state; const f = Object.values(d.findings).find((x) => x.key === 'test:tests/t1.test.mjs'); assert.ok(f);
+  const runs = Object.values(d.evidence).filter((e) => e.unit === 'tests/t1.test.mjs' && e.item === 'T1');
+  const failed = runs.find((e) => e.status === 'FAILED'); const passed = runs.find((e) => e.status === 'PASSED');
+  assert.deepEqual(failed.acceptance, ['AC-1', 'AC-2']); assert.deepEqual(failed.findings, [f.id], 'the failure is linked to the finding it opened');
+  assert.ok(passed.findings.includes(f.id), 'the passing run is linked to the finding it closed');
+  assert.match(finalReport(ctx), new RegExp(`for T1 AC-1, AC-2, findings ${f.id}`));
+  // Records of earlier versions have neither field and still read.
+  ctx.store.transact((x) => { for (const e of Object.values(x.evidence)) { delete e.acceptance; delete e.findings; } });
+  assert.match(finalReport(ctx), /## Tests/);
+});

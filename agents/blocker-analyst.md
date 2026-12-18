@@ -12,5 +12,7 @@ Answer in this form:
 - Type: technical, decision, access, outside system or security
 - Recommendation: one way forward and why it is the best
 - Alternative: the next best one
-- Who: whether the coordinator can do it within the approved scope or the user has to
+- Risks: what goes wrong while it stays open, and what each way forward risks
+- Who: exactly one of user, coordinator, agent:<role> (a named agent role) or external:<who> (an outside party)
+- Still needed: whether the blocker still holds, or is stale and can be closed
 - How to check that it is solved

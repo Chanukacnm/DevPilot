@@ -186,6 +186,18 @@ export async function execute(unit, dir) {
 }
 
 /**
+ * The findings a run of this check can settle: a failure of the check itself, findings that ask for it as a required test,
+ * and fixes of the task that wait for their check. Linked in the evidence record, so each result says what it was for.
+ */
+export function relatedFindings(d, item, unit) {
+  if (!item) return [];
+  const named = (f) => (f.tests ?? []).some((t) => t === unit.id || (unit.file && t === unit.file));
+  return Object.values(d.findings).filter((f) => f.item === item.id && (f.key === `test:${unit.id}` || named(f) || f.status === 'FIXED')).map((f) => f.id);
+}
+/** Acceptance criteria and findings of an evidence record. Records of earlier versions have none. */
+export const evidenceLinks = (e) => ({ acceptance: e.acceptance ?? [], findings: e.findings ?? [] });
+
+/**
  * Make the selected checks hold: reuse what is valid, run the rest. Two processes never run the same check on the same
  * content at once: the second waits for the first result. Returns one row per check.
  */
@@ -212,7 +224,7 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
     fs.mkdirSync(path.join(ctx.root, '.devpilot', 'evidence'), { recursive: true });
     fs.writeFileSync(path.join(ctx.root, log), `$ ${s.unit.command.join(' ')}\n${r.output}\n[exit ${r.exitCode}${r.note ? `: ${r.note}` : ''}]\n`);
     d.evidence[id] = {
-      id, n, unit: s.unit.id, kind: s.unit.kind, item: item?.id ?? null, cycle: item?.cycle ?? null, purpose, phase: purpose === 'delivery' ? 'delivery suite' : failedBefore ? 'corrected or repeated run' : 'first run', reason: s.reason, command: s.unit.command.join(' '),
+      id, n, unit: s.unit.id, kind: s.unit.kind, item: item?.id ?? null, cycle: item?.cycle ?? null, purpose, acceptance: (d.items[item?.id]?.acceptance ?? []).map((a) => a.id), findings: relatedFindings(d, item, s.unit), phase: purpose === 'delivery' ? 'delivery suite' : failedBefore ? 'corrected or repeated run' : 'first run', reason: s.reason, command: s.unit.command.join(' '),
       commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, environment: environmentOf(ctx.config, s.unit), status: r.status, state: r.status === 'CHANGED' ? 'REQUIRES_RETEST' : r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
     };
     for (const e of Object.values(d.evidence)) if (e.unit === s.unit.id && e.n < n && e.validity === 'valid' && e.fingerprint !== s.fingerprint) Object.assign(e, { validity: 'superseded by newer content', state: 'INVALIDATED' });

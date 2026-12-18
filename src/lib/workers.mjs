@@ -458,8 +458,10 @@ export function recordTests(ctx, itemId, selection, results) {
       b.files = theirs; return { next: 'blocked' };
     }
     const mine = findingsOf(d, item).filter((f) => f.source === 'test');
-    for (const f of mine) if (!problems.some((p) => p.key === f.key) && f.status !== 'VERIFIED') setFinding(ctx, f, 'VERIFIED', 'The check passes now');
-    for (const p of problems) { const f = mine.find((x) => x.key === p.key); if (f) { setFinding(ctx, f, f.status === 'OPEN' ? 'OPEN' : 'REOPENED', p.actual); f.evidence = p.evidence; f.title = p.title; } else addFinding(ctx, d, emit, item, { ...p, source: 'test', category: 'tests' }); }
+    // The finding of a check is made or closed after its run was recorded, so the run is linked to it here.
+    const link = (f) => { const r = results.find((x) => `test:${x.unit}` === f.key); const e = r && d.evidence[r.evidence]; if (e?.item === item.id) e.findings = uniq([...(e.findings ?? []), f.id]); };
+    for (const f of mine) if (!problems.some((p) => p.key === f.key) && f.status !== 'VERIFIED') { setFinding(ctx, f, 'VERIFIED', 'The check passes now'); link(f); }
+    for (const p of problems) { let f = mine.find((x) => x.key === p.key); if (f) { setFinding(ctx, f, f.status === 'OPEN' ? 'OPEN' : 'REOPENED', p.actual); f.evidence = p.evidence; f.title = p.title; } else f = addFinding(ctx, d, emit, item, { ...p, source: 'test', category: 'tests' }); link(f); }
     item.testing = { at, selected: selection.selected.length, total: selection.total, executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length, avoided: selection.total - selection.selected.length, selectionMs: selection.selectionMs, results: results.map((r) => ({ unit: r.unit, status: r.status, evidence: r.evidence, why: r.why ?? r.reason })) };
     const t = d.meta.testTotals ?? { executed: 0, reused: 0, avoided: 0, ms: 0 };
     d.meta.testTotals = { executed: t.executed + item.testing.executed, reused: t.reused + item.testing.reused, avoided: t.avoided + item.testing.avoided, ms: t.ms + results.reduce((s, r) => s + (r.durationMs ?? 0), 0) };

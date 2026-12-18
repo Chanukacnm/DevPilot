@@ -79,6 +79,43 @@
           },
           "sensitive": {
             "type": "boolean"
+          },
+          "risks": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            }
+          },
+          "consequences": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "option": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 400
+                },
+                "consequence": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1000
+                }
+              },
+              "required": [
+                "option",
+                "consequence"
+              ]
+            },
+            "description": "What each option leads to"
+          },
+          "authority": {
+            "type": "string",
+            "maxLength": 120,
+            "description": "Who may decide: the user, or a role or party whose approval is mandatory"
           }
         },
         "required": [

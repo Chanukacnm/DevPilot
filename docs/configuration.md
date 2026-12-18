@@ -30,6 +30,7 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `capabilities.enabled` * | on | Make skills, agents and scripts for repeated work |
 | `capabilities.threshold` * | 2 | Repetitions before that happens |
 | `team.*` | off | See below |
+| `blockers.staleHours` | 24 | An open blocker nobody touched for this long is shown as stale |
 | `dashboard.port` | 4680 | Another free port is used when it is taken |
 | `identity.termsFile` | | A file outside the repository with names that must never be committed |
 

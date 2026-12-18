@@ -2,7 +2,7 @@
 // state, and each is given once per channel. Channels: a line in Claude Code, and a desktop notice when turned on.
 import { spawn } from 'node:child_process';
 import { clip, nowIso, redact } from './util.mjs';
-import { openBlockers } from './blockers.mjs';
+import { isStale, openBlockers, suggestedOwner, touchedAt } from './blockers.mjs';
 import { progress } from './report.mjs';
 
 export function notices(ctx, d = ctx.state) {
@@ -10,6 +10,8 @@ export function notices(ctx, d = ctx.state) {
   for (const a of Object.values(d.approvals)) if (a.status === 'pending') add(`approval:${a.id}`, `${a.kind === 'decision' ? 'A decision is needed' : 'Your approval is needed'}: ${a.title}. Answer with "approve ${a.id}" or "reject ${a.id}"`);
   for (const a of Object.values(d.approvals)) if (a.problem) add(`problem:${a.id}`, `${a.id} was approved but not applied: ${a.problem}`);
   for (const b of openBlockers(d)) if (!b.decision) add(`blocker:${b.id}`, `${b.id}${b.item ? ` (${b.item})` : ''}: ${b.title}`);
+  // Told again each time a blocker goes quiet, because nothing else would bring it back to anybody's attention.
+  for (const b of openBlockers(d)) if (isStale(ctx, b)) add(`stale:${b.id}:${touchedAt(b)}`, `${b.id} is stale: nothing happened since ${touchedAt(b).slice(0, 16).replace('T', ' ')}. Who has to act: ${suggestedOwner(b)}`);
   // Critical findings, and high ones about security, are told at once.
   for (const f of Object.values(d.findings)) if ((f.severity === 'critical' || (f.severity === 'high' && /security|secret|auth|permission|injection|privacy/i.test(`${f.category ?? ''} ${f.dimension ?? ''} ${f.title}`))) && ['OPEN', 'REOPENED'].includes(f.status)) add(`finding:${f.id}`, `${f.severity === 'critical' ? 'Critical' : 'High security'} finding in ${f.item}: ${f.title}`);
   for (const i of Object.values(d.items)) if (i.leftOut?.length) add(`left:${i.id}:${i.leftOut.length}`, `${i.id} leaves out ${i.leftOut.slice(0, 3).join(', ')}: changed while it ran, but not by its agent. Commit it yourself if it belongs to the change`);
