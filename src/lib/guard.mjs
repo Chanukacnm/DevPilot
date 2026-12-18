@@ -33,6 +33,8 @@ const decoded = (flag, text) => (/^-e/i.test(flag) ? (() => { try { return Buffe
 // for one of the subcommands below. Both take time in proportion to the length of the command; past a limit of work,
 // nesting or time, a command that names Claude Code counts as one.
 const FLAG = /^(?:-(?!-)(?=[cdhnprvw]*[pcr])[cdhnprvw]+|--(?:print|resume|continue|session-id|fork-session|bg|background))(?:=.*)?$/i;
+// Text piped into Claude Code, with no argument or with an option: echo x | claude, ... | claude --model m (as 0.2.2 read it).
+const PIPED = /\|\s*(?:[^\s;&|]*[\\/])?(?:claude(?:\.(?:exe|cmd|ps1|bat))?|claude-code)(?=\s*$|\s*[;&|)\n]|\s+-(?!-?(?:v|version|h|help)(?:\s|$|[;&|)])))/i;
 const NAME = /(?:^|[\s({=\\/$"'`@&])(?:claude(?:\.(?:exe|cmd|ps1|bat))?|claude-code(?:@[\w.^~-]+)?|claude-code[\\/]cli\.m?js|claude[\\/]versions[\\/][\w.-]+)(?=$|[\s"')}`])/i;
 // Subcommands of Claude Code (claude --help) that start no session and act on no other session, and flags that take no value before them.
 const NOT_SESSION = new Set(['-v', '--version', '-h', '--help', 'doctor', 'mcp', 'plugin', 'plugins', 'auth', 'auto-mode', 'setup-token', 'install', 'update', 'upgrade', 'import']);
@@ -61,6 +63,7 @@ const sessionArgs = (args) => {
 };
 /** The first session flag after Claude Code's name, in one part of a command (between ; & | and new lines). */
 function textSession(text) {
+  if (PIPED.test(text)) return true;
   for (const part of text.split(/[;&|\n]+/)) {
     let rest = part;
     for (;;) { // after -- the words belong to another program, which may be Claude Code again
@@ -77,18 +80,25 @@ function textSession(text) {
  * count outside quotes and within double quotes, not within single quotes or when escaped. Without ticks, only $( ) counts.
  */
 function inner(text, ticks = true) {
-  const s = String(text); const out = []; let d = 0; let st = 0; let q = null; let tick = -1;
+  const s = String(text); const out = []; const stack = []; let open = 0; let st = -1; let tick = -1;
   const atCommand = (i) => { let p = i - 1; while (p >= 0 && /[\s"']/.test(s[p])) p--; return p < 0 || /[;&|\n({]/.test(s[p]); };
+  // Contexts on the stack: '$' a substitution, '(' a parenthesis inside one, '"' double quotes. Outside them nothing nests.
   for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if (d > 0) { if (c === '(') d++; else if (c === ')' && --d === 0) out.push({ text: s.slice(st + 2, i), command: atCommand(st) }); continue; }
-    if (q === "'") { if (c === "'") q = null; continue; }
+    const c = s[i]; const top = stack[stack.length - 1];
     if (c === '\\') { i++; continue; }
-    if (tick >= 0) { if (c === '`') { out.push({ text: s.slice(tick + 1, i), command: atCommand(tick) }); tick = -1; } continue; }
-    if (c === "'" && q === null) q = "'"; else if (c === '"') q = q === '"' ? null : '"'; else if (c === '$' && s[i + 1] === '(') { d = 1; st = i; i++; } else if (c === '`' && ticks) tick = i;
+    if (tick >= 0) { if (c === '`') { if (open === 0) out.push({ text: s.slice(tick + 1, i), command: atCommand(tick) }); tick = -1; } continue; }
+    if (c === '$' && s[i + 1] === '(') { if (open++ === 0) st = i; stack.push('$'); i++; continue; }
+    if (c === '`' && (ticks || open > 0)) { tick = i; continue; }
+    if (top === '"') { if (c === '"') stack.pop(); continue; }
+    if (c === "'") { if (s[i - 1] === '$') { let k = i + 1; while (k < s.length && s[k] !== "'") k += s[k] === '\\' ? 2 : 1; i = k; } else { const e = s.indexOf("'", i + 1); i = e < 0 ? s.length : e; } continue; }
+    if (c === '"') { stack.push('"'); continue; }
+    if (c === '#' && (i === 0 || /[\s;&|(]/.test(s[i - 1]))) { const e = s.indexOf('\n', i); i = e < 0 ? s.length : e; continue; }
+    if (open === 0) continue;
+    if (c === '(') stack.push('(');
+    else if (c === ')') { if (stack.pop() === '$' && --open === 0) out.push({ text: s.slice(st + 2, i), command: atCommand(st) }); }
   }
-  if (d > 0) out.push({ text: s.slice(st + 2), command: atCommand(st) });
-  if (tick >= 0) out.push({ text: s.slice(tick + 1), command: atCommand(tick) });
+  if (open > 0) out.push({ text: s.slice(st + 2), command: atCommand(st) });
+  if (tick >= 0 && open === 0) out.push({ text: s.slice(tick + 1), command: atCommand(tick) });
   return out;
 }
 /** What a command substitution prints, when it only prints text: cat of a here-document, echo, printf. */
@@ -106,6 +116,13 @@ function heredocs(text) {
   // Each line's start, by its text (and by its text without leading tabs, for <<-), built once: finding an end line is quick.
   const lines = () => { if (index) return index; index = [new Map(), new Map()]; for (let p = 0; ;) { const e = s.indexOf('\n', p); const line = s.slice(p, e < 0 ? s.length : e).replace(/[ \t]+$/, '');
     for (const [k, key] of [[0, line], [1, line.replace(/^\t+/, '')]]) { if (!index[k].has(key)) index[k].set(key, []); index[k].get(key).push(p); } if (e < 0) break; p = e + 1; } return index; };
+  // Where the command line from k ends: the first new line outside quotes (a quoted argument can span lines; the body
+  // starts after it). Remembered, so that several << on one line are read once.
+  let seen = [-1, -1, -1]; const lineEnd = (k) => {
+    if (k >= seen[0] && k <= seen[1]) return seen[2]; let q2 = null; let p = k;
+    for (; p < s.length; p++) { const c = s[p]; if (q2) { if (c === q2) q2 = null; else if (c === '\\' && q2 === '"') p++; continue; } if (c === '\\') { p++; continue; } if (c === "'" || c === '"') q2 = c; else if (c === '\n') break; else if (c === '#' && /[\s;&|(]/.test(s[p - 1])) { const e = s.indexOf('\n', p); p = e < 0 ? s.length : e; break; } }
+    seen = p >= s.length ? [k, s.length, -1] : [k, p, p]; return seen[2];
+  };
   const after = (list, at) => { let lo = 0; let hi = list.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (list[mid] > at) hi = mid; else lo = mid + 1; } return list[lo]; };
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
@@ -113,13 +130,17 @@ function heredocs(text) {
     if (c === "'" || c === '"') { q = c; continue; }
     if (c === '\\') { i++; continue; }
     if (c === '#' && (i === 0 || /[\s;&|(]/.test(s[i - 1]))) { const nl = s.indexOf('\n', i); if (nl < 0) break; i = nl; continue; }
+    if (c === '(' && s[i + 1] === '(') { // arithmetic: its << is a shift; without its end nothing more is taken out
+      let d = 0; let k = i; for (; k < s.length; k++) { if (s[k] === '(') d++; else if (s[k] === ')' && --d === 0) break; }
+      if (k >= s.length) break; i = k; continue;
+    }
     if (c !== '<' || s[i + 1] !== '<' || s[i + 2] === '<' || s[i - 1] === '<') continue;
     let k = i + 2; const dash = s[k] === '-'; if (dash) k++; while (s[k] === ' ' || s[k] === '\t') k++;
     let delim = ''; const quoted = /["'\\]/.test(s.slice(k, s.slice(k).search(/[\s;&|<>()]|$/) + k));
     while (k < s.length && !/[\s;&|<>()]/.test(s[k])) {
       if (s[k] === "'" || s[k] === '"') { const e = s.indexOf(s[k], k + 1); if (e < 0) { k = s.length; break; } delim += s.slice(k + 1, e); k = e + 1; } else if (s[k] === '\\') { delim += s[k + 1] ?? ''; k += 2; } else delim += s[k++];
     }
-    const nl = s.indexOf('\n', k); if (!/^[A-Za-z_][\w-]*$/.test(delim) || nl < 0) { i += 1; continue; }
+    const nl = lineEnd(k); if (!/^[A-Za-z_][\w-]*$/.test(delim) || nl < 0) { i += 1; continue; }
     const start = after(lines()[dash ? 1 : 0].get(delim) ?? [], nl); if (start === undefined) { i += 1; continue; }
     const e = s.indexOf('\n', start); const end = e < 0 ? s.length : e;
     bodies.push(s.slice(nl + 1, start - 1)); quotes.push(quoted); spans.push([s.slice(k, nl + 1), s.slice(i, end)]); out += `${s.slice(from, i)}<<< \u0000${bodies.length - 1}${s.slice(k, nl + 1)}`;
@@ -235,6 +256,7 @@ export function startsSession(command, budget = { n: 0, t0: performance.now() },
   if (!forms.some((f) => /claude/i.test(f.replace(/["'`^\\]/g, '')))) return false;
   if (over(budget, depth) || raw.length > 262144) return true; // a command of more than 256 KB that names Claude Code is not read further
   return forms.some((f) => textSession(f) || textSession(f.replace(/["'`]/g, ''))) || forms.some((f, at) => {
+    if (forms.indexOf(f) !== at) return false; // a form that is the same as an earlier one is read once
     // What runs inside $( ) and backticks is a command; so is what it prints, where it stands as a command: $(cat <<EOF ...).
     // Here-documents with a quoted delimiter are plain text; in others the shell runs $( ) and backticks too. In the form with
     // escapes taken out, a backtick was escaped (\`), which no shell runs; PowerShell does run "\$( )".

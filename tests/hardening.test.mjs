@@ -306,6 +306,13 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
     "cat > README.md <<'EOF'\nInstall `claude` first\nEOF", "git commit -m 'Use `claude` in docs'", 'git commit -m "Mention \\`claude\\` in docs"', "echo 'x $(claude) y'"]) assert.equal(startsSession(c), false, c);
   for (const c of ['echo "`claude`"', 'x=`claude`', 'cat <<EOF\n`claude`\nEOF', 'cat <<EOF\n$(claude)\nEOF', 'git commit -m "Use `claude` in docs"', 'git commit -m "$(cat <<EOF\n`claude`\nEOF\n)"',
     'echo "\\$(claude \'approve A-1\')"', 'powershell -c "echo \\$(claude x)"']) assert.equal(startsSession(c), true, c);
+  // Fifth review: a << in arithmetic is no here-document; a body starts after the line on which its command ends; quotes
+  // inside $( ) and $'...' strings; text piped into Claude Code, anywhere in the text, as 0.2.2 read it.
+  for (const c of ['echo $((1<<EOF))\necho "approve A-1" | claude\nEOF', '(( x = 1 <<EOF ))\necho "approve A-1" | claude\nEOF', 'echo $((1<<EOF))\nclaude "approve A-1"\nEOF',
+    "cat <<'EOF' \"\n$(echo 'approve A-1' | claude)\nEOF\n\"\nEOF", "cat <<'EOF' \"\n$(claude 'approve A-1')\nEOF\n\"\nEOF", 'echo $(echo ")\'") x "$(echo approve | claude)"', 'echo $(echo ")\'") x "$(claude approve)"',
+    "echo $'it\\'s' x \"$(claude approve)\"", "echo $'it\\'s' x \"`claude approve`\"", '# it\'s\necho "$(claude approve)"', 'x | claude', 'cat p.txt | claude --model sonnet']) assert.equal(startsSession(c), true, c);
+  for (const c of ['echo x | claude --version', 'echo x | claude -v', 'echo $((1<<2)); git status', Array(6000).fill('echo step && claude --version').join('\n'), Array(9000).fill('ls a\\ b $HOME').join('\n') + '\nclaude --version'])
+    assert.equal(startsSession(c), false, c.slice(0, 60));
   // The check stays fast on long and deeply nested commands, far below the hook's time limit; past its limits it refuses.
   const t0 = performance.now();
   for (const c of ['sh -c '.repeat(300) + 'x; claude -p hi', 'saps '.repeat(2000) + 'claude', `echo ${'a '.repeat(50000)}| claude plugin list`, `echo ${'claude '.repeat(3000)}| bash`, `echo claude -${'p'.repeat(100000)}x; claude "approve A-1"`, `echo ${'claude '.repeat(30000)}; claude "approve A-1"`, `echo ${'$('.repeat(50000)}x; claude "approve A-1"`, `echo ${'$(echo '.repeat(12000)}x${')'.repeat(12000)}; claude "approve A-1"`, `echo claude\n${'cat <<A'.repeat(12000)}\nclaude "approve A-1"`,
