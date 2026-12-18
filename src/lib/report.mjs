@@ -2,7 +2,7 @@
 // hidden: blocked tasks stay in the total, and deferred tasks are always listed separately.
 import { approvalCheck } from './approvals.mjs';
 import { leaves } from './plan.mjs';
-import { heldBy, rows } from './lifecycle.mjs';
+import { heldBy, phases, rows } from './lifecycle.mjs';
 import { UNCHECKED, findingsOf, isBlocking } from './review.mjs';
 import { ACTIVE, capacity } from './workers.mjs';
 import { blockerView, decisionView, openBlockers } from './blockers.mjs';
@@ -146,6 +146,9 @@ export function statusText(ctx, { p = null, plain = false } = {}) {
   return out.filter(Boolean).join('\n');
 }
 
+/** Phases after the commit that a task still waits for: quality assurance, a live test, acceptance by people, release readiness, production. */
+const laterPhases = (d) => leaves(d.items).flatMap((i) => { const w = phases(i).filter((p) => p.status === 'waiting').map((p) => p.phase); return w.length ? [`${i.id} waits for ${w.join(', ')}`] : []; });
+
 export function finalReport(ctx, d = ctx.state) {
   const p = progress(ctx, d); const m = metrics(ctx, d); const r = releaseReadiness(ctx, d, p); const cov = coverage(d); const work = projectWork(leaves(d.items)); const ev = Object.values(d.evidence); const last = new Map(); for (const e of ev) last.set(e.unit, e);
   const L = (a) => (a.length ? a.map((x) => `- ${x}`).join('\n') : '- None');
@@ -186,7 +189,7 @@ ${L([...last.values()].map((e) => `${e.unit}: ${e.status.toLowerCase()}${e.count
 
 ## Still open
 
-${L([...openBlockers(d).map((b) => blockerView(ctx, b)).map((b) => `${b.id}${b.stale ? ' (stale)' : ''}: ${b.title}. Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`), ...Object.values(d.findings).filter((f) => f.status === 'ACCEPTED_RISK').map((f) => `${f.id} (${f.item}) left open as accepted risk, approved in ${f.acceptedIn}: ${f.title}`), ...cov.rows.filter((r) => r.state === 'uncovered').map((r) => `${r.id} has no task: ${d.meta.notPlanned?.[r.id] ?? r.text.slice(0, 160)}`), ...p.gatedForProduction.map((x) => `${x} needs approval before it is used in production`), ...work.flatMap((i) => (i.gates ?? []).filter((g) => g.status !== 'cleared' && ['qa'].includes(g.kind)).map((g) => `${i.id}: ${g.title}`))])}
+${L([...laterPhases(d), ...openBlockers(d).map((b) => blockerView(ctx, b)).map((b) => `${b.id}${b.stale ? ' (stale)' : ''}: ${b.title}. Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`), ...Object.values(d.findings).filter((f) => f.status === 'ACCEPTED_RISK').map((f) => `${f.id} (${f.item}) left open as accepted risk, approved in ${f.acceptedIn}: ${f.title}`), ...cov.rows.filter((r) => r.state === 'uncovered').map((r) => `${r.id} has no task: ${d.meta.notPlanned?.[r.id] ?? r.text.slice(0, 160)}`), ...p.gatedForProduction.map((x) => `${x} needs approval before it is used in production`), ...work.flatMap((i) => (i.gates ?? []).filter((g) => g.status !== 'cleared' && ['qa'].includes(g.kind)).map((g) => `${i.id}: ${g.title}`))])}
 
 ## How it ran
 

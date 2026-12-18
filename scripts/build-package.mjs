@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { Git } from '../src/lib/git.mjs';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..'); const git = new Git(root); const sha = (b) => createHash('sha256').update(b).digest('hex');
-const PACKED = /^(?:\.claude-plugin|agents|bin|docs|examples|hooks|schemas|skills|src)\/|^(?:package\.json|README\.md|CHANGELOG\.md|SECURITY\.md|LICENSE)$/;
+export const PACKED = /^(?:\.claude-plugin|agents|bin|docs|examples|hooks|schemas|skills|src)\/|^(?:package\.json|README\.md|CHANGELOG\.md|SECURITY\.md|LICENSE)$/;
 
 const CRC = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
 const crc32 = (b) => { let c = 0xffffffff; for (const x of b) c = CRC[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
@@ -32,12 +32,19 @@ export function unzip(buf) {
   return out;
 }
 
+/** The tests and repository checks are not packed, so the packed package.json keeps only the scripts that work there. */
+export function packed(name, data) {
+  if (name !== 'package.json') return data;
+  const p = JSON.parse(data.toString('utf8')); p.scripts = Object.fromEntries(Object.entries(p.scripts ?? {}).filter(([k]) => k === 'demo'));
+  return Buffer.from(`${JSON.stringify(p, null, 2)}\n`);
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const open = git.dirty(); if (open.length && !process.argv.includes('--allow-changes')) { console.error(`Commit first. ${open.length} file(s) are not committed: ${open.slice(0, 5).map((d) => d.file).join(', ')}`); process.exit(1); }
   const check = spawnSync(process.execPath, [path.join(root, 'scripts/check.mjs')], { encoding: 'utf8' }); process.stdout.write(check.stdout); if (check.status !== 0) process.exit(1); // null: it was stopped or never started
   const { version } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')); const commit = git.head();
   const rows = git.zlist(['ls-tree', '-r', '-z', commit]).map((r) => { const t = r.indexOf('\t'); return { name: r.slice(t + 1), mode: r.startsWith('100755') ? 0o755 : 0o644 }; }).filter((f) => PACKED.test(f.name));
-  const files = rows.map((f) => ({ ...f, data: git.run(['show', `${commit}:${f.name}`], { raw: true }).out })).sort((a, b) => (a.name < b.name ? -1 : 1));
+  const files = rows.map((f) => ({ ...f, data: packed(f.name, git.run(['show', `${commit}:${f.name}`], { raw: true }).out) })).sort((a, b) => (a.name < b.name ? -1 : 1));
   const manifest = { name: 'devpilot-flow', version, commit, files: Object.fromEntries(files.map((f) => [f.name, sha(f.data)])) }; files.push({ name: 'MANIFEST.json', mode: 0o644, data: Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`) });
   const out = zip(files); for (const f of unzip(out)) if (f.name !== 'MANIFEST.json' && sha(f.data) !== manifest.files[f.name]) throw new Error(`${f.name} was not packed correctly`);
   const dist = path.join(root, 'dist'); fs.mkdirSync(dist, { recursive: true }); const name = `devpilot-flow-${version}.zip`; fs.writeFileSync(path.join(dist, name), out); fs.writeFileSync(path.join(dist, `${name}.sha256`), `${sha(out)}  ${name}\n`);

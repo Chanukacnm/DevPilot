@@ -88,3 +88,5 @@ Corrections from the final acceptance audit:
 - Release readiness is reported apart from progress, as five conditions: tasks verified, open blockers, failing checks, open high or critical findings and delivery.
 - How every figure is counted is described in [docs/progress.md](docs/progress.md).
 - What the work waits for is kept as wake-up records in the state, with what is awaited, since when and what ends it. The engine updates them as it runs, the status and the briefing at a session start show them, and a restart reads them back. State saved by an earlier version loads unchanged.
+- The final report names tasks that still wait for a later phase.
+- The packed package.json names only the demo script, because tests and repository checks are not in the package.

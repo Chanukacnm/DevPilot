@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { unzip, zip } from '../scripts/build-package.mjs';
+import { PACKED, packed, unzip, zip } from '../scripts/build-package.mjs';
 import { tempDir } from './helpers.mjs';
 
 test('the package format is stable, checked on reading and readable by other programs', (t) => {
@@ -14,4 +14,10 @@ test('the package format is stable, checked on reading and readable by other pro
 
 test('the command line refuses unknown commands and works outside a project', (t) => {
   const run = (...a) => spawnSync(process.execPath, [path.resolve('bin/devpilot.mjs'), ...a], { cwd: tempDir(t), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '' } }); assert.equal(run('help').status, 0); const x = run('nonsense'); assert.notEqual(x.status, 0); assert.match(x.stderr + x.stdout, /help/); assert.match(run('status').stderr, /not set up/); assert.equal(run('doctor').status, 0);
+});
+
+test('the package holds the security policy, and its package.json names only scripts that are packed', () => {
+  assert.ok(PACKED.test('SECURITY.md')); assert.ok(!PACKED.test('scripts/check.mjs')); assert.ok(!PACKED.test('tests/engine.test.mjs'));
+  const p = JSON.parse(packed('package.json', Buffer.from(JSON.stringify({ name: 'x', scripts: { test: 'node --test', check: 'node scripts/check.mjs', demo: 'node examples/demo/run-demo.mjs' } }))).toString());
+  assert.deepEqual(Object.keys(p.scripts), ['demo']); assert.equal(packed('README.md', Buffer.from('same')).toString(), 'same');
 });

@@ -333,6 +333,7 @@ test('acceptance by people, a live test and release readiness are separate phase
   assert.throws(() => ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G1', { evidence: 'it looked fine' })), /only be cleared by the user/);
   ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G2', { evidence: 'staging run 42 passed' })); assert.equal(at('live integration'), 'done');
   ctx.store.transact((d, emit) => requestGate(ctx, d, emit, 'T1-G1')); approveAll(ctx); await advance(ctx); assert.equal(at('user acceptance'), 'done'); assert.equal(at('release readiness'), 'waiting');
+  const { finalReport } = await import('../src/lib/report.mjs'); assert.match(finalReport(ctx), /T1 waits for release readiness/);
 });
 
 test('a later review can replace a finding: it is superseded, names its replacement and counts nowhere as open', async (t) => {
