@@ -1,11 +1,18 @@
 # Changes
 
+## 0.2.3
+
+From the fourth audit of the requirements:
+
+- Starting another Claude Code session is recognized by where Claude Code is run, not by its flags: every run of `claude` (also through a path, `npx`, `node`, `Start-Process` with any parameters, `saps`, `start`, `eval`, `iex`, a shell, or with a prompt piped or redirected in) counts, unless its first argument is a subcommand that starts no session, such as `--version`, `doctor`, `mcp`, `plugin` or `config`. Text piped into a shell is checked as a command too. 0.2.2 missed several of these forms.
+- A command that only names Claude Code as an argument, such as `find . -name claude -print` or a commit message that mentions `claude -p`, is no longer refused.
+
 ## 0.2.2
 
 From the third audit of the requirements:
 
 - A commit made on the branch outside DevPilot Flow, and a branch whose history was changed outside it (delivery is then on hold), are told to you as notices. Before, they were only told when delivery was turned on.
-- Starting another Claude Code session is also recognized with combined short flags (`claude -pc`), with input piped into `claude` without a subcommand, and through PowerShell's `Start-Process`.
+- Starting another Claude Code session is also recognized with combined short flags (`claude -pc`) and with input piped into `claude` without a subcommand. (`Start-Process` was only recognized when its parameters happened to contain the letters of a session flag; corrected in 0.2.3.)
 
 ## 0.2.1
 

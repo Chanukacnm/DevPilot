@@ -263,6 +263,15 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
   // Combined short flags, input piped into it and PowerShell's Start-Process start a session too; subcommands do not.
   for (const c of ['claude -pc hi', 'claude -pr', 'echo approve A-1 | claude', 'echo x | claude --model sonnet', 'Start-Process claude -ArgumentList "-p","hi"']) assert.equal(startsSession(c), true, c);
   for (const c of ['claudette -p', 'git log -p', 'echo claude', 'claude -v', 'claude doctor', 'echo x | claude plugin list', 'claude mcp add-json n x -s user', 'claude config set -g theme dark']) assert.equal(startsSession(c), false, c);
+  // Every run of Claude Code is a session unless its first argument is a subcommand that is not one (fourth audit, E1):
+  // Start-Process with any parameters, its alias, cmd's start, a prompt piped or redirected in, text piped into a shell.
+  for (const c of ['Start-Process claude -WindowStyle Hidden "approve A-1"', 'saps claude "approve A-1"', 'cmd /c start claude "approve A-1"', 'start "" claude "x"', 'Start-Process -FilePath claude -ArgumentList "-p x"',
+    'echo x | claude "do it"', 'echo x | npx @anthropic-ai/claude-code', 'echo x | node C:/n/@anthropic-ai/claude-code/cli.js', 'claude < prompt.txt', 'claude <<< "approve A-1"', 'claude', 'claude "approve A-1"', 'claude --model opus "fix it"',
+    '& claude -p x', '& "C:\\Users\\u\\.local\\bin\\claude.exe" -p x', 'eval "claude -p x"', 'iex "claude -p x"', 'Start-Job { claude -p x }', 'x=$(claude -p hi)', 'npx -y @anthropic-ai/claude-code@latest -p x', 'sudo -u bob claude -p x', 'nohup claude -p x &',
+    'echo "claude -p x" | bash', 'echo claude -p x | sh', "'claude -p x' | iex"]) assert.equal(startsSession(c), true, c);
+  // Claude Code named only as an argument, or as the target of a redirection, is not a session (fourth audit, E2).
+  for (const c of ['find . -name claude -print', 'Get-ChildItem claude -Recurse', 'Get-Command claude -CommandType Application', 'Select-String -Pattern claude -CaseSensitive', 'Start-Process claude -ArgumentList "--version"',
+    'git commit -m "do not run claude -p here"', 'echo hi > claude', 'which claude', 'claude --help', 'claude mcp list > mcp.txt', 'grep -r "claude -p" docs', 'echo hi | bash', 'echo "npm test" | bash']) assert.equal(startsSession(c), false, c);
 });
 
 test('hooks: another session cannot answer while one coordinates, and nobody starts a hidden session', async (t) => {
