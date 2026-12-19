@@ -45,7 +45,15 @@ Environment of the native runs: Windows 10, Node.js 22.21.1, Git 2.40, Claude Co
 | Desktop and chat notices | Tested | |
 | Team coordination through shared claims, workstream skills and handoffs | Tested | Two developers on one test remote. Not run with two real people or two real machines. |
 | Token counts | Not verified | Claude Code does not report token use to plugins. Sizes and counts are reported instead. |
-| macOS and Linux | Not verified | The same code runs there, but nothing was tested on them. |
+| macOS and Linux | Tested | The full test suite passes in CI on Ubuntu and macOS with Node.js 20, 22 and 24, and locally in a Linux container with Node.js 20. No native Claude Code session was run on them. |
 | Git submodules and Git LFS | Not verified | |
+| Knowledge model, dependency graph and impact | Tested | Command-line and unit tests on sample projects. Not yet seen in a real session; links come only from IDs written in documents and plans. |
+| Organization and project policies, security gate before delivery | Tested | Sample policies, recorded scan output and a simulated pull request service. Not checked against real organization policies. |
+| CI/CD pipeline generation | Tested | The generated files are checked for stages, permissions and the absence of deployment steps. No generated pipeline has run on a real CI host. |
+| CI failures of a delivered pull request | Simulated | Check results come from the simulated pull request service and a local copy of the GitHub interface. Azure DevOps builds are not read yet. Never run against a real host. |
+| Deployment readiness and API contract check | Tested | Readiness states and the route check are tested on sample projects. DevPilot never deploys; no real deployment was checked. |
+| Design Studio (requirements, prototype, architecture, data and API designs) | Tested | Stages, gates and versions are tested with scripted agents, and the previews at the dashboard server. Not yet run with a real model; the VS Code previews were not opened in a real window. |
+| Bill of materials, licence check, dependency audit | Tested | npm audit, pip-audit and dotnet reports are tested with recorded output; other lockfiles are listed as not parsed. Not yet run against many real projects. |
+| Audit trail verification and export | Tested | Hash chain checks and redacted export are tested. Tamper-evident, not tamper-proof. |
 
 See [limitations.md](limitations.md) for what each capability cannot do.

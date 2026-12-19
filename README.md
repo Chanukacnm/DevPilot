@@ -34,7 +34,7 @@ DevPilot is a Claude Code plugin for multi-agent, full-stack software developmen
 It turns requirements into structured, reviewed and tested software. It plans the work as requirements, architecture and dependency-aware tasks. It runs builder agents in parallel, and has every task reviewed by agents that did not write it. It runs only the checks a change can affect, and turns each verified task into its own commit, ready for a pull request. Repetitive engineering work is automated. Product decisions, approvals and what gets delivered stay with you.
 
 > [!NOTE]
-> **Release status.** Version 0.2.3 is verified for local and private use, on Windows 10. It is not yet a public release: there is no licence and no listing in a public plugin directory, and the automated checks on GitHub currently fail (see [verification and release status](#verification-and-release-status)). The design-first workflow, the VS Code extension and most of Phases 3 and 4 are **in development or planned**. Each capability below carries its status. Release 0.2.3 still uses its earlier name, **DevPilot Flow**, in some of its own messages in Claude Code; the development branch says DevPilot throughout.
+> **Release status.** Version 0.2.3 is verified for local and private use, on Windows 10. It is not yet a public release: there is no licence and no listing in a public plugin directory. The automated checks on GitHub now pass on `main` (see [verification and release status](#verification-and-release-status)). The design-first workflow, the VS Code extension and most of Phases 3 and 4 are **in development or planned**. Each capability below carries its status. Release 0.2.3 still uses its earlier name, **DevPilot Flow**, in some of its own messages in Claude Code; `main` says DevPilot throughout.
 
 ---
 
@@ -67,8 +67,8 @@ The image shows the **whole Phase 1–4 platform DevPilot is being built into**,
 | Continuous delivery (pull requests on GitHub and Azure DevOps) | **Experimental**: tested only against a simulated service |
 | Design Studio: UI/UX, architecture, database, models and APIs as approved designs | **In development** |
 | VS Code extension | **In development**; not in a release yet |
-| Intelligent automation, project intelligence | Context packages available; generated skills and agents **experimental**; the rest **planned** |
-| Enterprise and team | Team coordination, approval gates and secret checks available; dependency scans **in development**; policies and CI/CD **planned** |
+| Intelligent automation, project intelligence | Context packages available; generated skills and agents **experimental**; knowledge model and dependency graph **in development**; the rest **planned** |
+| Enterprise and team | Team coordination, approval gates and secret checks available; dependency scans, policies, the security gate, CI/CD generation and deployment readiness **in development** |
 
 Promotional claims in the image, such as "Higher Quality & Faster Delivery", "Enterprise-Ready & Secure" and "Token Optimization", are goals. They have not been measured (see [measured efficiency](#measured-efficiency)). The exact status of every part is in [core capabilities](#core-capabilities) and the [roadmap](ROADMAP.md).
 
@@ -115,7 +115,7 @@ A blocker stops only its own task and the tasks that need it. Everything else go
 ## Full-Stack Design Studio
 
 > [!IMPORTANT]
-> **New, being built and verified** on the branch `devpilot/phase-1-2`. Not in release 0.2.3, and not yet seen working in a real Claude Code session. On that branch, new setups use the design-first workflow by default; `devpilot init --no-design` turns it off, and projects already in progress keep their stages.
+> **New, being built and verified** on `main`. Not in release 0.2.3, and not yet seen working in a real Claude Code session. On `main`, new setups use the design-first workflow by default; `devpilot init --no-design` turns it off, and projects already in progress keep their stages.
 
 The Design Studio makes the design of a project a set of versioned artifacts that you approve before anything is built. Builders then work against the approved versions, and reviewers check the code against them.
 
@@ -198,7 +198,7 @@ Full reference of agents, skills and hooks: [agents, skills and hooks](docs/agen
 
 ## Core capabilities
 
-Status: **Available** = in release 0.2.3, seen working in a real Claude Code session or covered by automated tests with the real engine, Git and test runners. **Experimental** = in the release, but verified only against a simulated service or only in part. **In development** = being built on the branch `devpilot/phase-1-2`. **Planned** = on the [roadmap](ROADMAP.md), not started.
+Status: **Available** = in release 0.2.3, seen working in a real Claude Code session or covered by automated tests with the real engine, Git and test runners. **Experimental** = in the release, but verified only against a simulated service or only in part. **In development** = on `main`, not in a release yet. **Planned** = on the [roadmap](ROADMAP.md), not started.
 
 <details open>
 <summary><strong>Intelligent development</strong></summary>
@@ -213,7 +213,7 @@ Status: **Available** = in release 0.2.3, seen working in a real Claude Code ses
 | Planning again only what a changed requirement document affects | Experimental |
 | Generated skills, agents and scripts | Experimental: generation by a real model not run yet |
 | Model per agent role (`models` setting) | Experimental: implemented, not yet tested. Model choice by tier (`models.policy: auto`) is in development: new, being verified with scripted agents |
-| Project knowledge model, dependency graph across designs and contracts | Planned |
+| Project knowledge model, dependency graph and impact (`devpilot knowledge`, `devpilot graph`, `devpilot impact`) | In development: tested with the command-line tool, not yet seen in a real session. See [dependency graph](docs/dependency-graph.md) |
 
 </details>
 
@@ -244,7 +244,7 @@ Status: **Available** = in release 0.2.3, seen working in a real Claude Code ses
 | One verified commit per task | Available |
 | Persistent delivery queue; work continues while a pull request waits | Experimental |
 | Pull requests on GitHub and Azure DevOps | Experimental: tested against a simulated service, never live |
-| CI/CD pipeline generation, deployment readiness | Planned |
+| CI/CD pipeline generation, CI failure tracking, deployment readiness (`devpilot ci generate`, `devpilot ci failures`, `devpilot readiness`, `devpilot contract`) | In development: tested with sample projects and faked hosts; no generated pipeline has run on a real CI host. See [CI/CD and readiness](docs/ci-cd-and-readiness.md) |
 
 </details>
 
@@ -272,7 +272,8 @@ Status: **Available** = in release 0.2.3, seen working in a real Claude Code ses
 | Settings that are part of the approval; organization-managed settings respected | Available |
 | Hash-chained journal that finds edits and gaps | Available |
 | `devpilot audit verify [--anchor <hash>]` (checks the chain, prints its head hash) and `devpilot audit export` (a redacted JSONL audit trail). Tamper-evident, not tamper-proof | In development: new, being verified. See [audit trail](docs/audit-trail.md) |
-| Policy files, approver roles, workflow templates, extension interfaces | Planned |
+| Organization and project policies, security gate before delivery | In development: tested with sample policies and recorded scans. See [policies](docs/policies.md) |
+| Approver roles, workflow templates, extension interfaces | Planned |
 
 </details>
 
@@ -286,14 +287,14 @@ Each line with its evidence: [feature status](#feature-status) and [verification
 
 This is the **target architecture** for Phases 1–4. What exists today:
 
-| In the image | In the code (0.2.3 and the development branch) |
+| In the image | In the code (0.2.3 and `main`) |
 |---|---|
 | Claude Code plugin, CLI and dashboard | Available: skills, agents, hooks, the `devpilot` command-line tool and a local read-only dashboard |
 | VS Code extension | In development (`extensions/vscode`): VSIX builds and installs; window tests pending |
 | Core orchestration engine: workflow, scheduling, state, approvals, recovery | Available (`src/lib`) |
 | Agent, review, testing and delivery engines | Available as modules of the one engine, not as separate services |
 | Design Studio | In development |
-| Persistent project intelligence | Available as journal, snapshot, evidence and generated capabilities under `.devpilot`. A versioned knowledge model is planned |
+| Persistent project intelligence | Available as journal, snapshot, evidence and generated capabilities under `.devpilot`. A versioned knowledge model is in development (`devpilot knowledge`) |
 | GitHub, Azure DevOps | Experimental: simulated only |
 
 There is one engine. The command-line tool, chat commands, dashboard and VS Code extension all read the same saved state. Details: [how it works](docs/architecture.md).
@@ -316,7 +317,7 @@ The Claude Code plugin and the VS Code extension are installed separately. Insta
 | Claude Code | Terminal CLI or the VS Code extension. Tested with 2.1.223 (terminal) and 2.1.351 (VS Code) |
 | Node.js | 20.11 or later |
 | Git | 2.40 or later |
-| Operating system | Tested on Windows 10. macOS and Linux run the same code but have not been verified |
+| Operating system | Native sessions on Windows 10. The test suite also passes in CI on Ubuntu and macOS; no native session ran there |
 
 There is nothing else to install. DevPilot has no runtime dependencies.
 
@@ -476,8 +477,8 @@ Settings live in `.devpilot/config.json` in each project. Only differences from 
 | Team | `team.enabled`, `team.remote`, `team.branch` * and other `team.*` | off |
 | Blockers | `blockers.staleHours` | 24 |
 | Dashboard | `dashboard.port` | 4680 |
-| Dependency licences (development branch) | `security.licenses.deny`, `security.licenses.review` | none; a list of licences to look at |
-| Audit export (development branch) | `audit.retentionDays` | 0: the export covers everything. The journal itself is never shortened |
+| Dependency licences (`main`, not in a release yet) | `security.licenses.deny`, `security.licenses.review` | none; a list of licences to look at |
+| Audit export (`main`, not in a release yet) | `audit.retentionDays` | 0: the export covers everything. The journal itself is never shortened |
 
 Continuation is on by default; `continuation.enabled` turns it off. Credentials are never stored in settings. The full reference, with pull request routes and team settings: [settings](docs/configuration.md).
 
@@ -630,10 +631,15 @@ Labels: **Native** = seen working in a real Claude Code session with real agents
 | Generated skills, agents and scripts | Tested; discovery by a new session seen natively; generation by a real model not run |
 | Pull requests: GitHub, Azure DevOps, delivery queue | Simulated. Never run against the real services |
 | Local dashboard | Tested; not opened inside VS Code during a native run |
+| Design Studio: requirements, prototype, architecture, data and API designs | Tested with scripted agents; not run with a real model |
+| Knowledge model, dependency graph and impact | Tested; not seen in a real session |
+| Policies and the security gate before delivery | Tested with sample policies and recorded scans |
+| CI/CD pipeline generation, deployment readiness | Tested; no generated pipeline has run on a real CI host. CI failure tracking simulated |
+| Bill of materials, licence check, dependency audit, audit trail | Tested with recorded tool output and sample journals |
 | Team coordination | Tested with two developers on one test remote |
 | Beside another workflow plugin | Native |
 | Installation, update, rollback | Native (Claude Code 2.1.351) |
-| macOS and Linux | Not verified |
+| macOS and Linux | Tested: the full test suite passes in CI; no native session |
 | Token counts | Not available: Claude Code does not report them to plugins |
 | Automatic merging of pull requests | Left out by design: people merge |
 
@@ -644,10 +650,10 @@ Each line with its evidence: [verification status](docs/verification-status.md).
 | | |
 |---|---|
 | Release | 0.2.3 |
-| Automated tests | 320 of 320 passed in a full local run on Windows 10, Node.js 22.21.1, and in Linux containers with Node.js 20 and 22 |
+| Automated tests | 396 of 396 passed on the code now on `main` in a full local run on Windows 10, Node.js 22.21.1, and in a Linux container with Node.js 20 |
 | Demonstrations | Six scripted end-to-end demonstrations passed: `node examples/demo/run-demo.mjs` |
 | Independent review | Acceptance audits of security, core engine, Git and delivery, and requirements; seven review rounds of the session guard |
-| GitHub Actions | The runs on Windows, Ubuntu and macOS with Node.js 20, 22 and 24 have failed so far. Three causes were found: the capability sandbox on Node.js 20, line ends on Windows checkouts, and a start-time comparison in one test on macOS and Linux. Until all nine jobs pass on main, only the local results above apply |
+| GitHub Actions | All nine jobs (Windows, Ubuntu and macOS with Node.js 20, 22 and 24) pass on `main`. The earlier runs failed for three reasons, all fixed: the capability sandbox on Node.js 20, line ends on Windows checkouts, and a start-time comparison in one test on macOS and Linux |
 | Suitable for | Local and private use |
 | Not yet | A public release: a licence, a decision on publication, and live tests with real GitHub and Azure DevOps pull requests need the owner |
 
@@ -681,10 +687,10 @@ DevPilot is built in four phases. Status comes from the code and its tests, not 
 
 | Phase | Focus | Status |
 |---|---|---|
-| **1. Core reliability** | Persistent orchestration, concurrency, recovery, reviews, incremental testing, continuous delivery | Mostly available in 0.2.3. Review-cycle roles, blocker classes, progress states and the GitHub Actions run are in development; pull requests are experimental |
+| **1. Core reliability** | Persistent orchestration, concurrency, recovery, reviews, incremental testing, continuous delivery | Mostly available in 0.2.3. Review-cycle roles, blocker classes and progress states are in development; the GitHub Actions run passes on `main`; pull requests are experimental |
 | **2. Full-Stack Design Studio** | Requirements, interactive design, architecture, database design, models, APIs, design-to-code | In development. Requirements and the clickable prototype are available |
-| **3. Intelligent automation** | Adaptive skills, specialized agents, project intelligence, dependency analysis, model selection, context optimization | Context packages and test impact available; generated skills and agents experimental; model choice by tier in development; the rest planned |
-| **4. Enterprise engineering** | Team collaboration, security, compliance, policies, CI/CD, auditability, extensibility | Team mode, worktrees, approval gates and secret checks available; dependency scans in development; the rest planned |
+| **3. Intelligent automation** | Adaptive skills, specialized agents, project intelligence, dependency analysis, model selection, context optimization | Context packages and test impact available; generated skills and agents experimental; model choice by tier, the knowledge model and the dependency graph in development; the rest planned |
+| **4. Enterprise engineering** | Team collaboration, security, compliance, policies, CI/CD, auditability, extensibility | Team mode, worktrees, approval gates and secret checks available; dependency scans, policies, the security gate, the audit trail, CI/CD generation and deployment readiness in development; the rest planned |
 
 Details per phase: [ROADMAP.md](ROADMAP.md).
 

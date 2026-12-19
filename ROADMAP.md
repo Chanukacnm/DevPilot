@@ -10,7 +10,7 @@ DevPilot is built in four phases on one engine. The image shows where the produc
 |---|---|
 | **Available** | In release 0.2.3. Seen working in a real Claude Code session, or covered by automated tests with the real engine, Git and test runners |
 | **Experimental** | In the release, but verified only against a simulated service or only in part |
-| **In development** | Being built on the branch `devpilot/phase-1-2`; new, being verified |
+| **In development** | On `main`, not in a release yet; new, being verified |
 | **Planned** | Agreed, not started |
 
 How each available capability was verified: [verification status](docs/verification-status.md).
@@ -31,7 +31,7 @@ Persistent orchestration, concurrency, recovery, reviews, incremental testing an
 | Fixed responsibilities for each review cycle (R1 to R5), with risk-based security and performance reviewers | In development: tested with scripted agents |
 | Blocker classes and failure classification | In development |
 | Progress states through merge | In development |
-| Passing GitHub Actions run on Windows, Ubuntu and macOS | In development: the first run failed in the test step |
+| Passing GitHub Actions run on Windows, Ubuntu and macOS | Done on `main`: all nine jobs pass |
 
 ## Phase 2: Full-Stack Design Studio
 
@@ -66,8 +66,8 @@ Adaptive skills, specialized agents, project intelligence, dependency analysis, 
 | Planning again only what a changed requirement document affects | Experimental |
 | Model per agent role | Experimental: implemented, not yet tested |
 | Model choice by tier from the work and its risk (`models.policy: auto`) | In development: new, being verified with scripted agents |
-| Dependency graph across requirements, designs, contracts, tasks and tests, with impact on approvals | Planned |
-| Versioned project knowledge model | Planned |
+| Dependency graph across requirements, designs, contracts, tasks and tests, with impact on approvals | In development |
+| Versioned project knowledge model | In development |
 
 ## Phase 4: Enterprise engineering
 
@@ -82,10 +82,10 @@ Team collaboration, security, compliance, policies, CI/CD, auditability and exte
 | Hash-chained journal that finds edits and gaps | Available |
 | Journal verification against a recorded head hash, and a redacted audit export | In development: new, being verified. Tamper-evident, not tamper-proof |
 | Bill of materials (CycloneDX 1.5, SPDX 2.3), licence check and dependency vulnerability audit | In development: new, being verified |
-| Versioned policy files that a project cannot weaken | Planned |
+| Versioned policy files that a project cannot weaken | In development |
 | Workflows: quick fix, feature, full project, enterprise, team, audit, recovery | In development: new, being verified with scripted agents |
-| CI/CD pipeline generation for GitHub Actions and Azure Pipelines | Planned |
-| Deployment readiness states and deployment artifacts | Planned |
+| CI/CD pipeline generation for GitHub Actions and Azure Pipelines | In development |
+| Deployment readiness states and deployment artifacts | In development: readiness states. Deployment artifacts planned |
 | Workflow templates and extension interfaces | Planned |
 
 ## Not planned

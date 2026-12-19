@@ -1,6 +1,6 @@
 # Dependency scanning: bill of materials, licences and known vulnerabilities
 
-> **New in the next release; being verified.** The three commands on this page are tested with sample lockfiles and recorded tool output. They have not yet been checked against many real projects. [How each capability was verified](verification-status.md) will list them once there is evidence.
+> **New in the next release; being verified.** The three commands on this page are tested with sample lockfiles and recorded tool output. They have not yet been checked against many real projects. [How each capability was verified](verification-status.md) says what was verified and how.
 
 These commands look at the dependencies of the project in the current folder: the project DevPilot Flow works on, not DevPilot Flow itself. The folder does not have to be set up for DevPilot Flow. When it is, its settings are used.
 
