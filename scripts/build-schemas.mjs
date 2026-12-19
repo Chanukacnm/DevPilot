@@ -235,7 +235,7 @@ const schemas = {
         retries: int(1, 0, 5, 'Extra attempts for a check that failed for a transient reason. 0 turns retries off. A defect is never retried, and every attempt is kept'),
         retryOn: list(['environment', 'resource', 'external-service', 'runtime-limit'], { type: 'string', enum: ['environment', 'resource', 'external-service', 'runtime-limit'] }, 'Failure classes that are retried. Only transient classes are allowed'),
         retryDelaySeconds: int(2, 0, 300, 'Seconds between two attempts'),
-        totalTimeoutSeconds: int(0, 0, 86400, 'The longest all attempts of one check may take together. A retry that would start past it is not made. 0: the check\'s own time limit for each attempt'),
+        totalTimeoutSeconds: int(0, 0, 86400, 'The budget for everything one check may take: every attempt, the waits between them and stopping a process, measured on the monotonic clock. Attempts are cut to fit. 0: each attempt keeps the check\'s own time limit'),
         flakyThreshold: int(1, 1, 20, 'Changes of result between separate runs on the same content before a check is flaky. A pass on a retry alone never counts'),
         metrics: bool(true, 'Show performance metrics measured from the recorded state. They stay on this computer. Off hides them'),
       }),

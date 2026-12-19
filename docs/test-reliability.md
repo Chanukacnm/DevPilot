@@ -29,10 +29,18 @@ The report shows the class of each failing check, and `devpilot ci failures` sho
 
 A check that fails for a **transient** reason is run again, a limited number of times. Transient means `environment`, `resource`, `external-service` or `runtime-limit`. A defect, a configuration or dependency problem, a concurrency conflict, an authentication failure or an unknown failure is never retried: another attempt would only hide it.
 
+Some causes inside those four classes are permanent, and are never retried whatever `retryOn` says: a program that does not exist (`command not found`, exit code 127), a refused permission (`EACCES`, `EPERM`), an unsupported engine, and a host name that does not resolve (`ENOTFOUND`, nearly always a wrong address). The record names the permanent cause. A temporary name lookup failure (`EAI_AGAIN`) and a briefly busy machine (`EAGAIN`) are still retried.
+
+When the output names more than one cause, every cause is kept in the record (`signals`), each with its reason and whether it counted:
+- A failed assertion outranks words about access anywhere in the output.
+- A service error or time limit written inside a failed expectation (for example `Received: 503 Service Unavailable`) is the value the code returned, so it does not count as an outage.
+- A failure with a refused connection on one line and a failed assertion on another is marked `mixed`.
+
 - `reliability.retries` (default 1, at most 5) is the number of extra attempts. 0 turns retries off.
 - `reliability.retryOn` lists the classes that are retried. Only the four transient classes are accepted, so no configuration can retry a defect.
 - `reliability.retryDelaySeconds` (default 2) is the wait between attempts.
-- `reliability.totalTimeoutSeconds` (default 0) is the longest all attempts of one check may take together. A retry that could run past it is not started, and the record says so. 0 leaves only the check's own time limit for each attempt.
+- `reliability.totalTimeoutSeconds` (default 0, off) is the budget for everything one check may take: the first attempt, every retry, the waits between them and stopping a process that ran too long. It is measured on the monotonic clock, so a change of the system time does not move it. Each attempt's time limit is cut so that stopping it still fits in what is left. A retry starts only when the time left after its wait is at least what the last attempt took. The record keeps the elapsed time, and its note says when the budget cut an attempt or ended the run. If stopping a process still runs past the budget, the note gives the overrun in milliseconds.
+- Before every retry, and during the wait before it, the run checks three things. It stops, and says why, when work was paused, stopped or turned off; when another process took over the check; or when project files changed.
 - No retry starts when project files changed during the attempt.
 
 Every attempt is kept in the evidence record (`attempts`), and the log shows each one. A check that passes on a retry is recorded with the outcome `passed-on-retry` and a note that names the failed attempts. It is not shown as a plain pass. A check that fails on every attempt is recorded as failed, with the class of its last attempt.

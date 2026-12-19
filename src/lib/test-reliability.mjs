@@ -26,7 +26,7 @@ const PATTERNS = [
   ['concurrency', /\bEADDRINUSE\b|address already in use|\bEBUSY\b|resource busy or locked|database is locked|\bSQLITE_BUSY\b|\bdeadlock\b|lock wait timeout|could not obtain lock|WARNING: DATA RACE|ConcurrentModificationException|could not serialize access/i, 'two runs or processes got in each other\'s way (a port, a lock or a shared file)'],
   ['dependency', /Cannot find package '|Cannot find module '[^'./\\][^':]{0,200}'|ModuleNotFoundError: No module named|\bERESOLVE\b|\bETARGET\b|No matching version found|could not resolve dependencies|unresolved import|no required module provides package|Could not find artifact|Unable to find package/i, 'a package the project needs is missing or cannot be resolved'],
   ['configuration', /invalid configuration|configuration (?:error|is invalid)|unknown (?:option|argument|compiler option)|unrecognized (?:option|arguments?)|Validation Error:|\berror TS5\d{3}\b|failed to load config|cannot find config|environment variable [\w-]{1,100} (?:is )?(?:not set|missing|required)|missing required environment variable/i, 'the test runner or the project is configured in a way it cannot run'],
-  ['environment', /command not found|is not recognized as an internal or external command|is not recognized as the name of a cmdlet|executable (?:file )?not found|spawn [^\s]{1,200} ENOENT|\bEACCES\b|unsupported engine/i, 'a program, file or permission the check needs is missing on this machine'],
+  ['environment', /command not found|is not recognized as an internal or external command|is not recognized as the name of a cmdlet|executable (?:file )?not found|spawn [^\s]{1,200} ENOENT|\bEACCES\b|\bEPERM\b|permission denied|operation not permitted|unsupported engine|\bEAGAIN\b|resource temporarily unavailable|\bETXTBSY\b|text file busy/i, 'a program, file or permission the check needs is missing on this machine, or the machine was briefly busy'],
   ['external-service', /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)\b|socket hang up|could not resolve host|\b(?:502 Bad Gateway|503 Service Unavailable|504 Gateway Time-?out)\b|429 Too Many Requests|rate limit (?:exceeded|reached)|service unavailable/i, 'a service outside the project did not answer or failed'],
   ['runtime-limit', /Timeout of \d+ ?ms exceeded|Exceeded timeout of \d+ ?ms|test timed out|panic: test timed out|timed out after \d+/i, 'a test ran past its time limit'],
   ['test-defect', /"(?:before|after) (?:all|each)" hook|\bin (?:beforeAll|beforeEach|afterAll|afterEach)\b|fixture '[^']{1,200}' not found|\b(?:describe|it|test|expect) is not defined\b|obsolete snapshot|\bERROR collecting\b|errors? during collection/i, 'the test code itself failed before or around its assertions (a hook, a fixture or the runner setup)'],
@@ -34,6 +34,23 @@ const PATTERNS = [
 ];
 
 const ASSERTION = PATTERNS.find(([cls]) => cls === 'application-defect')[1];
+// Causes inside a class that is otherwise retried, which another attempt cannot fix: a missing program, a refused
+// permission, an unsupported engine, a host name that does not resolve (nearly always a wrong address in the configuration).
+// These are never retried, whatever retryOn says. Each says why.
+const PERMANENT = [
+  [/command not found|is not recognized as (?:an internal or external command|the name of a cmdlet)|executable (?:file )?not found|spawn [^\s]{1,200} ENOENT/i, 'the program does not exist on this machine; another attempt finds the same'],
+  [/\bEACCES\b|\bEPERM\b|permission denied|operation not permitted/i, 'a permission was refused; another attempt gets the same answer'],
+  [/unsupported engine/i, 'the installed runtime is not one the project supports'],
+  [/\bENOTFOUND\b|could not resolve host/i, 'a host name does not resolve; that is nearly always a wrong address in the configuration'],
+];
+const permanentWhy = (text) => PERMANENT.find(([re]) => re.test(text))?.[1] ?? null;
+// Words that show a line is part of a failed expectation: the value a test got, not something that happened to the run.
+const EXPECTATION = /AssertionError|ERR_ASSERTION|expect\(|\bExpected\b|\bReceived\b|\bexpected\b[^\n]{0,200}\bto\b|!==|\bto(?:Be|Equal|StrictEqual|Match)\b|\bassert\w{0,20}\(/;
+/** Is the line of this match, or one of the 3 lines before it, part of a failed expectation? */
+function insideExpectation(text, index) {
+  let from = index; for (let n = 0; n < 4 && from > 0; n++) { const p = text.lastIndexOf('\n', from - 1); from = p < 0 ? 0 : p; if (p < 0) break; }
+  const to = text.indexOf('\n', index); return EXPECTATION.test(text.slice(from, to < 0 ? undefined : to));
+}
 const TIMEOUT_CODES = new Map([[124, 'the command was stopped by its time limit (exit code 124)']]);
 const ENVIRONMENT_CODES = new Map([[127, 'the program was not found (exit code 127)'], [126, 'the program could not be run (exit code 126)'], [9009, 'the program was not found (exit code 9009)']]);
 
@@ -45,16 +62,33 @@ const excerpt = (t) => (t.length > 300_000 ? `${t.slice(0, 100_000)}\n${t.slice(
  * runner; `counts` are the test totals when they were read. Returns { class, transient, reason }.
  */
 export function classifyFailure({ output = '', exitCode = null, signal = null, timedOut = false, error = null, counts = null } = {}) {
-  const out = (cls, reason) => ({ class: cls, transient: TRANSIENT.has(cls), reason: clip(reason, 300) });
+  const signals = [];
+  const out = (cls, reason, { permanent = null, mixed = false } = {}) => ({
+    class: cls, transient: TRANSIENT.has(cls) && !permanent, reason: clip(reason, 300),
+    ...(permanent && TRANSIENT.has(cls) ? { permanent: clip(permanent, 200) } : {}), ...(mixed ? { mixed: true } : {}),
+    ...(signals.length > 1 ? { signals: signals.slice(0, 5) } : {}),
+  });
   if (timedOut) return out('runtime-limit', 'the command was stopped after its time limit');
   const text = excerpt(String(output ?? '').replace(/\x1b\[[0-9;]*m/g, ''));
-  if (error) { const hit = PATTERNS.find(([, re]) => re.test(String(error))); return hit ? out(hit[0], `it could not start: ${hit[2]}`) : out('environment', `it could not start: ${clip(String(error), 120)}`); }
+  if (error) { const e = String(error); const hit = PATTERNS.find(([, re]) => re.test(e)); return out(hit ? hit[0] : 'environment', `it could not start: ${hit ? hit[2] : clip(e, 120)}`, { permanent: permanentWhy(e) }); }
   if (TIMEOUT_CODES.has(exitCode)) return out('runtime-limit', TIMEOUT_CODES.get(exitCode));
-  if (ENVIRONMENT_CODES.has(exitCode)) return out('environment', ENVIRONMENT_CODES.get(exitCode));
-  // A failed assertion outranks words about access: a test that expects 200 and gets "401 Unauthorized" is a defect of the
-  // code, not credentials that someone has to renew.
-  const asserted = ASSERTION.test(text);
-  for (const [cls, re, why] of PATTERNS) { if (cls === 'authentication' && asserted) continue; const m = re.exec(text); if (m) return out(cls, `${why}: "${clip(m[0].trim(), 80)}"`); }
+  if (ENVIRONMENT_CODES.has(exitCode)) return out('environment', ENVIRONMENT_CODES.get(exitCode), { permanent: 'the program is missing or cannot be run; another attempt finds the same' });
+  // Every cause the output names is kept, with the reasoning, so mixed evidence stays visible. The first that counts wins:
+  // - a failed assertion outranks words about access anywhere in the output: a test that expects 200 and gets "401
+  //   Unauthorized" is a defect of the code, not credentials that someone has to renew;
+  // - a service or a time limit named on the line of a failed expectation is the value the code gave, not what happened to
+  //   the run, so it does not make the failure transient.
+  const asserted = ASSERTION.test(text); let chosen = null;
+  for (const [cls, re, why] of PATTERNS) {
+    const m = re.exec(text); if (!m) continue;
+    let counted = true; let note = '';
+    if (cls === 'authentication' && asserted) { counted = false; note = ' (not counted: a failed assertion explains it)'; }
+    else if (TRANSIENT.has(cls) && asserted && insideExpectation(text, m.index)) { counted = false; note = ' (not counted: it is part of a failed expectation)'; }
+    signals.push({ class: cls, reason: clip(`${why}: "${clip(m[0].trim(), 80)}"${note}`, 200), counted });
+    if (counted && !chosen) chosen = { cls, reason: `${why}: "${clip(m[0].trim(), 80)}"`, permanent: TRANSIENT.has(cls) ? permanentWhy(m[0]) : null };
+  }
+  if (chosen) return out(chosen.cls, chosen.reason, { permanent: chosen.permanent, mixed: asserted && chosen.cls !== 'application-defect' });
+  if (asserted) return out('application-defect', 'an assertion failed: the code does not do what the test expects');
   if (counts?.failed > 0) return out('application-defect', `${counts.failed} test(s) reported failing, and the output names no other cause`);
   if (signal) return out('unknown', `the command ended on signal ${signal}, and the output names no cause`);
   return out('unknown', exitCode === null ? 'the command ended without an exit code, and the output names no cause' : `exit code ${exitCode}, and the output names no known cause`);
@@ -66,8 +100,8 @@ export function retrySettings(config) {
   return { retries: Number.isInteger(r.retries) ? r.retries : 1, retryOn: Array.isArray(r.retryOn) ? r.retryOn.filter((c) => TRANSIENT.has(c)) : [...TRANSIENT], delayMs: (Number.isInteger(r.retryDelaySeconds) ? r.retryDelaySeconds : 2) * 1000, totalMs: Number.isInteger(r.totalTimeoutSeconds) && r.totalTimeoutSeconds > 0 ? r.totalTimeoutSeconds * 1000 : null, flakyThreshold: Number.isInteger(r.flakyThreshold) ? r.flakyThreshold : 1 };
 }
 
-/** May attempt `attempt` (1 is the first) be followed by another one? Only for a transient class, and never past the limit. */
-export const mayRetry = (failure, attempt, settings) => !!failure && TRANSIENT.has(failure.class) && settings.retryOn.includes(failure.class) && attempt <= settings.retries;
+/** May attempt `attempt` (1 is the first) be followed by another one? Only for a transient failure (a class that is retried and no permanent cause), and never past the limit. */
+export const mayRetry = (failure, attempt, settings) => !!failure && TRANSIENT.has(failure.class) && failure.transient !== false && !failure.permanent && settings.retryOn.includes(failure.class) && attempt <= settings.retries;
 
 /** The result of a run with all its attempts, for the evidence record. A pass after a failed attempt is never a plain pass. */
 export function runOutcome(attempts) {

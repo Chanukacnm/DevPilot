@@ -1116,7 +1116,7 @@
           "default": 0,
           "minimum": 0,
           "maximum": 86400,
-          "description": "The longest all attempts of one check may take together. A retry that would start past it is not made. 0: the check's own time limit for each attempt"
+          "description": "The budget for everything one check may take: every attempt, the waits between them and stopping a process, measured on the monotonic clock. Attempts are cut to fit. 0: each attempt keeps the check's own time limit"
         },
         "flakyThreshold": {
           "type": "integer",

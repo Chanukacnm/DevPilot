@@ -60,7 +60,7 @@ test('each failure class is read from the time limit, the exit code, a signal or
     [{ exitCode: 1, output: 'something went wrong' }, 'unknown'],
     [{ exitCode: null, signal: 'SIGKILL', output: '' }, 'unknown'],
   ];
-  for (const [input, cls] of cases) { const f = classifyFailure(input); assert.equal(f.class, cls, JSON.stringify(input)); assert.ok(FAILURE_CLASSES.includes(f.class)); assert.equal(f.transient, TRANSIENT.has(cls)); assert.ok(f.reason); }
+  for (const [input, cls] of cases) { const f = classifyFailure(input); assert.equal(f.class, cls, JSON.stringify(input)); assert.ok(FAILURE_CLASSES.includes(f.class)); assert.equal(f.transient, TRANSIENT.has(cls) && !f.permanent, `a class that is retried is transient unless a permanent cause is named: ${JSON.stringify(input)}`); if (f.permanent) assert.ok(TRANSIENT.has(cls)); assert.ok(f.reason); }
   assert.match(classifyFailure({ exitCode: null, signal: 'SIGKILL' }).reason, /signal SIGKILL/);
   // A relative import that cannot be found is the project's own code, not a package: it is not called a dependency.
   assert.notEqual(classifyFailure({ output: "Error: Cannot find module './missing.mjs'" }).class, 'dependency');
@@ -213,14 +213,79 @@ test('the latest result of each check shows its command, exit code and failure c
 });
 
 // Review of the testing policy: the total time of all attempts can be limited, and the record says when it stopped retries.
-test('no retry starts when it could pass the total time limit for all attempts, and the record says why', async (t) => {
-  const p = probeProject(t, 'net,net,pass', { retries: 3, totalTimeoutSeconds: 10 }, { timeoutSeconds: 30 });
+// A scripted attempt for executeWithRetries: it moves the fake monotonic clock by its duration and fails for a service.
+function fakeRunner(clock, ms = 4000, failure = { class: 'external-service', transient: true, reason: 'a service failed' }) {
+  let calls = 0;
+  const run = async (unit, dir, extra, opts) => { calls += 1; clock.now += Math.min(ms, opts.limitMs ?? ms); return { status: 'FAILED', exitCode: 1, counts: null, note: null, startedAt: 'x', endedAt: 'x', durationMs: Math.min(ms, opts.limitMs ?? ms), output: '', failure, opts }; };
+  return { run, calls: () => calls };
+}
+const UNIT = { id: 'u', command: ['node', '-v'], cwd: '.', timeoutSeconds: 30 };
+
+test('the total time limit covers every attempt and wait: the first attempt is cut to fit, and the record says the budget ended it', async (t) => {
+  const p = probeProject(t, 'hang', { retries: 3, totalTimeoutSeconds: 2 }, { timeoutSeconds: 30 });
   const r = await p.run(); const e = newest(p.ctx);
-  assert.equal(r.status, 'FAILED'); assert.equal(p.runs(), 1, 'a second attempt with a 30 s limit could not finish within 10 s');
-  assert.match(e.note ?? '', /Not retried: another attempt could pass the total time limit of 10 s/);
+  assert.equal(r.status, 'FAILED'); assert.equal(p.runs(), 1, 'nothing is left of the budget for a retry');
+  assert.equal(e.failure.class, 'runtime-limit');
+  assert.match(e.note, /at the total time limit of 2 s for all attempts/); assert.match(e.note, /Not retried: the total time limit of 2 s for all attempts is used up/);
+  assert.ok(e.elapsedMs < 2000 + 1500, `the first attempt was cut to the budget, not its own 30 s limit (${e.elapsedMs} ms)`);
+  if (e.elapsedMs > 2000) assert.match(e.note, /ms after the total time limit/, 'running past the budget is never silent');
   assert.equal(retrySettings({ reliability: {} }).totalMs, null, 'without the setting each attempt keeps its own limit');
-  const q = probeProject(t, 'net,pass', { retries: 3, totalTimeoutSeconds: 600 }, { timeoutSeconds: 30 });
-  assert.equal((await q.run()).status, 'PASSED'); assert.equal(q.runs(), 2, 'within the limit the retry happens');
+  const q = probeProject(t, 'net,net,pass', { retries: 3, totalTimeoutSeconds: 600 }, { timeoutSeconds: 30 });
+  assert.equal((await q.run()).status, 'PASSED'); assert.equal(q.runs(), 3, 'within the budget the retries happen');
+});
+
+test('a retry starts only when the wait and an attempt as long as the last one still fit, measured on the monotonic clock', async () => {
+  const clock = { now: 1000 }; const f = fakeRunner(clock, 4000);
+  const settings = retrySettings({ reliability: { retries: 5, retryDelaySeconds: 2, totalTimeoutSeconds: 10 } });
+  const r = await executeWithRetries(UNIT, '.', { settings, run: f.run, clock: () => clock.now, sleep: async (n) => { clock.now += n; } });
+  assert.equal(f.calls(), 2, 'attempt 1 (4 s), wait (2 s), attempt 2 (4 s) fill the 10 s exactly; a third cannot start');
+  assert.match(r.note, /Not retried: (?:the total time limit of 10 s for all attempts is used up|less of the total time limit)/);
+  assert.equal(r.attempts[1].waitedMs, 2000, 'the wait is kept with the attempt it preceded');
+  assert.equal(r.attempts[1].durationMs, 3800, 'the second attempt is cut so that stopping it (200 ms kept for that) still fits');
+  assert.equal(r.elapsedMs, 9800); assert.equal(r.overBudgetMs, undefined);
+  const first = await executeWithRetries(UNIT, '.', { settings: retrySettings({ reliability: { retries: 1, totalTimeoutSeconds: 3 } }), run: fakeRunner(clock, 60000).run, clock: () => clock.now, sleep: async (n) => { clock.now += n; } });
+  assert.ok(first.durationMs < 3000, `the first attempt alone cannot use more than the budget (${first.durationMs} ms)`);
+});
+
+test('cancellation during the wait before a retry, and a lost claim, stop the retry and say why', async () => {
+  const clock = { now: 0 }; let sleeps = 0;
+  const f = fakeRunner(clock, 100);
+  const settings = retrySettings({ reliability: { retries: 3, retryDelaySeconds: 5 } });
+  const r = await executeWithRetries(UNIT, '.', { settings, run: f.run, clock: () => clock.now, sleep: async (n) => { sleeps += 1; clock.now += n; }, cancelled: () => (sleeps >= 2 ? 'the work was paused' : null) });
+  assert.equal(f.calls(), 1); assert.match(r.note, /Not retried: the work was paused during the wait before attempt 2/);
+  assert.ok(clock.now < 100 + 5000, 'the wait stopped early, it did not run to its end');
+  const g = fakeRunner(clock, 100);
+  const lost = await executeWithRetries(UNIT, '.', { settings, run: g.run, clock: () => clock.now, sleep: async (n) => { clock.now += n; }, owned: () => false });
+  assert.equal(g.calls(), 1); assert.match(lost.note, /no longer holds the check/);
+  const h = fakeRunner(clock, 100);
+  const before = await executeWithRetries(UNIT, '.', { settings, run: h.run, clock: () => clock.now, sleep: async (n) => { clock.now += n; }, cancelled: () => 'DevPilot was turned off for this project' });
+  assert.equal(h.calls(), 1); assert.match(before.note, /Not retried: DevPilot was turned off/);
+});
+
+test('a process stopped at its limit is ended with what it started, within the time given for stopping it', async (t) => {
+  const { root } = makeProject(t, { files: {} });
+  const code = "require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'inherit'}); setTimeout(()=>{},60000)";
+  const r = await execute({ id: 'tree', command: ['node', '-e', code], cwd: '.', timeoutSeconds: 30 }, root, {}, { limitMs: 600, graceMs: 400, byBudget: 'the total time limit of 1 s for all attempts' });
+  assert.equal(r.timedOut, true); assert.equal(r.budgetStopped, true); assert.equal(r.failure.class, 'runtime-limit');
+  assert.match(r.note, /at the total time limit of 1 s/);
+  assert.ok(r.durationMs < 600 + 400 + 2500, `stopping took ${r.durationMs} ms`);
+});
+
+test('permanent causes inside a retried class are never retried, and mixed evidence keeps every cause with its reasoning', () => {
+  const s = retrySettings({ reliability: { retries: 3 } });
+  for (const output of ['bash: jest: command not found', "Error: EACCES: permission denied, open '/srv/x'", 'Error: EPERM: operation not permitted', 'getaddrinfo ENOTFOUND db.example.invalid']) {
+    const f = classifyFailure({ exitCode: 1, output });
+    assert.equal(f.transient, false, output); assert.ok(f.permanent, output); assert.equal(mayRetry(f, 1, s), false, output);
+  }
+  assert.equal(mayRetry(classifyFailure({ exitCode: 127, output: '' }), 1, s), false, 'exit code 127: the program is missing');
+  assert.equal(mayRetry(classifyFailure({ exitCode: 1, output: 'getaddrinfo EAI_AGAIN registry.example.invalid' }), 1, s), true, 'a temporary name lookup failure is retried');
+  assert.equal(mayRetry(classifyFailure({ exitCode: 1, output: 'spawn EAGAIN' }), 1, s), true, 'a briefly busy machine is retried');
+  const inside = classifyFailure({ exitCode: 1, output: 'expect(received).toBe(expected)\n\nExpected: 200\nReceived: 503 Service Unavailable' });
+  assert.equal(inside.class, 'application-defect', 'a 503 the code returned is a defect, not an outage');
+  assert.ok(inside.signals.some((x) => x.class === 'external-service' && x.counted === false && /part of a failed expectation/.test(x.reason)));
+  const mixed = classifyFailure({ exitCode: 1, output: 'Error: connect ECONNREFUSED 127.0.0.1:5432\n    at TCPConnectWrap\n\n\n\n\nAssertionError: expected 1 to equal 2' });
+  assert.equal(mixed.class, 'external-service'); assert.equal(mixed.mixed, true, 'a failed assertion beside a refused connection is marked mixed');
+  assert.deepEqual(mixed.signals.map((x) => x.class), ['external-service', 'application-defect']);
 });
 
 // Review of the testing policy: refused access is told apart from a failed assertion that only mentions it.
