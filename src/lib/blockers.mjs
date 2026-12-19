@@ -1,7 +1,7 @@
 // Blockers and decisions. A blocker stops one task (and whatever depends on it), never the rest of the project.
 import { clip, fail, hashOf, nowIso, similar, uniq } from './util.mjs';
 import { ancestors, dependencyMap, effectiveDeps, leaves } from './plan.mjs';
-import { heldBy, move, isVerified, openGates, satisfiesDependents } from './lifecycle.mjs';
+import { heldBy, move, isVerified, openGates, readiness, satisfiesDependents } from './lifecycle.mjs';
 import { approvalCheck, requestApproval } from './approvals.mjs';
 import { addFinding, findingsOf, isBlocking } from './review.mjs';
 
@@ -14,6 +14,43 @@ export function dependantsOf(items, id) {
   return [...out];
 }
 
+/**
+ * The class of a blocker. kind stays as it was given, because earlier records and callers use it; class is the taxonomy.
+ * Kinds of earlier versions are mapped when read, so no record has to be rewritten:
+ *   technical -> technical; decision -> approval (an answer of its owner is missing); security -> security;
+ *   external -> approval when the user refused a gate, environment when the user's own files are in the way, else external.
+ */
+export const BLOCKER_CLASSES = ['technical', 'dependency', 'requirement', 'approval', 'security', 'authentication', 'environment', 'resource', 'external'];
+export function blockerClass(b) {
+  if (BLOCKER_CLASSES.includes(b.class)) return b.class;
+  if (BLOCKER_CLASSES.includes(b.kind) && b.kind !== 'external') return b.kind;
+  if (b.kind === 'decision') return 'approval';
+  if (b.kind === 'external') return b.source === 'gate' ? 'approval' : b.source === 'workspace' ? 'environment' : 'external';
+  return 'technical';
+}
+/** Classes that another attempt of the same agent does not solve: somebody has to change the machine or the access first. */
+export const PERMANENT = new Set(['environment', 'authentication']);
+/**
+ * The class of a failure, read from its message where it is obvious, or null. Checked in this order, because a message can
+ * name more than one thing: resources, access, the machine, then services outside the project.
+ */
+export function classifyFailure(text) {
+  const t = String(text ?? '');
+  if (!t.trim()) return null;
+  if (/\b(?:ENOSPC|EMFILE|ENFILE|ENOMEM)\b|no space left|disk (?:is )?full|out of memory|too many open files|quota exceeded/i.test(t)) return 'resource';
+  if (/\b(?:HTTP|status|code|error)[\s:]*40[13]\b|\b401 Unauthori[sz]ed|\b403 Forbidden|\bunauthori[sz]ed\b|\bforbidden\b|authentication (?:failed|required|error)|authentication_error|invalid (?:api[ _-]?key|token|credentials)|(?:token|credentials?) (?:has |have )?expired|not logged in|login required|permission denied \(publickey/i.test(t)) return 'authentication';
+  if (/\bENOENT\b|command not found|is not recognized as an internal or external command|is not recognized as the name of a cmdlet|no such file or directory|\bEACCES\b|executable (?:file )?not found/i.test(t)) return 'environment';
+  if (/\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH)\b|socket hang up|\b(?:HTTP|status|code|error)[\s:]*5\d\d\b|\b5\d\d (?:Internal Server Error|Bad Gateway|Service Unavailable|Gateway Time-?out)|service unavailable|\btimed out\b|\btimeout\b|rate limit/i.test(t)) return 'external';
+  return null;
+}
+/** What usually lies behind a failure of each class, when nobody described the cause. */
+const CAUSE = {
+  resource: 'The machine ran out of a resource (disk space, memory or open files)',
+  authentication: 'Access was refused: credentials are missing, wrong or expired',
+  environment: 'A program, file or permission the work needs is missing on this machine',
+  external: 'A service outside the project did not answer or failed',
+};
+
 /** Who has to act: the user, the coordinator, a named agent role ("agent:<role>") or an outside party ("external:<who>"). */
 const OWNER = /^(?:user|coordinator|agent:[\w-]{1,60}|external:[^\n]{1,120})$/;
 const ownerOf = (owner) => { const o = String(owner ?? '').trim(); if (o && !OWNER.test(o)) fail('BAD_OWNER', `"${clip(o, 60)}" is not an owner. Use user, coordinator, agent:<role> or external:<who>.`); return o; };
@@ -23,7 +60,28 @@ export function suggestedOwner(b) {
   if (b.owner) return b.owner;
   if (['decision', 'security'].includes(b.kind) || ['gate', 'import', 'outside', 'workspace'].includes(b.source)) return 'user';
   if (b.kind === 'external') return b.source === 'delivery' ? 'external:the pull request service or its reviewers' : 'user';
+  // Classes of this version: access, the machine, approvals and requirements are the user's to sort out.
+  const c = blockerClass(b);
+  if (['approval', 'requirement', 'security', 'authentication', 'environment', 'resource', 'external'].includes(c)) return 'user';
   return 'coordinator';
+}
+/** How much waiting on the blocker costs: high, medium or low. */
+export function blockerRiskLevel(b, affected = b.affected ?? [b.item, ...(b.affects ?? [])].filter(Boolean)) {
+  if (['high', 'medium', 'low'].includes(b.risk)) return b.risk;
+  if (['security', 'authentication'].includes(blockerClass(b))) return 'high';
+  return affected.length > 1 || b.source === 'delivery' ? 'medium' : 'low';
+}
+/** Options as { option, pros, cons }. Plain texts of earlier versions become options without pros and cons. */
+export const optionChoices = (options = []) => options.map((o) => (o && typeof o === 'object' ? { option: clip(String(o.option ?? ''), 400), pros: (Array.isArray(o.pros) ? o.pros : o.pros ? [o.pros] : []).map((x) => clip(String(x), 300)), cons: (Array.isArray(o.cons) ? o.cons : o.cons ? [o.cons] : []).map((x) => clip(String(x), 300)) } : { option: clip(String(o), 400), pros: [], cons: [] })).filter((o) => o.option);
+/**
+ * The tasks a blocker affects and the tasks that can go on without it, from the dependency map. affected is the blocked
+ * task and every task that depends on it, directly or not. alternatives are tasks outside that set that could start now.
+ */
+export function blockerImpact(ctx, d, b) {
+  const affected = b.item && d.items[b.item] ? [b.item, ...dependantsOf(d.items, b.item)] : [];
+  const out = new Set(affected); const approved = approvalCheck(ctx, d); const all = leaves(d.items);
+  const alternatives = all.filter((i) => !out.has(i.id) && readiness(d, i, { approved, deps: effectiveDeps(d.items, i, all) }).ready).map((i) => i.id);
+  return { affected, alternatives };
 }
 /** What waiting costs, when the analysis named nothing more specific. */
 export function blockerRisks(b) {
@@ -39,16 +97,27 @@ export function blockerRisks(b) {
 export const touchedAt = (b) => [b.at, ...(b.history ?? []).map((h) => h.at)].filter(Boolean).sort().at(-1);
 /** An open blocker nobody touched for blockers.staleHours. Shown as stale, so it is looked at again instead of waited on. */
 export const isStale = (ctx, b) => b.status === 'open' && ctx.now() - Date.parse(touchedAt(b)) > (ctx.config.blockers?.staleHours ?? 24) * 3_600_000;
-/** A blocker as it is shown. Records from earlier versions get the same fields. */
-export const blockerView = (ctx, b) => ({ ...b, owner: suggestedOwner(b), risks: blockerRisks(b), stale: isStale(ctx, b), touchedAt: touchedAt(b) });
+/** A blocker as it is shown. Records from earlier versions get the same fields. affected and alternatives are live. */
+export const blockerView = (ctx, b, d = ctx.state) => {
+  const live = d?.items ? blockerImpact(ctx, d, b) : { affected: b.affected ?? [], alternatives: b.alternatives ?? [] };
+  return { ...b, class: blockerClass(b), rootCause: b.rootCause || b.title, choices: b.choices ?? optionChoices(b.options), owner: suggestedOwner(b), risks: blockerRisks(b), risk: blockerRiskLevel(b, live.affected), ...live, stale: isStale(ctx, b), touchedAt: touchedAt(b) };
+};
 
-export function addBlocker(ctx, d, emit, { item = null, kind = 'technical', title, evidence = '', source = 'engine', options = [], recommended = '', findings = [], decision = null, codes = [], risks = [], owner = '' }) {
+/**
+ * Open a blocker. Callers of earlier versions pass kind, title, evidence, plain-text options and so on, and that still works.
+ * New fields: class (see BLOCKER_CLASSES; taken from kind when not given), rootCause, options as { option, pros, cons },
+ * risk (high, medium or low). affected and alternatives are worked out here and again whenever the blocker is shown.
+ * options keeps the plain option texts that the terminal and the dashboard show; choices holds them with pros and cons.
+ */
+export function addBlocker(ctx, d, emit, { item = null, kind = 'technical', class: cls = '', title, evidence = '', rootCause = '', source = 'engine', options = [], recommended = '', findings = [], decision = null, codes = [], risks = [], risk = '', owner = '' }) {
   title = clip(title, 500); const same = openBlockers(d).find((b) => b.item === item && b.title === title);
   if (same) return same;
   const n = (d.meta.blockerSeq ?? 0) + 1; d.meta.blockerSeq = n;
-  const at = nowIso(ctx.now());
-  const b = { id: `B-${n}`, item, kind, title, evidence: clip(evidence, 2000), source, options, recommended, findings, decision, codes, affects: item && d.items[item] ? dependantsOf(d.items, item) : [], status: 'open', at, history: [{ at, event: 'opened' }] };
-  Object.assign(b, { risks: risks.map((r) => clip(r, 500)), owner: ownerOf(owner) }); b.risks = blockerRisks(b); b.owner = suggestedOwner(b);
+  const at = nowIso(ctx.now()); const choices = optionChoices(options);
+  const b = { id: `B-${n}`, item, kind, title, evidence: clip(evidence, 2000), source, options: choices.map((o) => o.option), choices, recommended, findings, decision, codes, affects: item && d.items[item] ? dependantsOf(d.items, item) : [], status: 'open', at, history: [{ at, event: 'opened' }] };
+  b.class = blockerClass({ ...b, class: cls }); b.rootCause = clip(rootCause || (cls && CAUSE[b.class]) || title, 1000);
+  Object.assign(b, blockerImpact(ctx, d, b));
+  Object.assign(b, { risks: risks.map((r) => clip(r, 500)), owner: ownerOf(owner) }); b.risks = blockerRisks(b); b.owner = suggestedOwner(b); b.risk = blockerRiskLevel({ ...b, risk }, b.affected);
   d.blockers[b.id] = b;
   // A hold of the user stays theirs. The blocker is open beside it and takes over when the hold is released.
   if (item && d.items[item] && !isVerified(d.items[item]) && !['on_hold', 'deferred'].includes(d.items[item].hold?.kind)) d.items[item].hold = { kind: 'blocked', reason: b.title, blocker: b.id, at };
@@ -83,14 +152,19 @@ export function resolveBlocker(ctx, d, emit, id, { resolution, evidence = '', by
  * Record an analysis of an open blocker: risks, who has to act, the options and the recommendation. It changes nothing
  * else, so an analysis never carries out what it recommends. Recording it counts as touching the blocker.
  */
-export function analyseBlocker(ctx, d, emit, id, { risks = [], owner = '', options = [], recommended = '', note = '' }) {
+export function analyseBlocker(ctx, d, emit, id, { risks = [], owner = '', options = [], recommended = '', note = '', rootCause = '', class: cls = '', risk = '' }) {
   const b = d.blockers[id];
   if (!b) fail('UNKNOWN_BLOCKER', `There is no blocker ${id}.`);
   if (b.status !== 'open') fail('NOT_OPEN', `${id} is ${b.status} already.`);
-  if (!risks.length && !owner && !options.length && !recommended && !note) fail('NO_ANALYSIS', 'Give at least one of --risk, --owner, --option, --recommended or --note.');
+  if (!risks.length && !owner && !options.length && !recommended && !note && !rootCause && !cls && !risk) fail('NO_ANALYSIS', 'Give at least one of --risk, --owner, --option, --recommended or --note.');
+  if (cls && !BLOCKER_CLASSES.includes(cls)) fail('BAD_CLASS', `"${clip(cls, 40)}" is not a blocker class. Use one of: ${BLOCKER_CLASSES.join(', ')}.`);
+  if (risk && !['high', 'medium', 'low'].includes(risk)) fail('BAD_RISK', 'The risk is high, medium or low.');
   if (risks.length) b.risks = risks.map((r) => clip(r, 500));
   if (owner) b.owner = ownerOf(owner);
-  if (options.length) b.options = options.map((o) => clip(o, 400));
+  if (options.length) { b.choices = optionChoices(options); b.options = b.choices.map((o) => o.option); }
+  if (rootCause) b.rootCause = clip(rootCause, 1000);
+  if (cls) b.class = cls;
+  if (risk) b.risk = risk;
   if (recommended) b.recommended = clip(recommended, 1000);
   b.history.push({ at: nowIso(ctx.now()), event: 'analysed', ...(note ? { note: clip(note, 1000) } : {}) });
   emit('blocker.analysed', { item: b.item, summary: `${b.id} analysed: ${suggestedOwner(b)} has to act${b.recommended ? `. Recommended: ${clip(b.recommended, 160)}` : ''}` });

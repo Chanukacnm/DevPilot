@@ -1,14 +1,14 @@
 // Approvals. The engine writes requests; only input typed or chosen by the user can answer them (see hooks/hook.mjs).
 // An approval is bound to exactly what was shown: if the scope or the policies change afterwards, it no longer counts.
 import { clip, fail, hashOf, nowIso, sha256 } from './util.mjs';
-import { policyFingerprint } from './config.mjs';
+import { policyFingerprint, withDesignPolicy } from './config.mjs';
 import { ancestors, leaves } from './plan.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
 
 const ID = 'A-\\d{1,6}';
 
 export function requestApproval(ctx, d, emit, { kind, title, details = [], binding, items = null, decision = null, item = null }) {
-  const same = Object.values(d.approvals).find((a) => a.status === 'pending' && a.kind === kind && a.item === item && a.decision === decision && (!['gate', 'plugin'].includes(kind) || a.title === title));
+  const same = Object.values(d.approvals).find((a) => a.status === 'pending' && a.kind === kind && a.item === item && a.decision === decision && (!['gate', 'plugin'].includes(kind) || a.title === title) && (kind !== 'design' || a.items?.gate === items?.gate));
   if (same && same.binding === binding) return same;
   if (same) { same.status = 'superseded'; same.closedAt = nowIso(ctx.now()); }
   const n = (d.meta.approvalSeq ?? 0) + 1;
@@ -26,7 +26,7 @@ export function requestScopeApproval(ctx, d, emit) {
   const c = ctx.config; const work = projectWork(leaves(d.items));
   const items = Object.fromEntries(all.map((i) => [i.id, i.scope]));
   const documents = Object.fromEntries(Object.values(d.stages).filter((s) => s.document && s.hash).map((s) => [s.document, s.hash]));
-  const policy = policyFingerprint(c); const binding = hashOf({ items, policy, documents });
+  const policy = policyFingerprint(c, d); const binding = hashOf({ items, policy, documents });
   // What the user turned down is not asked again. It is asked when the plan or the policies are different.
   const no = Object.values(d.approvals).filter((a) => a.kind === 'scope').at(-1); if (no?.status === 'rejected' && no.binding === binding) return null;
   const details = [
@@ -49,6 +49,8 @@ export function resolveApproval(ctx, d, emit, id, answer, { source, session = nu
   if (!a) fail('UNKNOWN_APPROVAL', `There is no approval request ${id}.`);
   if (a.status !== 'pending') return { changed: false, approval: a };
   if (!['user-prompt', 'user-question'].includes(source)) fail('NOT_USER_INPUT', 'Only the user can answer an approval request. Type "approve <id>" in the chat.');
+  // A design is shown as files, not in a dialog, so a choice in a dialog cannot show what is approved.
+  if (a.kind === 'design' && source !== 'user-prompt') fail('NOT_USER_INPUT', `A design is approved only by typing "approve ${a.id}" or "reject ${a.id} <what to change>" in the chat.`);
   a.status = answer;
   a.closedAt = nowIso(ctx.now());
   a.note = clip(note, 1000); a.evidence = { source, session, text: clip(text, 300), hash: sha256(text) };
@@ -87,7 +89,9 @@ export function parseAnswer(prompt) {
 }
 
 export function scopeApproval(ctx, d = ctx.state) {
-  const policy = ctx.policy ?? policyFingerprint(ctx.config); // a capability task has other test settings, not other policies
+  // A capability task has other test settings, not other policies. Its fingerprint was made without the state, so the
+  // design settings of a project with design stages are added here.
+  const policy = ctx.policy !== undefined ? withDesignPolicy(ctx.policy, ctx.config, d) : policyFingerprint(ctx.config, d);
   const list = Object.values(d.approvals).filter((a) => a.kind === 'scope' && a.status === 'approved');
   return { current: list.filter((a) => a.items.policy === policy), outdated: list.filter((a) => a.items.policy !== policy) };
 }
@@ -97,16 +101,29 @@ export function approvalCheck(ctx, d = ctx.state) {
   if (ctx.config.mode === 'advisory') return () => false;
   const { current } = scopeApproval(ctx, d);
   const covered = (it) => current.some((a) => a.items.scope[it.id] === it.scope);
+  const held = designHold(ctx, d);
   const single = new Set(Object.values(d.approvals).filter((a) => a.kind === 'task' && a.status === 'approved').map((a) => `${a.item}:${a.binding}`));
   return (item) => {
     // Improving its own tools is part of the approved policies. It never needs a separate approval and never adds scope.
     if (isCapability(item)) return ctx.config.capabilities.enabled && current.length > 0;
+    if (held.length && item.verification !== 'verified' && ancestors(d.items, item).some((n) => held.some((k) => n[k]?.length))) return false;
     if (ctx.config.mode === 'strict' && !single.has(`${item.id}:${item.scope}`)) return false;
     if (covered(item)) return true;
     // A micro-task added later is a breakdown of an approved task, as long as it claims no new requirement or higher risk.
     const parent = item.kind === 'micro' ? ancestors(d.items, item)[1] : null;
     return !!parent && covered(parent) && !(item.risk === 'high' && parent.risk !== 'high') && (item.requirements ?? []).every((r) => (parent.requirements ?? []).includes(r));
   };
+}
+
+/**
+ * Design IDs whose gate is not approved now, because the design changed after the approval, is being revised, or its
+ * recorded files were changed outside DevPilot. Tasks that name them wait. Read from the gates in the saved state, not
+ * from the setting, so turning design first off never releases work that was designed; requirement changes are handled
+ * by planning again.
+ */
+function designHold(ctx, d) {
+  const REFS = { design: ['screens', 'components'], architecture: ['entities', 'dtos', 'endpoints', 'architecture'] };
+  return Object.values(d.stages ?? {}).filter((s) => REFS[s.gate] && s.status !== 'skipped' && (s.tampered?.length || !(s.status === 'done' && d.approvals[s.approval]?.status === 'approved'))).flatMap((s) => REFS[s.gate]);
 }
 
 export const earlyExitApproved = (ctx, d = ctx.state) => ctx.config.review.earlyExit && scopeApproval(ctx, d).current.length > 0;

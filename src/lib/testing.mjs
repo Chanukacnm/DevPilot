@@ -8,11 +8,13 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { ImpactGraph } from './impact.mjs';
-import { clip, fail, hashOf, insideRoot, matchesAny, nowIso, redact, shortId, toPosix, uniq } from './util.mjs';
+import { ImpactGraph, frontendChanges } from './impact.mjs';
+import { clip, fail, hashOf, insideRoot, matchesAny, nowIso, redact, sha256, shortId, toPosix, uniq } from './util.mjs';
 import { leftOut, taskDir } from './workspace.mjs';
 import { sensitiveFiles } from './review.mjs';
 import { leaves } from './plan.mjs';
+import { ARTIFACT_DIR, approvedVersion, artifactFile, readManifest, refsOf } from './artifacts.mjs';
+import { VISUAL_CATEGORY, comparePng, encodePng, percent, visualSettings, visualVerdict } from './visual.mjs';
 
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
 
@@ -32,7 +34,8 @@ export function listUnits(config, files) {
       out.set(f, { id: f, file: f, command: d.command.map((a) => a.replaceAll('{file}', testName(d.command, f))), kind: d.kind, scope: 'affected', cwd: '.', timeoutSeconds: d.timeoutSeconds, resources: d.resources, deterministic: d.deterministic });
     }
   }
-  for (const u of config.tests.units) out.set(u.id, { ...u });
+  // A visual check may come from a configuration written before its fields were known: missing values get their defaults.
+  for (const u of config.tests.units) out.set(u.id, u.kind === 'visual' ? { cwd: '.', scope: 'affected', timeoutSeconds: 600, resources: [], ...u, ...visualSettings(u) } : { ...u });
   return [...out.values()];
 }
 
@@ -67,7 +70,7 @@ export function validEvidence(state, unit, print, tree = null) {
 export const latestResult = (state, unit, print) => Object.values(state.evidence).filter((e) => e.unit === unit.id && e.fingerprint === print).sort((a, b) => b.n - a.n)[0] ?? null;
 
 /** Decide what must hold for a change, what can be reused and what has to run. */
-export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected', state = ctx.state, tree = null }) {
+export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected', state = ctx.state, tree = null, screens = null }) {
   const started = performance.now();
   const { graph, units } = buildGraph(ctx, dir);
   const touched = new Set(changed);
@@ -77,9 +80,17 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
   const gone = changed.filter((f) => !graph.files.has(f)); // a deleted file is in nobody's closure, so look at names too
   const mapped = new Set(ctx.config.tests.mappings.filter((m) => changed.some((f) => matchesAny(f, m.paths))).flatMap((m) => m.units));
   // The full run before delivery is the safety net for everything the analysis cannot see, so there it is not asked.
-  const whole = scope === 'delivery' && ctx.config.tests.deliveryScope === 'all' ? tree ?? 'unknown' : null; const selected = [];
+  const whole = scope === 'delivery' && ctx.config.tests.deliveryScope === 'all' ? tree ?? 'unknown' : null; const selected = []; const skipped = [];
   for (const u of units) {
     if (u.scope === 'delivery' && scope !== 'delivery') continue;
+    if (u.kind === 'visual') {
+      const v = selectVisual(ctx, u, { dir, changed, named, mapped, scope, screens });
+      if (v.skip) { skipped.push({ unit: u.id, reason: v.skip }); continue; }
+      const print = hashOf({ check: fingerprint(ctx, graph, u), design: v.visual.design.hash, screens: v.visual.screens, viewports: v.visual.viewports, threshold: v.visual.threshold });
+      const prior = validEvidence(state, u, print, whole);
+      selected.push({ whole, tree, unit: u, reason: v.reason, fingerprint: print, files: graph.closure(u).files.size, prior, action: prior?.status === 'PASSED' ? 'reuse' : 'run', visual: v.visual });
+      continue;
+    }
     const c = graph.closure(u);
     let reason = null;
     if (scope === 'delivery' && ctx.config.tests.deliveryScope === 'all') reason = 'required before delivery';
@@ -96,7 +107,7 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
     selected.push({ whole, tree, unit: u, reason, fingerprint: print, files: c.files.size, prior, action: prior?.status === 'PASSED' ? 'reuse' : 'run' });
   }
   const missing = named.filter((n) => !units.some((u) => n === u.id || (u.file && matchesAny(u.file, n))));
-  const out = { selected, total: units.filter((u) => scope === 'delivery' || u.scope !== 'delivery').length, missing, selectionMs: Math.round(performance.now() - started), broad: broad.length > 0 || sensitive.length > 0 };
+  const out = { selected, skipped, total: units.filter((u) => scope === 'delivery' || u.scope !== 'delivery').length, missing, selectionMs: Math.round(performance.now() - started), broad: broad.length > 0 || sensitive.length > 0 };
   return Object.defineProperty(out, 'graph', { value: graph, enumerable: false });
 }
 
@@ -157,13 +168,16 @@ function stopTree(child) {
   else { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } }
 }
 
-export async function execute(unit, dir) {
+/** `extra` adds variables for this run only, such as where a visual check writes its screenshots. */
+export async function execute(unit, dir, extra = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'devpilot-run-'));
   const cmd = resolveCommand(unit.command);
   const cwd = insideRoot(dir, unit.cwd || '.').abs;
   const port = await freePort();
   const env = { ...process.env, TMP: tmp, TEMP: tmp, TMPDIR: tmp, DEVPILOT_TEST_PORT: String(port), CI: process.env.CI ?? '1', NO_COLOR: '1', FORCE_COLOR: '0' };
   delete env.NODE_TEST_CONTEXT; // set by an outer "node --test"; it would make an inner run report nothing
+  for (const k of Object.keys(env)) if (k.startsWith('DEVPILOT_VISUAL_')) delete env[k]; // only what this run sets
+  Object.assign(env, extra);
   const started = Date.now();
   const r = await new Promise((resolve) => {
     let out = ''; let tail = ''; let cut = false; let timedOut = false; let timer = null; let late = null;
@@ -199,7 +213,7 @@ export async function execute(unit, dir) {
 export function relatedFindings(d, item, unit) {
   if (!item) return [];
   const named = (f) => (f.tests ?? []).some((t) => t === unit.id || (unit.file && t === unit.file));
-  return Object.values(d.findings).filter((f) => f.item === item.id && (f.key === `test:${unit.id}` || named(f) || f.status === 'FIXED')).map((f) => f.id);
+  return Object.values(d.findings).filter((f) => f.item === item.id && (f.key === `test:${unit.id}` || String(f.key ?? '').startsWith(`visual:${unit.id}:`) || named(f) || f.status === 'FIXED')).map((f) => f.id);
 }
 /** Acceptance criteria and findings of an evidence record. Records of earlier versions have none. */
 export const evidenceLinks = (e) => ({ acceptance: e.acceptance ?? [], findings: e.findings ?? [] });
@@ -233,6 +247,7 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
     d.evidence[id] = {
       id, n, unit: s.unit.id, kind: s.unit.kind, item: item?.id ?? null, cycle: item?.cycle ?? null, purpose, acceptance: (d.items[item?.id]?.acceptance ?? []).map((a) => a.id), findings: relatedFindings(d, item, s.unit), phase: purpose === 'delivery' ? 'delivery suite' : failedBefore ? 'corrected or repeated run' : 'first run', reason: s.reason, command: s.unit.command.join(' '),
       commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, environment: environmentOf(ctx.config, s.unit), status: r.status, state: r.status === 'CHANGED' ? 'REQUIRES_RETEST' : r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
+      ...(r.visual ? { visual: r.visual } : {}),
     };
     for (const e of Object.values(d.evidence)) if (e.unit === s.unit.id && e.n < n && e.validity === 'valid' && e.fingerprint !== s.fingerprint) Object.assign(e, { validity: 'superseded by newer content', state: 'INVALIDATED' });
     delete d.runs[key];
@@ -248,7 +263,7 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
         const c = claim(s);
         if (c.prior) { results.push({ unit: s.unit.id, status: 'VALID_REUSED', evidence: c.prior.id, reason: s.reason, why: `Nothing this check depends on has changed since ${c.prior.id}` }); break; }
         if (c.wait) { await new Promise((r) => setTimeout(r, 150)); continue; }
-        let r; try { r = moved(s.unit) ?? await execute(s.unit, dir); const now = r.status === 'CHANGED' ? null : moved(s.unit); if (now) r = { ...r, status: 'CHANGED', note: now.note }; } catch (e) { r = { status: 'FAILED', exitCode: null, counts: null, note: e.message, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, output: redact(e.message) }; }
+        let r; try { r = moved(s.unit) ?? (s.visual ? await runVisual(ctx, s, dir, { item, purpose }) : await execute(s.unit, dir)); const now = r.status === 'CHANGED' ? null : moved(s.unit); if (now) r = { ...r, status: 'CHANGED', note: now.note }; } catch (e) { r = { status: 'FAILED', exitCode: null, counts: null, note: e.message, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, output: redact(e.message) }; }
         const ev = record(s, r, c.key);
         results.push({ unit: s.unit.id, status: ev.status, evidence: ev.id, reason: s.reason, durationMs: ev.durationMs, note: ev.note });
         break;
@@ -288,7 +303,172 @@ function outsideImports(ctx, item, graph, files) {
 export function taskSelection(ctx, item, { complete = false } = {}) {
   const snap = ctx.state.snapshots[item.snapshot];
   // Only a separate working copy holds exactly the snapshot. In the shared folder other uncommitted files are present too.
-  const selection = selectChecks(ctx, { dir: taskDir(ctx, item), changed: snap?.files ?? [], named: item.tests, tree: item.workspace ? snap?.tree ?? null : null });
+  const selection = selectChecks(ctx, { dir: taskDir(ctx, item), changed: snap?.files ?? [], named: item.tests, tree: item.workspace ? snap?.tree ?? null : null, screens: refsOf(ctx.state.items, item).screens });
   if (complete) { selection.ignored = leftOut(ctx, item, selection.graph.notTracked(snap?.files ?? [])); selection.outside = outsideImports(ctx, item, selection.graph, snap?.files ?? []); }
   return selection;
+}
+
+// ---- visual checks ------------------------------------------------------------------------------------------------------
+// A check of kind "visual" runs the project's own screenshot command (DevPilot bundles no browser). The command gets
+// DEVPILOT_VISUAL_OUT (an empty folder), DEVPILOT_VISUAL_SCREENS (S-n IDs, comma separated) and DEVPILOT_VISUAL_VIEWPORTS
+// (widths), and writes <S-n>-<width>.png for each. Run once more with DEVPILOT_VISUAL_PROTOTYPE set to the approved
+// prototype, it renders the expected images. Those are kept per approved version, so they are made once.
+
+const VISUAL_DIR = `${ARTIFACT_DIR}/visual-tests`;
+const isFile = (p) => !!fs.statSync(p, { throwIfNoEntry: false })?.isFile();
+const safeName = (x) => String(x ?? '').replace(/[^\w.-]+/g, '_').slice(0, 60) || 'run';
+
+/** The approved UI design a visual check compares with, or { reason } when there is none that can be used. */
+export function approvedDesign(root) {
+  const v = approvedVersion(readManifest(root), 'ui-design');
+  if (!v) return { reason: 'there is no approved UI design to compare with' };
+  if (!v.files.some((f) => f.path === 'prototype/index.html')) return { reason: `UI design version ${v.v} has no prototype` };
+  let prototype; try { prototype = artifactFile(root, 'ui-design', v.v, 'prototype/index.html'); } catch (e) { return { reason: `the approved prototype cannot be used: ${e.message}` }; }
+  let screensFile = null; try { screensFile = artifactFile(root, 'ui-design', v.v, 'screens.json'); } catch { /* the screens are known from the manifest */ }
+  return { v: v.v, hash: v.hash, screens: v.ids?.screens ?? [], prototype, screensFile };
+}
+
+/** Is a visual check needed: when the task builds screens, or a file that changes what users see was changed. */
+function selectVisual(ctx, u, { dir, changed, named, mapped, scope, screens }) {
+  const design = approvedDesign(ctx.root ?? dir); if (design.reason) return { skip: design.reason };
+  const asked = Array.isArray(screens) ? screens : []; const own = asked.filter((x) => design.screens.includes(x)); const all = design.screens;
+  let reason = null; let list = own.length ? own : all;
+  if (scope === 'delivery' && ctx.config.tests.deliveryScope === 'all') { reason = 'required before delivery'; list = all; }
+  else if (mapped.has('*') || mapped.has(u.id)) reason = 'project mapping';
+  else if (named.includes(u.id)) reason = 'named by the task';
+  else if (own.length) reason = `the task builds ${own.join(', ')}`;
+  else { const hit = frontendChanges(changed, u)[0]; if (hit) { reason = `frontend file changed: ${hit}`; list = all; } }
+  if (!reason) return { skip: asked.length ? `the screens the task names (${asked.join(', ')}) are not in approved UI design version ${design.v}, and no frontend file changed` : 'the task names no screen and changes no frontend file' };
+  if (!list.length) return { skip: `approved UI design version ${design.v} defines no screens` };
+  const { threshold, viewports } = visualSettings(u);
+  return { reason, visual: { screens: list, viewports, threshold, design: { v: design.v, hash: design.hash }, prototype: design.prototype, screensFile: design.screensFile } };
+}
+
+/** Project files the command names, such as the screenshot script, by content: a changed script renders the prototype again. */
+function commandFiles(dir, unit) {
+  const cwd = path.resolve(dir, unit.cwd || '.'); const out = {};
+  for (const a of unit.command.slice(1)) {
+    const p = path.resolve(cwd, a.replace(/^--?[\w-]+=/, '')); const rel = path.relative(dir, p);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    const st = fs.statSync(p, { throwIfNoEntry: false }); if (st?.isFile() && st.size <= 2 * 1024 * 1024) out[toPosix(rel)] = hashOf(fs.readFileSync(p).toString('base64'));
+  }
+  return out;
+}
+
+/** SHA-256 of the expected images of one folder as the state recorded them when they were rendered, by file name. */
+function recordedExpected(ctx, rel) {
+  let ev = {}; try { ev = ctx.state?.evidence ?? {}; } catch { /* without a state nothing was recorded */ }
+  const out = {};
+  for (const e of Object.values(ev).sort((a, b) => (a?.n ?? 0) - (b?.n ?? 0))) { const x = e?.visual?.expected; if (x?.dir === rel && x.hashes && typeof x.hashes === 'object') Object.assign(out, x.hashes); }
+  return out;
+}
+const hashesOf = (abs, names) => Object.fromEntries(names.filter((n) => isFile(path.join(abs, n))).map((n) => [n, sha256(fs.readFileSync(path.join(abs, n)))]));
+
+/**
+ * Expected images of the approved prototype. Rendered only for the screens and widths that are missing for this version.
+ * An image is reused only while it has the hash recorded in the state when it was rendered. One that differs was changed
+ * outside DevPilot (the project's screenshot command could write there): it is rendered again and named in `changed`.
+ */
+async function renderExpected(ctx, s, dir, vars) {
+  const root = ctx.root ?? dir; const v = s.visual;
+  const key = hashOf({ design: v.design.hash, command: s.unit.command, cwd: s.unit.cwd ?? '.', files: commandFiles(dir, s.unit) }).slice(0, 16);
+  const rel = path.posix.join(VISUAL_DIR, 'expected', `v${v.design.v}-${key}`); const abs = path.join(root, rel);
+  const names = v.screens.flatMap((sc) => v.viewports.map((w) => `${sc}-${w}.png`)); const known = recordedExpected(ctx, rel); const changed = [];
+  for (const [n, h] of Object.entries(hashesOf(abs, names))) { if (known[n] === h) continue; if (known[n]) changed.push(n); fs.rmSync(path.join(abs, n), { force: true }); } // an image without a record is not trusted either
+  const missing = v.screens.filter((sc) => v.viewports.some((w) => !isFile(path.join(abs, `${sc}-${w}.png`))));
+  if (!missing.length) return { rel, abs, reused: true, exitCode: null, durationMs: 0, note: null, output: '', hashes: hashesOf(abs, names), changed };
+  const tmp = `${abs}.${shortId()}.tmp`; fs.mkdirSync(tmp, { recursive: true }); fs.mkdirSync(abs, { recursive: true });
+  let r;
+  try {
+    r = await execute(s.unit, dir, { ...vars, DEVPILOT_VISUAL_SCREENS: missing.join(','), DEVPILOT_VISUAL_OUT: tmp, DEVPILOT_VISUAL_PROTOTYPE: v.prototype });
+    // Only a render that succeeded is kept, so a broken one is not reused for this version.
+    if (r.exitCode === 0 && r.status !== 'FAILED') for (const sc of missing) for (const w of v.viewports) { const n = `${sc}-${w}.png`; if (isFile(path.join(tmp, n)) && !isFile(path.join(abs, n))) fs.renameSync(path.join(tmp, n), path.join(abs, n)); }
+  } finally { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); }
+  const ok = r.exitCode === 0 && r.status !== 'FAILED';
+  fs.writeFileSync(path.join(abs, `render-${Date.now()}.json`), `${JSON.stringify({ design: v.design, prototype: toPosix(path.relative(root, v.prototype)), command: s.unit.command.join(' '), screens: missing, viewports: v.viewports, exitCode: r.exitCode, status: r.status, note: r.note, durationMs: r.durationMs, at: nowIso() }, null, 2)}\n`);
+  return { rel, abs, reused: false, exitCode: r.exitCode, durationMs: r.durationMs, note: ok ? null : `rendering the prototype failed: ${r.note ?? `exit code ${r.exitCode}`}`, output: r.output, hashes: hashesOf(abs, names), changed };
+}
+
+const describeRow = (x) => `${x.screen} at ${x.width}px: ${x.error ? `not compared: ${x.error}` : x.layout ? `layout difference: the screenshot is ${x.layout.actual.width}x${x.layout.actual.height}, the prototype ${x.layout.expected.width}x${x.layout.expected.height}` : `${percent(x.diffRatio)} of pixels differ (threshold ${percent(x.threshold)}): ${x.verdict === 'pass' ? 'within the threshold' : x.verdict === 'difference' ? 'above the threshold' : 'above three times the threshold'}`}`;
+
+/** Take the screenshots, render the prototype when needed, and compare. Returns a result like execute(), with `visual`. */
+async function runVisual(ctx, s, dir, { item, purpose }) {
+  const root = ctx.root ?? dir; const v = s.visual; const started = Date.now();
+  const rel = path.posix.join(VISUAL_DIR, safeName(item?.id ?? purpose), `run-${nowIso(started).replace(/[:.]/g, '-')}-${shortId(2)}`); const out = path.join(root, rel);
+  fs.mkdirSync(out, { recursive: true });
+  const vars = { DEVPILOT_VISUAL_SCREENS: v.screens.join(','), DEVPILOT_VISUAL_VIEWPORTS: v.viewports.join(','), ...(v.screensFile ? { DEVPILOT_VISUAL_SCREENS_FILE: v.screensFile } : {}) };
+  const expected = await renderExpected(ctx, s, dir, vars);
+  // The comparison uses the expected images as they were checked, held in memory: the screenshot command runs next and
+  // could write into the folder. What it changed there is put back and reported.
+  const held = new Map(Object.keys(expected.hashes).map((n) => [n, fs.readFileSync(path.join(expected.abs, n))]));
+  const r = await execute(s.unit, dir, { ...vars, DEVPILOT_VISUAL_OUT: out });
+  for (const [n, buf] of held) { const p = path.join(expected.abs, n); if (!isFile(p) || sha256(fs.readFileSync(p)) !== expected.hashes[n]) { expected.changed.push(n); fs.writeFileSync(p, buf); } }
+  // What counts is the exit code and the images. A screenshot script need not report tests in a form that is counted.
+  const commandOk = r.exitCode === 0 && r.status !== 'FAILED'; const results = [];
+  const at = (p) => toPosix(path.relative(root, p));
+  if (commandOk) {
+    for (const screen of v.screens) for (const width of v.viewports) {
+      const name = `${screen}-${width}.png`; const a = path.join(out, name); const e = path.join(expected.abs, name);
+      const row = { screen, width, diffRatio: null, threshold: v.threshold, pass: false, verdict: null, expected: at(e), actual: at(a) };
+      if (!isFile(a)) row.error = `the screenshot command did not write ${name}`;
+      else if (!held.has(name)) row.error = `there is no expected image ${name}${expected.note ? `: ${expected.note}` : ': the prototype render did not write it'}`;
+      else {
+        const c = comparePng(held.get(name), fs.readFileSync(a), { diff: true });
+        if (!c.ok) row.error = `${c.which} image: ${c.error}`;
+        else if (c.layout) Object.assign(row, { layout: c.layout, verdict: 'must-fix' });
+        else {
+          Object.assign(row, { diffRatio: c.diffRatio, differing: c.differing, pixels: c.width * c.height, verdict: visualVerdict(c.diffRatio, v.threshold) }); row.pass = row.verdict === 'pass';
+          if (c.differing) { const file = path.join(out, `${screen}-${width}.diff.png`); fs.writeFileSync(file, encodePng(c.diffImage)); row.diffImage = at(file); }
+        }
+      }
+      results.push(row);
+    }
+  }
+  const visual = { out: rel, design: v.design, screens: v.screens, viewports: v.viewports, threshold: v.threshold, commandOk, expected: { dir: expected.rel, reused: expected.reused, exitCode: expected.exitCode, durationMs: expected.durationMs, note: expected.note, hashes: expected.hashes, ...(expected.changed.length ? { changed: uniq(expected.changed) } : {}) }, screenshots: { exitCode: r.exitCode, durationMs: r.durationMs }, results };
+  fs.writeFileSync(path.join(out, 'result.json'), `${JSON.stringify({ unit: s.unit.id, task: item?.id ?? null, command: s.unit.command.join(' '), ...visual }, null, 2)}\n`);
+  const errors = results.filter((x) => x.error); const must = results.filter((x) => x.verdict === 'must-fix'); const above = results.filter((x) => x.verdict === 'difference');
+  let status = 'PASSED'; let note = null;
+  if (!commandOk) { status = 'FAILED'; note = `The screenshot command failed: ${r.note ?? `exit code ${r.exitCode}`}`; }
+  else if (errors.length) { status = 'FAILED'; note = `${errors.length} comparison(s) could not be made. ${describeRow(errors[0])}`; }
+  else if (must.length) { status = 'FAILED'; note = `Visual difference: ${must.slice(0, 3).map(describeRow).join('; ')}`; }
+  else if (above.length) note = `${above.length} screenshot(s) differ above the threshold but within three times it: ${above.slice(0, 3).map(describeRow).join('; ')}`;
+  const output = [expected.reused ? `[prototype render] reused ${expected.rel}` : `[prototype render] exit ${expected.exitCode}\n${expected.output}`, `[screenshots] exit ${r.exitCode}\n${r.output}`, `[comparison] ${rel}/result.json`, ...results.map(describeRow)].join('\n');
+  return { status, exitCode: r.exitCode, counts: r.counts, note, startedAt: nowIso(started), endedAt: nowIso(), durationMs: Date.now() - started, output: redact(output), visual };
+}
+
+/**
+ * Findings for the visual differences in these results, for the step that turns test results into findings. One per
+ * screen and width above the threshold, so the fixer gets the exact files. must-fix (above three times the threshold, or
+ * a different size) is high and blocks; otherwise medium. A medium difference whose risk the user accepted is not raised
+ * again unless it grew. `covers` lists the checks whose failure these findings fully explain, so no second finding is
+ * needed for the failed check itself.
+ */
+export function visualProblems(d, item, results) {
+  const problems = []; const covers = new Set();
+  for (const r of results) {
+    const e = r.evidence ? d.evidence[r.evidence] : null; const v = e?.visual; if (!v || !Array.isArray(v.results)) continue;
+    // Expected images that did not have their recorded hash. They were rendered again or put back, so the comparison is
+    // sound; the finding says that something outside DevPilot wrote there. Low severity: nothing for a fixer to change.
+    const changed = Array.isArray(v.expected?.changed) ? v.expected.changed : [];
+    if (changed.length) problems.push({ key: `visual-expected:${r.unit}`, unit: r.unit, source: 'test', category: VISUAL_CATEGORY, responsibility: 'R5', severity: 'low', must: false, tests: [r.unit],
+      title: `The expected images of ${r.unit} were changed outside DevPilot: ${changed.slice(0, 6).join(', ')}`, expected: `The images rendered from UI design version ${v.design?.v} keep the SHA-256 recorded when they were rendered`, actual: `${changed.length} image(s) in ${v.expected.dir} had another content. They were rendered again or restored before the comparison`, evidence: `${r.evidence}: ${v.expected.dir}`,
+      correction: 'Check what writes into .devpilot/artifacts/visual-tests (for example the screenshot command writing to a fixed folder instead of DEVPILOT_VISUAL_OUT) and stop it' });
+    const diffs = v.results.filter((x) => !x.error && ['difference', 'must-fix'].includes(x.verdict));
+    if (diffs.length && v.commandOk && !v.results.some((x) => x.error)) covers.add(r.unit);
+    for (const x of diffs) {
+      const key = `visual:${r.unit}:${x.screen}-${x.width}`; const must = x.verdict === 'must-fix';
+      const accepted = item && Object.values(d.findings).find((f) => f.item === item.id && f.key === key && f.status === 'ACCEPTED_RISK');
+      if (accepted && !must && typeof accepted.measured?.diffRatio === 'number' && x.diffRatio <= accepted.measured.diffRatio) continue;
+      const files = [`result: ${v.out}/result.json`, `expected: ${x.expected}`, `actual: ${x.actual}`, ...(x.diffImage ? [`difference: ${x.diffImage}`] : [])];
+      problems.push({
+        key, unit: r.unit, source: 'test', category: VISUAL_CATEGORY, responsibility: 'R5', severity: must ? 'high' : 'medium', must, tests: [r.unit],
+        title: x.layout ? `${x.screen} at ${x.width}px: layout difference from the approved prototype (${x.layout.actual.width}x${x.layout.actual.height} instead of ${x.layout.expected.width}x${x.layout.expected.height})` : `${x.screen} at ${x.width}px: ${percent(x.diffRatio)} of pixels differ from the approved prototype (threshold ${percent(x.threshold)})`,
+        expected: `The screen matches UI design version ${v.design.v} within ${percent(x.threshold)} of pixels`,
+        actual: describeRow(x), evidence: `${r.evidence}: ${files.join('; ')}`,
+        correction: `Compare ${x.actual} with ${x.expected}${x.diffImage ? ` (differences in red in ${x.diffImage})` : ''} and change the screen to match the approved design. If the difference is intended, it needs a design revision`,
+        measured: { screen: x.screen, width: x.width, diffRatio: x.diffRatio, threshold: x.threshold, layout: x.layout ?? null },
+      });
+    }
+  }
+  return { problems, covers };
 }

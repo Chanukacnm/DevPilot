@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "DevPilot Flow project configuration",
+  "title": "DevPilot project configuration",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -42,6 +42,35 @@
       ],
       "default": "autonomous",
       "description": "advisory: analysis and planning only. autonomous: implement the approved scope. strict: every task needs its own approval"
+    },
+    "workflow": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "quick-fix",
+        "feature",
+        "full",
+        "enterprise",
+        "team",
+        "audit",
+        "recovery"
+      ],
+      "default": "auto",
+      "description": "How the work is run, mapped onto the settings below. auto: as before. Change it with \"devpilot mode set <name>\""
+    },
+    "recoveryFrom": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "quick-fix",
+        "feature",
+        "full",
+        "enterprise",
+        "team",
+        "audit"
+      ],
+      "default": "auto",
+      "description": "Set by \"devpilot mode set recovery\": the workflow that \"devpilot resume\" returns to"
     },
     "sources": {
       "type": "object",
@@ -310,9 +339,11 @@
                   "build",
                   "e2e",
                   "performance",
+                  "visual",
                   "other"
                 ],
-                "default": "test"
+                "default": "test",
+                "description": "visual: the command writes screenshots, which are compared with the approved prototype"
               },
               "scope": {
                 "type": "string",
@@ -345,6 +376,30 @@
                   "type": "string"
                 },
                 "description": "Shared resources this check needs, such as a database"
+              },
+              "threshold": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Visual checks: the share of pixels that may differ (0.02 when not set)"
+              },
+              "viewports": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 120,
+                  "maximum": 10000
+                },
+                "uniqueItems": true,
+                "maxItems": 12,
+                "description": "Visual checks: screen widths in pixels (1280, 834 and 390 when not set)"
+              },
+              "screens": {
+                "type": "string",
+                "enum": [
+                  "auto"
+                ],
+                "description": "Visual checks: auto compares the screens the task builds, or every approved screen when a frontend file changed"
               }
             },
             "required": [
@@ -680,11 +735,40 @@
     "models": {
       "type": "object",
       "default": {},
+      "properties": {
+        "policy": {
+          "type": "string",
+          "enum": [
+            "manual",
+            "auto"
+          ],
+          "default": "manual",
+          "description": "manual: only a model named here for a role is requested, as before. auto: a tier is chosen from the risk of the work. A model named for a role always wins"
+        },
+        "light": {
+          "type": "string",
+          "default": "haiku",
+          "pattern": "^[A-Za-z0-9._\\[\\]-]{1,80}$",
+          "description": "Requested in auto for light work: documentation of normal risk, confirmation reviews with nothing changed. A Claude Code model alias"
+        },
+        "standard": {
+          "type": "string",
+          "default": "sonnet",
+          "pattern": "^[A-Za-z0-9._\\[\\]-]{1,80}$",
+          "description": "Requested in auto for ordinary work. A Claude Code model alias"
+        },
+        "strong": {
+          "type": "string",
+          "default": "opus",
+          "pattern": "^[A-Za-z0-9._\\[\\]-]{1,80}$",
+          "description": "Requested in auto for design stages, security reviews, high-risk and cross-module work and repeated failed fixes. A Claude Code model alias"
+        }
+      },
       "additionalProperties": {
         "type": "string",
         "pattern": "^[A-Za-z0-9._\\[\\]-]{1,80}$"
       },
-      "description": "Model by role, for example {\"code-reviewer\": \"opus\"}"
+      "description": "Model by role, for example {\"code-reviewer\": \"opus\"}, and the risk-based policy. The model is a request to Claude Code"
     },
     "dashboard": {
       "type": "object",
@@ -842,6 +926,89 @@
         "type": "string"
       },
       "description": "Scope that is deliberately left for later"
+    },
+    "design": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "firstEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Design first: requirements, UI/UX design, architecture and data model are reviewed and approved before the plan. New setups turn it on. Without this setting, projects keep their earlier stages"
+        },
+        "gates": {
+          "type": "array",
+          "default": [
+            "requirements",
+            "design",
+            "architecture"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "requirements",
+              "design",
+              "architecture"
+            ]
+          },
+          "description": "Documents the user approves before the next stage starts. The plan is always approved with the scope"
+        },
+        "interface": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "ui",
+            "none"
+          ],
+          "default": "auto",
+          "description": "auto: the requirements stage says whether the product has screens. ui or none decides it here"
+        }
+      }
+    },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "licenses": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "deny": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "description": "SPDX licence IDs that must not appear among dependencies. \"devpilot licenses\" fails when one does"
+            },
+            "review": {
+              "type": "array",
+              "default": [
+                "AGPL-3.0",
+                "GPL-3.0",
+                "SSPL-1.0"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "description": "SPDX licence IDs that are reported for a person to look at, without failing"
+            }
+          }
+        }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "retentionDays": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 36500,
+          "description": "How many days back \"devpilot audit export\" goes. 0 exports everything. The journal itself is never shortened"
+        }
+      }
     }
   }
 }

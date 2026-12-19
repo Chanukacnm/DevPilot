@@ -13,12 +13,14 @@ import { UNCHECKED, addFinding, findingsOf, isBlocking, readyToVerify, recordRev
 import { draftsDir, leftBehind, openWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { gitLock } from './commit.mjs';
 import { writePacket } from './packets.mjs';
-import { addBlocker } from './blockers.mjs';
-import { modelFor } from './config.mjs';
+import { PERMANENT, addBlocker, classifyFailure } from './blockers.mjs';
+import { modelRequest } from './config.mjs';
 import { isCapability, scoped } from './spaces.mjs';
 import { restricted } from './activation.mjs';
 import { renewLease } from './context.mjs';
 import { inspectCapability, matchCapabilities, recordProcedures, recordUse, requestCapability } from './capabilities.mjs';
+import { refsOf } from './artifacts.mjs';
+import { visualProblems } from './testing.mjs';
 
 const RESERVED_MINUTES = 10;
 export const ACTIVE = new Set(['reserved', 'running']);
@@ -31,7 +33,8 @@ export function capacity(ctx, d) {
   const active = activeWorkers(d);
   const shared = d.meta.team?.sharedRemaining;
   const limit = Math.max(0, c.maxWorkers - c.externalWorkers);
-  const free = Math.max(0, Math.min(limit - active.length, shared ?? Infinity));
+  // Recovery starts nothing new until the user resumes. Planning stages use this limit too.
+  const free = ctx.config.workflow === 'recovery' ? 0 : Math.max(0, Math.min(limit - active.length, shared ?? Infinity));
   return {
     limit, configured: c.maxWorkers, external: c.externalWorkers, active: active.length, free,
     reviewers: active.filter((w) => w.role === 'reviewer').length,
@@ -67,23 +70,42 @@ export function candidates(ctx, d) {
   return out;
 }
 
-function agentFor(item, role, scope) {
+function agentFor(item, role, scope, screens = []) {
   if (role === 'builder') return BUILDER_AGENT[item.role] ?? 'builder';
   if (role === 'fixer') return 'fixer';
   if (scope.mode === 'full') return 'code-reviewer';
-  if (item.risk === 'high' && /security/.test(scope.focus ?? '')) return 'security-reviewer';
-  if (/concurrency/.test(scope.focus ?? '') && aboutPerformance(item)) return 'performance-reviewer';
+  // The cycle's responsibility (review.mjs responsibilityOf) picks the specialist. A security cycle of a high-risk task, or
+  // of a change to a sensitive area, gets the security reviewer; a performance cycle of a task about speed or concurrency
+  // gets the performance reviewer. The final cycle of a task that builds approved screens gets the visual reviewer, and an
+  // architecture or edge-case cycle of interface work the accessibility reviewer. Records of earlier versions only had a
+  // focus text.
+  const covers = scope.covers ?? [];
+  if (covers.includes('R3') && (scope.securitySensitive ?? item.risk === 'high')) return 'security-reviewer';
+  if (!scope.covers && item.risk === 'high' && /security/.test(scope.focus ?? '')) return 'security-reviewer';
+  if ((covers.includes('R4') || /concurrency/.test(scope.focus ?? '')) && aboutPerformance(item)) return 'performance-reviewer';
+  if (covers.includes('R5') && screens.length) return 'visual-qa';
+  if ((covers.includes('R2') || covers.includes('R4')) && item.role === 'frontend') return 'accessibility-reviewer';
   return 'focused-reviewer';
 }
-/** A task whose own words are about speed, load or resources gets a performance reviewer for its concurrency and regression cycle. */
-const aboutPerformance = (item) => /\b(?:performance|latency|throughput|scalab\w*|scal(?:e|ing) to|memory|cpu|slow\w*|faster|response times?|load times?|under load|caching|cache[ds]?|n\+1|pagination|indexe?s?|timeouts?)\b/i
+/** A task whose own words are about speed, load, resources or concurrency gets a performance reviewer for its performance and edge-case cycle. */
+const aboutPerformance = (item) => /\b(?:performance|latency|throughput|scalab\w*|scal(?:e|ing) to|memory|cpu|slow\w*|faster|response times?|load times?|under load|caching|cache[ds]?|n\+1|pagination|indexe?s?|timeouts?|concurren\w*|race conditions?|deadlocks?|parallel\w*)\b/i
   .test([item.title, item.objective, item.description, ...(item.acceptance ?? []).map((a) => a.text)].filter(Boolean).join(' '));
+
+/** What the model policy looks at for one piece of work. Only recorded facts: risk, role, files, attempts, review scope. */
+function workFacts(ctx, d, { role, agent, item, stage, scope }) {
+  const open = item ? findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED'].includes(f.status)) : [];
+  return {
+    role, agent, stage, risk: item?.risk ?? null, itemRole: item?.role ?? null, files: item?.files ?? [],
+    attempts: Math.max(item?.failures ?? 0, ...open.map((f) => f.attempts ?? 0)),
+    reviewMode: scope?.mode ?? null, changed: Array.isArray(scope?.files) ? scope.files.length : null, covers: scope?.covers ?? [], securitySensitive: !!scope?.securitySensitive,
+  };
+}
 
 export function reserve(ctx, d, emit, { role, item = null, stage = null, agent, cycle = null, scope = null }) {
   const n = (d.meta.workerSeq ?? 0) + 1;
   d.meta.workerSeq = n;
   const w = {
-    id: `W-${n}`, role, agent, item: item?.id ?? null, stage, cycle, mode: scope?.mode ?? null, snapshot: role === 'reviewer' ? item.snapshot : null, workstream: item?.workstream ?? null, model: modelFor(ctx.config, agent) ?? modelFor(ctx.config, role),
+    id: `W-${n}`, role, agent, item: item?.id ?? null, stage, cycle, mode: scope?.mode ?? null, snapshot: role === 'reviewer' ? item.snapshot : null, workstream: item?.workstream ?? null, model: modelRequest(ctx.config, workFacts(ctx, d, { role, agent, item, stage, scope })),
     status: 'reserved', session: ctx.session, agentId: null, fence: d.meta.coordinator?.fence ?? 0, createdAt: nowIso(ctx.now()), lastSeen: nowIso(ctx.now()),
   };
   d.workers[w.id] = w;
@@ -115,7 +137,7 @@ export function builderObstacle(ctx, d, item) {
 /** Choose what starts. `open` prepares the place for a new task and `begin` hands out the ticket. */
 function fill(ctx, d, { open, begin, skip = () => {} }) {
   let { free, reviewers } = capacity(ctx, d);
-  if (restricted(d, 'agents')) return;
+  if (restricted(d, 'agents') || ctx.config.workflow === 'recovery') return;
   for (const { item, role } of candidates(ctx, d)) {
     if (free <= 0) { skip(item, 'all workers are busy'); continue; }
     if (role === 'reviewer' && reviewers >= ctx.config.concurrency.reviewers) { skip(item, 'all reviewers are busy'); continue; }
@@ -154,7 +176,7 @@ export function dispatch(ctx) {
       },
       begin(item, role) {
         const scope = role === 'reviewer' ? reviewScope(scoped({ ...ctx, state: d }, item), d, item) : null;
-        started.push(reserve(ctx, d, emit, { role, item, agent: agentFor(item, role, scope ?? {}), cycle: scope?.cycle ?? null, scope }));
+        started.push(reserve(ctx, d, emit, { role, item, agent: agentFor(item, role, scope ?? {}, refsOf(d.items, item).screens), cycle: scope?.cycle ?? null, scope }));
       },
     });
     return { started, skipped, capacity: capacity(ctx, d) };
@@ -163,14 +185,17 @@ export function dispatch(ctx) {
 
 // ---- what Claude Code reports ------------------------------------------------------------------------------------------
 
+const MODEL_NAME = /^[\w.[\]:/-]{1,100}$/;
+const modelRecord = (m) => (typeof m === 'string' ? { requested: m, tier: null, reason: 'set for this role' } : m) ?? { requested: null, tier: null, reason: 'DevPilot requested no model' };
 export const ticketIn = (text) => /DEVPILOT-TICKET:\s*(W-\d{1,7})\b/.exec(String(text ?? ''))?.[1] ?? null;
 
 /** May this agent start? Called before every agent launch while orchestration is active. */
-export function launchDecision(ctx, { prompt, agentType, toolUseId, parentAgentId = null }) {
+export function launchDecision(ctx, { prompt, agentType, toolUseId, parentAgentId = null, model = undefined }) {
   return ctx.store.transact((d, emit) => {
     const id = ticketIn(prompt);
-    if (d.meta.run?.state && d.meta.run.state !== 'running') return { allow: false, reason: d.meta.run.state === 'ready' ? 'DevPilot Flow is set up, but the work was not started. Start it with /devpilot:start or /devpilot:execute.' : `DevPilot Flow is ${d.meta.run.state}. Resume it with /devpilot:resume before starting agents.` };
+    if (d.meta.run?.state && d.meta.run.state !== 'running') return { allow: false, reason: d.meta.run.state === 'ready' ? 'DevPilot is set up, but the work was not started. Start it with /devpilot:start or /devpilot:execute.' : `DevPilot is ${d.meta.run.state}. Resume it with /devpilot:resume before starting agents.` };
     if (!id) {
+      if (ctx.config.workflow === 'recovery') return { allow: false, reason: 'DevPilot is in recovery. Nothing new starts until the user resumes it with /devpilot:resume.' };
       const cap = capacity(ctx, d);
       if (cap.free <= 0) return { allow: false, reason: `All ${cap.limit} workers are in use. Wait for one to finish.` };
       // Remembered, so that this agent is not taken for a ticket whose launch seemed lost.
@@ -178,7 +203,7 @@ export function launchDecision(ctx, { prompt, agentType, toolUseId, parentAgentI
       return { allow: true, untracked: true, parentAgentId };
     }
     const w = d.workers[id];
-    if (!w) return { allow: false, reason: `${id} is not a DevPilot Flow ticket. Run "devpilot next" to get current work.` };
+    if (!w) return { allow: false, reason: `${id} is not a DevPilot ticket. Run "devpilot next" to get current work.` };
     if (w.status !== 'reserved' || w.toolUseId) return { allow: false, reason: `${id} has already been used. Each ticket starts one agent.` };
     const bare = String(agentType ?? '').replace(/^devpilot:/, '');
     if (bare !== w.agent) return { allow: false, reason: `${id} is for the agent devpilot:${w.agent}, not ${agentType || 'the default agent'}.` };
@@ -186,6 +211,8 @@ export function launchDecision(ctx, { prompt, agentType, toolUseId, parentAgentI
     const same = (t) => String(t ?? '').replace(/<\/?prompt>/g, '').replace(/\s+/g, ' ').trim();
     if (same(prompt) !== same(w.prompt)) return { allow: false, reason: `The prompt for ${id} was changed. Start the agent with exactly this text:\n${w.prompt}` };
     w.toolUseId = toolUseId ?? 'unknown'; w.lastSeen = nowIso(ctx.now());
+    // What the coordinator passed to the Agent tool. A request as well: it does not show which model ran.
+    if (typeof model === 'string' && MODEL_NAME.test(model)) w.model = { ...modelRecord(w.model), passed: model };
     return { allow: true, ticket: id };
   });
 }
@@ -231,7 +258,7 @@ export function settleAgent(ctx, agentId, text, { packetOnly = false } = {}) {
  * An agent started. The event has no prompt, so it is matched to the oldest launched ticket of that type. A launch the
  * reaper gave up on may still start; one that failed, or one after which an agent without a ticket was let through, does not.
  */
-export function agentStarted(ctx, { agentId, agentType }) {
+export function agentStarted(ctx, { agentId, agentType, model = null }) {
   return ctx.store.transact((d, emit) => {
     if (Object.values(d.workers).some((w) => w.agentId === agentId && ACTIVE.has(w.status))) return null;
     const bare = String(agentType ?? '').replace(/^devpilot:/, '');
@@ -240,6 +267,8 @@ export function agentStarted(ctx, { agentId, agentType }) {
     const at = nowIso(ctx.now());
     if (w) {
       Object.assign(w, { status: 'running', agentId, startedAt: at, lastSeen: at });
+      // Only a model that Claude Code itself reports for the started agent is recorded as the one it runs on.
+      if (typeof model === 'string' && MODEL_NAME.test(model)) w.model = { ...modelRecord(w.model), reported: model };
       const item = d.items[w.item];
       if (item && w.role === 'builder' && item.impl === 'assigned') move(item, 'impl', 'in_progress', '', ctx.now());
       emit('worker.started', { item: w.item, summary: `${w.id}: ${w.agent} started` });
@@ -274,7 +303,9 @@ function release(ctx, d, emit, w, why) {
   if (item && w.role === 'builder' && ['assigned', 'in_progress'].includes(item.impl)) {
     item.lost = (item.lost ?? 0) + 1;
     move(item, 'impl', 'interrupted', why, ctx.now());
-    if (item.lost >= 3) addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', title: `${item.lost} workers stopped before finishing ${item.id}`, source: 'worker' });
+    // A worker that stopped because access or a program is missing stops the next one the same way: blocked at once.
+    const cls = classifyFailure(why);
+    if (item.lost >= 3 || PERMANENT.has(cls)) addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', ...(cls ? { class: cls } : {}), title: item.lost >= 3 ? `${item.lost} workers stopped before finishing ${item.id}` : `A worker stopped before finishing ${item.id}: ${clip(why, 200)}`, evidence: clip(why, 2000), source: 'worker' });
   }
   if (item && w.role !== 'builder') {
     item.lostChecks = (item.lostChecks ?? 0) + 1;
@@ -367,7 +398,9 @@ function recordWork(ctx, d, emit, item, w, result) {
       item.failures = (item.failures ?? 0) + 1;
       if (item.impl === 'assigned') move(item, 'impl', 'in_progress', '', at);
       move(item, 'impl', result.status === 'failed' ? 'failed' : 'interrupted', clip(result.summary, 200), at);
-      if (result.status === 'blocked' || item.failures >= 3) addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', title: clip((result.blockers ?? [])[0] ?? result.summary, 400), evidence: result.summary, source: w.id });
+      // A permanent failure (a missing program, refused access) is not retried: another attempt fails the same way.
+      const cls = classifyFailure([...(result.blockers ?? []), result.summary].join('\n'));
+      if (result.status === 'blocked' || item.failures >= 3 || PERMANENT.has(cls)) addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', ...(cls ? { class: cls } : {}), title: clip((result.blockers ?? [])[0] ?? result.summary, 400), evidence: result.summary, source: w.id });
       return { next: 'blocked' };
     }
     if (isCapability(item)) {
@@ -404,7 +437,8 @@ function recordWork(ctx, d, emit, item, w, result) {
     else if (r.result === 'not_fixed' && !stopped && !r.unreported && f.source === 'review' && !f.disputed && r.explanation?.trim()) { f.disputed = w.id; setFinding(ctx, f, 'DISPUTED', r.explanation); }
   }
   if (result.status === 'blocked') {
-    addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', title: clip((result.blockers ?? [])[0] ?? result.summary, 400), evidence: result.summary, source: w.id });
+    const cls = classifyFailure([...(result.blockers ?? []), result.summary].join('\n'));
+    addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', ...(cls ? { class: cls } : {}), title: clip((result.blockers ?? [])[0] ?? result.summary, 400), evidence: result.summary, source: w.id });
     return { next: 'blocked' };
   }
   const stuck = open.filter((f) => !UNCHECKED.has(f.status) && f.attempts >= ctx.config.review.attemptsPerFinding);
@@ -454,8 +488,11 @@ export function recordTests(ctx, itemId, selection, results) {
   return ctx.store.transact((d, emit) => {
     ctx.assertCoordinator(d); const item = d.items[itemId]; const at = nowIso(ctx.now());
     if (item.verification !== 'testing') return { next: null };
-    const bad = results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status));
+    // A visual difference becomes one finding per screen and width; the failed check it explains needs no finding of its own.
+    const visual = visualProblems(d, item, results);
+    const bad = results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status) && !visual.covers.has(r.unit));
     const problems = [
+      ...visual.problems,
       ...bad.map((r) => ({ key: `test:${r.unit}`, severity: 'high', title: `${r.unit}: ${r.note ?? 'the check fails'}`, expected: 'The check passes', actual: r.note ?? `The check ended with status ${r.status}`, evidence: `${r.evidence}: .devpilot/evidence/${r.evidence}.log`, tests: [r.unit] })),
       ...selection.missing.map((m) => ({ key: `missing:${m}`, severity: 'high', title: `Required test ${m} does not exist`, expected: `${m} exists and passes`, actual: 'No such test was found', evidence: 'Test discovery' })),
       ...(selection.outside?.own ?? []).map((f) => ({ key: `outside:${f}`, severity: 'high', title: `${f} is used by the change but is not part of it`, expected: 'Every new file the change needs is part of its commit', actual: 'It exists only in the working folder, so the commit would not work for anybody else', correction: 'Name it in the files of your result if it belongs to the task, or stop using it', evidence: 'Imports of the changed files' })),
@@ -471,17 +508,26 @@ export function recordTests(ctx, itemId, selection, results) {
     }
     const mine = findingsOf(d, item).filter((f) => f.source === 'test');
     // The finding of a check is made or closed after its run was recorded, so the run is linked to it here.
-    const link = (f) => { const r = results.find((x) => `test:${x.unit}` === f.key); const e = r && d.evidence[r.evidence]; if (e?.item === item.id) e.findings = uniq([...(e.findings ?? []), f.id]); };
-    for (const f of mine) if (!problems.some((p) => p.key === f.key) && f.status !== 'VERIFIED') { setFinding(ctx, f, 'VERIFIED', 'The check passes now'); link(f); }
-    for (const p of problems) { let f = mine.find((x) => x.key === p.key); if (f) { setFinding(ctx, f, f.status === 'OPEN' ? 'OPEN' : 'REOPENED', p.actual); f.evidence = p.evidence; f.title = p.title; } else f = addFinding(ctx, d, emit, item, { ...p, source: 'test', category: 'tests' }); link(f); }
+    const link = (f) => { const r = results.find((x) => `test:${x.unit}` === f.key || String(f.key ?? '').startsWith(`visual:${x.unit}:`)); const e = r && d.evidence[r.evidence]; if (e?.item === item.id) e.findings = uniq([...(e.findings ?? []), f.id]); };
+    // A risk the user accepted stays accepted: it is not closed as verified, and it is raised again only when it grew.
+    for (const f of mine) if (!problems.some((p) => p.key === f.key) && !['VERIFIED', 'ACCEPTED_RISK'].includes(f.status)) { setFinding(ctx, f, 'VERIFIED', 'The check passes now'); link(f); }
+    for (const p of problems) {
+      let f = mine.find((x) => x.key === p.key);
+      if (f) { setFinding(ctx, f, f.status === 'OPEN' ? 'OPEN' : 'REOPENED', p.actual); f.evidence = p.evidence; f.title = p.title; if (p.measured) Object.assign(f, { severity: p.severity, must: p.must, measured: p.measured, actual: p.actual, correction: p.correction }); }
+      else f = addFinding(ctx, d, emit, item, { category: 'tests', ...p, source: 'test' });
+      link(f);
+    }
     item.testing = { at, selected: selection.selected.length, total: selection.total, executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length, avoided: selection.total - selection.selected.length, selectionMs: selection.selectionMs, results: results.map((r) => ({ unit: r.unit, status: r.status, evidence: r.evidence, why: r.why ?? r.reason })) };
     const t = d.meta.testTotals ?? { executed: 0, reused: 0, avoided: 0, ms: 0 };
     d.meta.testTotals = { executed: t.executed + item.testing.executed, reused: t.reused + item.testing.reused, avoided: t.avoided + item.testing.avoided, ms: t.ms + results.reduce((s, r) => s + (r.durationMs ?? 0), 0) };
     emit('task.tested', { item: item.id, summary: `${item.id}: ${item.testing.executed} check(s) run, ${item.testing.reused} reused, ${problems.length} problem(s)` });
     // Before the first review, failures go to the reviewer too, so one fix round can cover everything.
-    if (!problems.length || item.cycle === 0) { move(item, 'verification', 'review', '', ctx.now()); return { next: 'review' }; }
-    const stuck = findingsOf(d, item).filter((f) => f.source === 'test' && ['OPEN', 'REOPENED'].includes(f.status) && f.attempts >= ctx.config.review.attemptsPerFinding);
-    move(item, 'verification', 'fixing', `${problems.length} failing check(s)`, ctx.now());
+    // A visual difference within three times the threshold blocks only when the severity setting says so. One that does not
+    // block is not sent to a fixer (who would have nothing to fix); the reviewers and the user see it.
+    const blocking = problems.filter((p) => isBlocking(ctx, { source: 'test', ...p }));
+    if (!blocking.length || item.cycle === 0) { move(item, 'verification', 'review', '', ctx.now()); return { next: 'review' }; }
+    const stuck = findingsOf(d, item).filter((f) => f.source === 'test' && ['OPEN', 'REOPENED'].includes(f.status) && isBlocking(ctx, f) && f.attempts >= ctx.config.review.attemptsPerFinding);
+    move(item, 'verification', 'fixing', `${blocking.length} failing check(s)`, ctx.now());
     if (stuck.length) { escalate(ctx, d, emit, item, { reason: `${stuck.map((f) => f.id).join(', ')} still fail after ${ctx.config.review.attemptsPerFinding} attempts`, findings: stuck.map((f) => f.id) }); return { next: 'escalate' }; }
     return { next: 'fix' };
   });

@@ -13,13 +13,37 @@
       "type": "string",
       "enum": [
         "completed",
-        "blocked"
-      ]
+        "blocked",
+        "skipped"
+      ],
+      "description": "skipped: only the UI/UX design and data model stages, with the reason in summary"
     },
     "summary": {
       "type": "string",
       "minLength": 1,
       "maxLength": 4000
+    },
+    "interface": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "ui",
+            "none"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "description": "Requirements stage: does the product have a user interface"
     },
     "documents": {
       "type": "array",

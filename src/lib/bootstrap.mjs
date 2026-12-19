@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { clip, fail, findSecrets, insideRoot, nowIso, readJson, sha256, uniq, writeJson } from './util.mjs';
-import { configFile, normaliseConfig, saveConfig } from './config.mjs';
+import { configFile, hasDesignStages, normaliseConfig, saveConfig } from './config.mjs';
 import { detectProject } from './detect.mjs';
 import { Git } from './git.mjs';
 import { Store } from './store.mjs';
@@ -11,7 +11,8 @@ import { applyPlan, checkPlan, leaves } from './plan.mjs';
 import { loadSchema, validate } from './schema.mjs';
 import { classify, coverage, importSource } from './registry.mjs';
 import { addBlocker, addDecision, openBlockers, resolveBlocker } from './blockers.mjs';
-import { requestScopeApproval, scopeApproval } from './approvals.mjs';
+import { requestApproval, requestScopeApproval, scopeApproval } from './approvals.mjs';
+import { ARTIFACTS, GATES, REF_KINDS, alteredGate, currentVersion, designOn, endpointIds, gateArtifacts, gateBinding, knownIds, markVersions, readManifest, snapshotArtifact, workingFiles } from './artifacts.mjs';
 import { activeWorkers, capacity, reserve } from './workers.mjs';
 import { FOREIGN, foreignState, markOwnState } from './context.mjs';
 import { resultBlock } from './packets.mjs';
@@ -22,7 +23,7 @@ import { profileDocuments } from './profiles.mjs';
 export const DOCS = '.devpilot/docs';
 const MAX_ATTEMPTS = 3;
 const file = (n) => `${DOCS}/${n}`;
-const IDENTITY = { name: 'DevPilot Flow', email: 'setup@devpilot.invalid' };
+const IDENTITY = { name: 'DevPilot', email: 'setup@devpilot.invalid' };
 
 /** Keep the plugin's working files out of commits without touching the project's own .gitignore. */
 function excludeState(git) {
@@ -33,7 +34,7 @@ function excludeState(git) {
 }
 
 /** Set a project up. Existing configuration and state are kept. */
-export function initProject(root, { name = '', idea = '', type = null, requirements = [], instructions = [], settings = {}, mode = null, compact = false, profile = null } = {}) {
+export function initProject(root, { name = '', idea = '', type = null, requirements = [], instructions = [], settings = {}, mode = null, compact = false, profile = null, design = false } = {}) {
   root = path.resolve(root); let git = new Git(root); const made = [];
   if (!git.isRepo()) { git.run(['init', '--quiet', '-b', 'main']); made.push('Git repository'); } else if (path.resolve(git.top()).toLowerCase() !== fs.realpathSync.native(root).toLowerCase()) fail('NOT_ROOT', `Run this in the repository's top folder: ${git.top()}`);
   excludeState(git);
@@ -52,6 +53,8 @@ export function initProject(root, { name = '', idea = '', type = null, requireme
     if (docs['PROFILE.md']) instructions = [...instructions, file('PROFILE.md')];
     const raw = { schema: 1, project: { name: name || path.basename(root), type: type ?? found.type, description: clip(idea, 2000) }, sources: { requirements, instructions: uniq([...found.instructions.filter((f) => !/architecture/i.test(f)), ...instructions]) }, tests: { discover: found.tests.discover, units: found.tests.units }, ...settings };
     if (mode) raw.mode = mode;
+    // A new setup designs first. A configuration without this setting keeps the earlier stages, so running projects stay as they are.
+    if (design && !raw.design) raw.design = { firstEnabled: true };
     saveConfig(root, raw); made.push('configuration');
   }
   const config = normaliseConfig(readJson(conf));
@@ -77,15 +80,39 @@ const STAGE = {
   'architecture-review': { agent: 'requirements-checker', title: 'Architecture review', reviews: 'architecture' },
   plan: { agent: 'planner', title: 'Implementation plan', document: 'plan.json' },
   'plan-review': { agent: 'requirements-checker', title: 'Plan review', reviews: 'plan' },
+  // Design first only
+  'ux-design': { agent: 'ux-designer', title: 'UI/UX design', document: 'design/screens.json' },
+  'ux-review': { agent: 'design-reviewer', title: 'UI/UX design review', reviews: 'ux-design' },
+  'data-model': { agent: 'data-architect', title: 'Data model', document: 'DATABASE_DESIGN.md' },
 };
+/** Design first: which approval each document stage belongs to, which review ends it, and what each stage writes. */
+const SET = { requirements: 'requirements', 'ux-design': 'design', stack: 'architecture', architecture: 'architecture', 'data-model': 'architecture' };
+const REVIEW_SET = { 'requirements-review': 'requirements', 'ux-review': 'design', 'architecture-review': 'architecture' };
+const WRITES = { requirements: ['requirements'], 'ux-design': ['ui-design'], architecture: ['architecture', 'api'], 'data-model': ['data'] };
+const SKIPPABLE = ['ux-design', 'data-model'];
+const UX = ['ux-design', 'ux-review'];
 
 /** Which stages this project needs. Existing projects keep their stack and architecture. */
 function setStages(d, config, { idea, compact = false }) {
   const t = config.project.type; const imported = config.sources.requirements.length > 0;
   // A goal of a few tasks in an existing project needs one planning agent and one check, not five documents.
-  const order = compact && t !== 'new' ? ['plan', 'plan-review'] : t === 'new' ? ['requirements', 'requirements-review', 'stack', 'architecture', 'architecture-review', 'plan', 'plan-review'] : t === 'hybrid' ? ['discovery', 'requirements', 'requirements-review', 'stack', 'architecture', 'architecture-review', 'plan', 'plan-review'] : ['discovery', 'requirements', 'requirements-review', 'plan', 'plan-review'];
+  // The quick-fix workflow always plans compactly; the full workflow also reviews the stack of an existing project.
+  const small = (compact || config.workflow === 'quick-fix') && t !== 'new'; const design = designOn(config) && !small;
+  const order = small ? ['plan', 'plan-review'] : design ? [...(t === 'new' ? [] : ['discovery']), 'requirements', 'requirements-review', 'ux-design', 'ux-review', ...(t === 'existing' && config.workflow !== 'full' ? [] : ['stack']), 'architecture', 'data-model', 'architecture-review', 'plan', 'plan-review'] : t === 'new' ? ['requirements', 'requirements-review', 'stack', 'architecture', 'architecture-review', 'plan', 'plan-review'] : t === 'hybrid' ? ['discovery', 'requirements', 'requirements-review', 'stack', 'architecture', 'architecture-review', 'plan', 'plan-review'] : ['discovery', 'requirements', 'requirements-review', 'plan', 'plan-review'];
   d.stages = {};
-  order.forEach((id, i) => { d.stages[id] = { id, order: i, ...STAGE[id], status: 'pending', attempts: 0, findings: [], ...(id === 'requirements' && imported && !idea ? { mode: 'reconcile' } : {}), ...(id === 'plan' && order.length === 2 ? { mode: 'compact' } : {}) }; });
+  order.forEach((id, i) => { d.stages[id] = { id, order: i, ...STAGE[id], status: 'pending', attempts: 0, findings: [], ...(id === 'requirements' && imported && !idea ? { mode: 'reconcile' } : {}), ...(id === 'plan' && order.length === 2 ? { mode: 'compact' } : {}), ...(design ? designFields(config, id) : {}) }; });
+  if (design && config.design.interface === 'none') for (const id of UX) Object.assign(d.stages[id], { status: 'skipped', note: 'The configuration says that the product has no user interface', skippedBy: 'config' });
+}
+const designFields = (config, id) => ({ design: true, ...(SET[id] ? { set: SET[id] } : {}), ...(REVIEW_SET[id] && config.design.gates.includes(REVIEW_SET[id]) ? { gate: REVIEW_SET[id] } : {}), ...(id === 'architecture-review' ? { agent: 'architecture-reviewer' } : {}) });
+/**
+ * A new workflow changes the stages only while planning has not begun: no stage started and no plan exists. Later the
+ * stages stay, and "devpilot plan again" uses the new workflow. Returns whether the stages were set again.
+ */
+export function workflowStages(ctx, d, emit) {
+  const list = Object.values(d.stages); if (Object.keys(d.items).length || list.some((s) => s.status !== 'pending' || s.attempts)) return false;
+  setStages(d, ctx.config, { idea: d.meta.idea ?? '' });
+  emit('stage.restarted', { summary: `Planning stages follow the workflow ${ctx.config.workflow}: ${stageList(d).map((s) => s.title).join(', ')}` });
+  return true;
 }
 export const stageList = (d) => Object.values(d.stages).sort((a, b) => a.order - b.order);
 export const planningDone = (d) => stageList(d).every((s) => ['done', 'skipped'].includes(s.status));
@@ -104,7 +131,9 @@ export function replan(d, emit, config, { idea = '', from = 'requirements', comp
   const first = d.stages[from]?.order ?? 0; for (const s of stageList(d)) if (s.order >= first) withdrawStage(d, s, 'Planning started again');
   if (!Object.keys(d.stages).length || (idea && compact !== (d.stages.plan?.mode === 'compact'))) setStages(d, config, { idea, compact });
   const start = d.stages[from]?.order ?? 0;
-  for (const s of stageList(d)) if (s.order >= start) Object.assign(s, { status: 'pending', attempts: 0, findings: [], note: '', guidance: s.order === start ? guidance : '' });
+  // What the configuration left out stays out. A stage left out because of the requirements returns when they are written again.
+  const keep = (s) => s.skippedBy === 'config' || (s.skippedBy && UX.includes(s.id) && (d.stages.requirements?.order ?? Infinity) < start);
+  for (const s of stageList(d)) if (s.order >= start && !keep(s)) { Object.assign(s, { status: 'pending', attempts: 0, findings: [], note: '', guidance: s.order === start ? guidance : '' }); delete s.skippedBy; delete s.approval; }
   if (idea) d.meta.idea = clip(`${d.meta.idea ? `${d.meta.idea}\n\nAdded later: ` : ''}${idea}`, 20_000);
   emit('stage.restarted', { summary: `Planning starts again from: ${d.stages[from]?.title ?? 'the beginning'}` });
 }
@@ -129,13 +158,22 @@ export function noteChangedRequirements(ctx, d, emit, news) {
   replan(d, emit, ctx.config, { from: 'requirements' });
 }
 
-/** The next stage that can start, if any. Only one preparation stage runs at a time, because each builds on the last. */
+/**
+ * The next stage that can start, if any. Only one preparation stage runs at a time, because each builds on the last.
+ * A finished review whose documents the user has not approved yet holds the stages after it. Other work goes on.
+ */
 export function nextStage(d) {
   const list = stageList(d);
   if (list.some((s) => s.status === 'running')) return null;
-  const s = list.find((x) => !['done', 'skipped'].includes(x.status));
-  return s && s.status === 'pending' ? s : null;
+  for (const s of list) {
+    if (gateOpen(d, s)) return null;
+    if (!['done', 'skipped'].includes(s.status)) return s.status === 'pending' ? s : null;
+  }
+  return null;
 }
+const gateOpen = (d, s) => !!s.gate && s.status === 'done' && d.approvals[s.approval]?.status !== 'approved';
+/** A design approval is still missing, so the plan is not asked for yet. */
+export const designPending = (d) => stageList(d).some((s) => gateOpen(d, s) || (s.gate && s.status === 'blocked'));
 
 export function dispatchStage(ctx, d, emit) {
   const s = nextStage(d); if (!s) return null;
@@ -143,6 +181,7 @@ export function dispatchStage(ctx, d, emit) {
   if (s.attempts >= MAX_ATTEMPTS) { s.status = 'blocked'; addBlocker(ctx, d, emit, { kind: 'technical', title: `${s.title} was not finished after ${s.attempts} attempts`, source: 'stage', recommended: 'Look at the findings, give guidance, then run: devpilot stage retry' }); return null; }
   importConfigured(ctx, d, emit);
   s.status = 'running'; s.startedAt = nowIso(ctx.now());
+  if (s.design && REVIEW_SET[s.id]) markVersions(ctx.root, gateArtifacts(readManifest(ctx.root), REVIEW_SET[s.id]), 'in-review', { only: ['draft'] });
   const body = stagePacket(ctx, d, s);
   const w = reserveStage(ctx, d, emit, s, body); s.worker = w.id;
   return w;
@@ -158,12 +197,12 @@ const RULES = ['Write only the files named here. Do not change project code, com
 
 function stagePacket(ctx, d, s) {
   const done = (n) => (fs.existsSync(path.join(ctx.root, file(n))) ? `- ${file(n)}` : null);
-  const inputs = [...Object.values(d.sources).filter((x) => x.kind === 'requirements').map((x) => `- ${x.path.startsWith('external:') ? ctx.config.sources.requirements.find((f) => path.basename(f) === path.basename(x.path.slice(9).split('#')[0])) ?? x.path : x.path}`), ...['EXISTING.md', 'PRD.md', 'TECH_STACK.md', 'ARCHITECTURE.md', 'DATABASE_DESIGN.md', 'API_CONTRACTS.md'].map(done)].filter(Boolean).filter((l) => l !== `- ${file(s.document)}` || s.attempts > 0);
+  const inputs = [...Object.values(d.sources).filter((x) => x.kind === 'requirements').map((x) => `- ${x.path.startsWith('external:') ? ctx.config.sources.requirements.find((f) => path.basename(f) === path.basename(x.path.slice(9).split('#')[0])) ?? x.path : x.path}`), ...['EXISTING.md', 'PRD.md', 'TECH_STACK.md', 'ARCHITECTURE.md', 'DATABASE_DESIGN.md', 'API_CONTRACTS.md', ...(s.design ? DESIGN_INPUTS : [])].map(done)].filter(Boolean).filter((l) => l !== `- ${file(s.document)}` || s.attempts > 0);
   const registry = Object.values(d.instructions).filter((r) => r.status === 'active');
   const need = registry.filter((r) => ['requirement', 'acceptance', 'constraint'].includes(r.type)); const rules = registry.filter((r) => r.type === 'rule' || r.type === 'constraint');
   const decided = Object.values(d.decisions).map((q) => `- ${q.id}: ${q.question} ${q.status === 'approved' ? `Answer: ${q.answer}` : `Not answered yet. Recommended: ${q.recommended}`}`);
   const found = d.meta.detected ?? {}; const changes = d.meta.requirementChanges;
-  const task = {
+  const plain = {
     requirements: s.mode === 'reconcile'
       ? `The project already has requirement documents. Do not replace them. Write ${file('PRD.md')} as a short companion: the goal, what the documents leave open, acceptance criteria that are missing, and contradictions between them. Number only requirements that are not in the documents. Check the registry list below and correct wrong entries in "registry".`
       : `Write the product requirements document ${file('PRD.md')}. Use these sections: Goal, Users and roles, Functional requirements, Non-functional requirements, Workflows, Data, Security and privacy, Integrations, Acceptance criteria, Constraints, Out of scope, Assumptions. Write each requirement as one bullet that starts with a stable ID, for example "- FR-1: Managers can approve a leave request." Use FR-n for functional, NFR-n for non-functional, SEC-n for security and AC-n for acceptance criteria. Each must be testable.`,
@@ -175,24 +214,210 @@ function stagePacket(ctx, d, s) {
     'architecture-review': `Review ${file('TECH_STACK.md')}, ${file('ARCHITECTURE.md')} and related designs against the requirements. Look for requirements that the design cannot meet, security gaps, contradictions and needless complexity.`,
     'plan-review': `Review ${file('plan.json')} against the requirements and design. Look for missing work, wrong or missing dependencies, tasks that would change the same files at the same time, criteria that cannot be checked, missing tests, missing security gates, tasks that are too large, and tasks that should be one: tests apart from their code, single-line changes, or work that only verifies.`,
   }[s.id];
+  const task = s.design ? designTask(ctx, d, s, plain) : plain;
   // A hybrid project has some layers already: those stay, and only the missing ones are designed.
   const hybrid = ctx.config.project.type === 'hybrid' && ['stack', 'architecture', 'architecture-review'].includes(s.id) ? `## Parts that already exist\n\nThis project already has some of its layers (see ${file('EXISTING.md')}). Keep every existing layer, technology and convention as it is, and mark each one "existing". Recommend or design only the layers that are missing, mark each one "new", and say why it fits next to what exists.${s.reviews ? ' A replaced existing layer is a high finding unless a decision of the user asks for it.' : ''}` : '';
   const review = !!s.reviews;
   const shape = review ? { ticket: '', status: 'completed', summary: '', verdict: 'pass | changes_requested', findings: [{ severity: 'critical | high | medium | low', title: '', expected: '', actual: '', correction: '' }] }
-    : { ticket: '', status: 'completed | blocked', summary: '', documents: [file(s.document)], assumptions: [], decisions: [{ question: '', context: '', options: [], recommended: '', reason: '', sensitive: false, risks: [], consequences: [{ option: '', consequence: '' }], authority: 'user' }], ...(s.id === 'requirements' ? { registry: [{ id: 'REQ-001', type: 'requirement | rule | constraint | acceptance | preference | context', note: '' }] } : {}), ...(s.id === 'stack' || (s.id === 'discovery' && noChecks(ctx)) ? { tests: {} } : {}), ...(s.id === 'plan' ? { notPlanned: [{ id: 'FR-9', reason: '' }] } : {}), blockers: [] };
+    : { ticket: '', status: s.design && SKIPPABLE.includes(s.id) ? 'completed | blocked | skipped' : 'completed | blocked', summary: '', ...(s.design && s.id === 'requirements' ? { interface: { kind: 'ui | none', reason: '' } } : {}), documents: [file(s.document)], assumptions: [], decisions: [{ question: '', context: '', options: [], recommended: '', reason: '', sensitive: false, risks: [], consequences: [{ option: '', consequence: '' }], authority: 'user' }], ...(s.id === 'requirements' ? { registry: [{ id: 'REQ-001', type: 'requirement | rule | constraint | acceptance | preference | context', note: '' }] } : {}), ...(s.id === 'stack' || (s.id === 'discovery' && noChecks(ctx)) ? { tests: {} } : {}), ...(s.id === 'plan' ? { notPlanned: [{ id: 'FR-9', reason: '' }] } : {}), blockers: [] };
   return (id) => [
     `# ${id}: ${s.title}`, `Project: ${ctx.config.project.name} (${ctx.config.project.type})\nFolder: ${ctx.root}`, `## Task\n\n${task}`,
-    d.meta.idea && (['requirements', 'requirements-review', 'discovery'].includes(s.id) || d.stages.plan?.mode === 'compact') ? `## The idea, in the user's words\n\n${d.meta.idea}` : '', inputs.length ? `## Read\n\n${inputs.join('\n')}` : '',
+    d.meta.idea && (['requirements', 'requirements-review', 'discovery', ...(s.design ? ['ux-design'] : [])].includes(s.id) || d.stages.plan?.mode === 'compact') ? `## The idea, in the user's words\n\n${d.meta.idea}` : '', inputs.length ? `## Read\n\n${inputs.join('\n')}` : '',
     s.findings.length ? `## Correct these findings from the last review\n\n${s.findings.map((f) => `- (${f.severity}) ${f.title}. Expected: ${f.expected}. Actual: ${f.actual}.${f.correction ? ` Suggested: ${f.correction}` : ''}`).join('\n')}\n\nChange what they name. Keep the rest.` : '',
     d.meta.remarks?.length && !review ? `## Remarks from earlier checks\n\nTake these into account:\n\n${d.meta.remarks.map((r) => `- ${r.text}`).join('\n')}` : '',
     s.guidance ? `## Guidance\n\n${s.guidance}` : '', hybrid,
-    need.length && ['requirements', 'plan', 'plan-review', 'architecture', 'architecture-review'].includes(s.id) ? `## Requirements\n\n${need.map((r) => `- ${r.id} (${r.type}): ${clip(r.text, 400)}`).join('\n')}` : '',
+    need.length && ['requirements', 'plan', 'plan-review', 'architecture', 'architecture-review', 'ux-design', 'ux-review', 'data-model'].includes(s.id) ? `## Requirements\n\n${need.map((r) => `- ${r.id} (${r.type}): ${clip(r.text, 400)}`).join('\n')}` : '',
     ctx.config.deferred.length && !['discovery', 'stack'].includes(s.id) ? `## Left for later\n\nThe user put these off. Do not plan them. In "notPlanned" give "left for later" as the reason if a requirement asks for one:\n\n${ctx.config.deferred.map((x) => `- ${x}`).join('\n')}` : '',
     rules.length && !['discovery'].includes(s.id) ? `## Standing rules\n\n${rules.slice(0, 80).map((r) => `- ${r.id}: ${clip(r.text, 300)}`).join('\n')}` : '', decided.length ? `## Decisions\n\n${decided.join('\n')}` : '',
     changes && s.id !== 'stack' ? `## What changed since the last plan\n\nNew: ${changes.added.join(', ') || 'none'}\nChanged: ${changes.changed.join(', ') || 'none'}\nRemoved: ${changes.removed.join(', ') || 'none'}\nTasks built on them: ${changes.affected.join(', ') || 'none'}\n\nPlan again only what these changes affect. A task whose criteria change is listed with its ID and the new criteria, even when it is finished.` : '',
-    `## Rules\n\n${(review ? ['Do not change any file.', 'Report only real problems, with what you expected and what you found. An empty list is a good answer.', 'Critical, high and medium findings send the work back. Use them only when the result would be wrong, unsafe or impossible to build or check. Use low for wording and suggestions.', RULES[5]] : RULES).map((r) => `- ${r}`).join('\n')}`,
+    `## Rules\n\n${(review ? ['Do not change any file.', 'Report only real problems, with what you expected and what you found. An empty list is a good answer.', 'Critical, high and medium findings send the work back. Use them only when the result would be wrong, unsafe or impossible to build or check. Use low for wording and suggestions.', RULES[5]] : RULES).concat(s.design ? fullStack(ctx) : []).map((r) => `- ${r}`).join('\n')}`,
     `## Result\n\n${resultBlock(shape, id)}`,
   ].filter(Boolean).join('\n\n');
+}
+
+// Design first: what the design stages read, the rules every design stage follows, and the tasks of each stage.
+const DESIGN = `${DOCS}/design`;
+const DESIGN_INPUTS = ['design/screens.json', 'design/components.json', 'design/tokens.json', 'design/prototype/index.html', 'models.json', 'er.mmd', 'api/openapi.json', 'diagrams', 'adr'];
+const fullStack = (ctx) => ['A screen alone is not a feature. Each action on a screen needs a real endpoint, real logic and stored data where the requirement asks for it.', 'No mock data in production code. No dead buttons, placeholder endpoints or fake success messages.', 'Keep the design in proportion to the project. Add no layer, service or pattern that the requirements do not need.', ...(ctx.config.project.type !== 'new' ? ['Parts of this project exist. Keep their conventions, design system, components and names. Change only what this goal needs.'] : [])];
+const MODELS_SHAPE = '{"entities":[{"id":"E-1","name":"LeaveRequest","fields":[{"name":"id","type":"uuid","key":"primary","required":true},{"name":"employeeId","type":"uuid","key":"foreign","references":"E-2","required":true}],"relations":[{"to":"E-2","kind":"many-to-one"}],"indexes":[{"fields":["employeeId"],"unique":false}],"constraints":["The end is not before the start"],"requirements":["FR-1"]}],"dtos":[{"id":"D-1","name":"LeaveRequestInput","entities":["E-1"],"fields":[{"name":"start","type":"date","required":true}]}],"enums":[{"name":"LeaveStatus","values":["pending","approved","rejected"]}],"stateMachines":[{"entity":"E-1","field":"status","states":["pending","approved","rejected"],"transitions":[{"from":"pending","to":"approved","by":"manager"}]}],"invariants":["A request has one owner"]}';
+
+function designTask(ctx, d, s, plain) {
+  const existing = ctx.config.project.type === 'existing'; const known = knownIds(ctx.root);
+  const list = (k, label) => (known[k].length ? `${label}: ${known[k].join(', ')}` : null);
+  return {
+    requirements: `${plain}\n\nIn "interface", say whether people use the product through screens: {"kind": "ui", "reason": "..."} or {"kind": "none", "reason": "..."}. A backend service, library, command-line tool or infrastructure has none.`,
+    'ux-design': `Design the user interface before any code is written. Write these files:\n\n- ${DESIGN}/prototype/index.html: one self-contained, clickable prototype. Styles and scripts are inside the file, and it loads nothing over the network. It uses made-up data only and shows the banner "Prototype with made-up data. Nothing here is saved." on every screen. Mark each screen with its ID, for example data-screen="S-1". Each screen shows its loading, empty, error and success states where they apply.\n- ${DESIGN}/screens.json: {"screens":[{"id":"S-1","title":"Leave requests","route":"/leave","roles":["staff"],"states":["loading","empty","error","success"],"components":["C-1"],"requirements":["FR-1"]}]}\n- ${DESIGN}/components.json: {"components":[{"id":"C-1","name":"Request form","variants":["default","disabled"]}]}\n- ${DESIGN}/tokens.json: {"tokens":{"color":{"light":{},"dark":{}},"typography":{},"spacing":{},"radius":{}}}\n\nEvery functional requirement that people use needs a screen that names it in "requirements". Use only the requirement IDs listed below. Keep IDs stable when you revise: never reuse or renumber one. Make it accessible: labels, keyboard use, visible focus and enough contrast.${existing ? ' This project exists. Read its interface first and reuse its design system, tokens and components. Design only the screens this goal adds or changes. A redesign nobody asked for is wrong.' : ''}\n\nIf the product has no user interface, write nothing and return status "skipped" with the reason in "summary".`,
+    'ux-review': `Review the UI/UX design in ${DESIGN}: screens.json, components.json, tokens.json and prototype/index.html. Check it against the requirements. Look for requirements without a screen, screens without a requirement, missing loading, empty, error or success states, screens nobody can reach, buttons that lead nowhere, gaps in accessibility (labels, keyboard, focus, contrast), components used inconsistently, and real-looking personal data in the prototype.${existing ? ' A redesign of an existing screen that nobody asked for is a high finding.' : ''}`,
+    architecture: `Design the system and write ${file('ARCHITECTURE.md')}: components and their boundaries, main flows, authentication and authorization, error handling, testing approach and deployment. Give each component an ID AC-n. Describe the folder layout precisely, because tasks will own files by path. Also write:\n\n- ${file('diagrams')}/<name>.mmd: Mermaid diagrams of the system context, the components and one sequence for each main flow. An .svg with the same name is optional. It must have no scripts, foreign objects or external links.\n- ${file('adr')}/ADR-n.md: one record for each choice where another one was reasonable, with context, decision, alternatives and consequences.\n- ${file('api/openapi.json')} when parts talk over HTTP: OpenAPI 3. Give each operation an operationId of the form API-n, with its authentication, request and response shapes and errors. ${file('API_CONTRACTS.md')} may summarise it.\n\nBuild on the approved design in ${DESIGN}/screens.json, if there is one: every action on a screen is served by an endpoint or a component. Name the entities you need. The data model itself is designed in the next stage, in ${file('models.json')}. Choose the simplest design that meets the requirements.${existing ? ` This project exists. Describe only the change against what is there (see ${file('EXISTING.md')}). Keep its structure, technologies and conventions.` : ''}`,
+    'data-model': `Design the data. Write ${file('DATABASE_DESIGN.md')}: tables or collections, fields with types, keys, relations, indexes with the query each one serves, constraints, transactions, retention and deletion of personal data, and how migrations are done. Write ${file('models.json')} in the shape below, and ${file('er.mmd')}: a Mermaid erDiagram that matches it.\n\n\`\`\`json\n${MODELS_SHAPE}\n\`\`\`\n\nEntities are E-n, data transfer objects D-n. Each entity serves a requirement or a screen. The DTOs match the request and response shapes in ${file('api/openapi.json')} when it exists. Store only data that the requirements need, and say which fields hold personal data. Keep IDs stable when you revise.${existing ? ' This project exists. Describe only the change: new or changed entities and their migrations. Keep the existing names and the migration tool. If this goal changes no stored data, write nothing and return status "skipped" with the reason in "summary".' : ' If the product stores no data at all, write nothing and return status "skipped" with the reason in "summary".'}`,
+    'architecture-review': `Review ${file('TECH_STACK.md')}, ${file('ARCHITECTURE.md')}, the diagrams in ${file('diagrams')}, the decisions in ${file('adr')}, ${file('api/openapi.json')} or ${file('API_CONTRACTS.md')}, ${file('DATABASE_DESIGN.md')}, ${file('models.json')} and ${file('er.mmd')}, as far as they exist. Check them against the requirements and the approved screens in ${DESIGN}/screens.json. Look for screen actions without an endpoint, endpoints whose shapes do not match the DTOs, data that no entity holds, entities nothing uses, security gaps, contradictions between the documents and needless complexity.${existing ? ' A change to an existing structure that the goal does not need is a high finding.' : ''}`,
+    plan: `${plain}\n\nThe design is approved. Trace each task to it:\n\n- Name what a task builds in "screens" (S-n), "components" (C-n), "entities" (E-n), "dtos" (D-n), "endpoints" (API-n) and "architecture" (AC-n or ADR-n). Use only IDs from the design files.\n- Every screen, entity and endpoint needs a task. Otherwise give the reason in "notPlanned".\n- Put the UI, API and data tasks of one user-visible feature in a story with "feature": true and its "layers", for example ["ui", "api", "data"]. A feature is complete only when it works end to end.\n\nDesign IDs:\n${[list('screens', 'Screens'), list('components', 'Components'), list('entities', 'Entities'), list('dtos', 'DTOs'), list('endpoints', 'Endpoints'), list('architecture', 'Architecture')].filter(Boolean).map((x) => `- ${x}`).join('\n') || '- None'}`,
+    'plan-review': `${plain} Check that every screen, entity and endpoint has a task, that each feature has tasks for every layer it needs, and that no task builds a screen without the endpoint and data behind it. Design IDs that exist: ${REF_KINDS.flatMap((k) => known[k]).join(', ') || 'none'}.`,
+  }[s.id] ?? plain;
+}
+
+/** The design files of a stage hold together: valid shapes, known IDs, a self-contained prototype and safe drawings. */
+/**
+ * What makes a drawing unsafe to show, or null. Character references are decoded first, so "&#106;avascript:" counts too.
+ * Element and attribute names may carry a namespace prefix (svg:script, xlink:href).
+ */
+export function unsafeSvg(svg) {
+  const text = String(svg).replace(/&#x([0-9a-f]{1,6});?/gi, (_, h) => String.fromCodePoint(Math.min(0x10ffff, parseInt(h, 16)))).replace(/&#(\d{1,7});?/g, (_, n) => String.fromCodePoint(Math.min(0x10ffff, Number(n)))).replace(/&(?:colon|tab|newline);/gi, (m) => ({ '&colon;': ':', '&tab;': '\t', '&newline;': '\n' })[m.toLowerCase()]);
+  const P = '(?:[\\w.-]+:)?'; // an optional namespace prefix
+  const RULES = [
+    [new RegExp(`<${P}(?:script|foreignObject|iframe|embed|object|handler|listener)\\b`, 'i'), 'a script, a foreign object or an embedded document'],
+    [new RegExp(`[\\s"'/]${P}on[\\w-]+\\s*=`, 'i'), 'an event handler (an on... attribute)'],
+    [new RegExp(`\\sattributeName\\s*=\\s*["']\\s*${P}(?:href|on[\\w-]+)\\b`, 'i'), 'an animation that changes a link or an event handler'],
+    [new RegExp(`[\\s"'/]${P}href\\s*=\\s*["']\\s*(?!#)`, 'i'), 'a link that is not inside the drawing'],
+    [new RegExp(`[\\s"'/](?:to|from|by|values|begin|end)\\s*=\\s*["'][^"']*(?:javascript|vbscript|data|https?)\\s*:|[\\s"'/](?:to|from|by|values)\\s*=\\s*["']\\s*\\/\\/`, 'i'), 'an animation value that is a script or an address'],
+    [/url\(\s*(?!["']?\s*#)/i, 'a url(...) that is not a reference inside the drawing'],
+    [/@import\b/i, 'an @import'],
+    [/<!ENTITY\b/i, 'an entity declaration'],
+  ];
+  // A browser drops tabs and line breaks inside an address, so java&#9;script: is javascript: too.
+  if (/(?:javascript|vbscript)\s*:|data\s*:\s*text\/html/i.test(text.replace(/[\t\n\r]+/g, ''))) return 'a script address (javascript:, vbscript: or data:text/html)';
+  return RULES.find(([re]) => re.test(text))?.[1] ?? null;
+}
+
+function checkDesign(ctx, d, s) {
+  const errors = []; const at = (rel) => path.join(ctx.root, DOCS, rel); const has = (rel) => fs.lstatSync(at(rel), { throwIfNoEntry: false })?.isFile();
+  const json = (rel) => { if (!has(rel)) { errors.push(`${file(rel)} was not written`); return null; } try { return JSON.parse(fs.readFileSync(at(rel), 'utf8').replace(/^\uFEFF/, '')); } catch (e) { errors.push(`${file(rel)} is not valid JSON: ${e.message}`); return null; } };
+  const twice = (list, what) => { const seen = new Set(); for (const x of list ?? []) { if (seen.has(x?.id)) errors.push(`${what} ${x.id} is used twice`); seen.add(x?.id); } return seen; };
+  const known = new Set(Object.keys(d.instructions));
+  if (s.id === 'ux-design') {
+    const sc = json('design/screens.json'); const co = json('design/components.json'); const to = json('design/tokens.json');
+    if (sc && co && to) {
+      const all = { screens: sc.screens, components: co.components, tokens: to.tokens }; const bad = validate(loadSchema('ui-design'), all); errors.push(...bad);
+      if (!bad.length) {
+        const comps = twice(all.components, 'Component'); twice(all.screens, 'Screen');
+        for (const x of all.screens) { for (const c of x.components) if (!comps.has(c)) errors.push(`${x.id} uses ${c}, which is not in components.json`); for (const r of x.requirements) if (!known.has(r)) errors.push(`${x.id} names ${r}, which is not a known requirement`); }
+        const html = has('design/prototype/index.html') ? fs.readFileSync(at('design/prototype/index.html'), 'utf8') : null;
+        if (html === null) errors.push(`${file('design/prototype/index.html')} was not written`);
+        else {
+          if (!/Prototype with made-up data/i.test(html)) errors.push('The prototype does not show the banner "Prototype with made-up data"');
+          for (const x of all.screens) if (!html.includes(`data-screen="${x.id}"`) && !html.includes(`data-screen='${x.id}'`)) errors.push(`The prototype has no element with data-screen="${x.id}"`);
+          if (/(?:src|href|action)\s*=\s*["']?\s*(?:https?:)?\/\/|@import\s+(?:url\()?\s*["']?\s*(?:https?:)?\/\/|url\(\s*["']?\s*(?:https?:)?\/\//i.test(html)) errors.push('The prototype loads something over the network. It must be self-contained');
+        }
+      }
+    }
+  }
+  if (s.id === 'data-model') {
+    const m = json('models.json'); if (!has('er.mmd')) errors.push(`${file('er.mmd')} was not written`); else if (!/\berDiagram\b/.test(fs.readFileSync(at('er.mmd'), 'utf8'))) errors.push(`${file('er.mmd')} is not a Mermaid erDiagram`);
+    const bad = m ? validate(loadSchema('models'), m) : []; errors.push(...bad);
+    if (m && !bad.length) {
+      const ents = twice(m.entities, 'Entity'); twice(m.dtos, 'DTO'); const ref = (e, where) => { if (e && !ents.has(e)) errors.push(`${where} refers to ${e}, which is not an entity`); };
+      for (const e of m.entities) { for (const r of e.relations ?? []) ref(r.to, e.id); for (const f of e.fields) ref(f.references, `${e.id}.${f.name}`); }
+      for (const x of m.dtos) { for (const e of x.entities ?? []) ref(e, x.id); for (const f of x.fields ?? []) ref(f.references, `${x.id}.${f.name}`); }
+      for (const x of m.stateMachines ?? []) ref(x.entity, 'A state machine');
+    }
+  }
+  if (s.id === 'architecture') {
+    if (!workingFiles(ctx.root, 'architecture').some((f) => f.endsWith('.mmd'))) errors.push(`Draw at least one Mermaid diagram in ${file('diagrams')}/<name>.mmd`);
+    if (has('api/openapi.json')) {
+      const api = json('api/openapi.json');
+      if (api && (typeof api.openapi !== 'string' || !api.paths || typeof api.paths !== 'object')) errors.push(`${file('api/openapi.json')} needs "openapi" and "paths"`);
+      else if (api) { const ops = Object.values(api.paths).flatMap((p) => Object.entries(p ?? {}).filter(([k]) => /^(get|put|post|delete|patch|options|head|trace)$/i.test(k)).map(([, op]) => op)); const ids = ops.map((op) => [op?.operationId, op?.['x-id']].find((v) => /^API-\d+$/.test(v ?? ''))); if (ids.some((x) => !x)) errors.push('Give each operation in openapi.json an operationId of the form API-n'); if (new Set(ids).size !== ids.length) errors.push('An endpoint ID in openapi.json is used twice'); if (!endpointIds(api).length && ops.length) errors.push('openapi.json names no endpoint ID'); }
+    }
+  }
+  // Drawings are shown in a browser later. They may not carry scripts or reach out.
+  for (const id of WRITES[s.id] ?? []) for (const rel of workingFiles(ctx.root, id)) {
+    const p = path.join(ctx.root, DOCS, ARTIFACTS[id].base, rel); const text = fs.readFileSync(p, 'utf8');
+    if (findSecrets(text).length) errors.push(`${p.slice(ctx.root.length + 1)} contains what looks like a secret. Remove it`);
+    const unsafe = rel.endsWith('.svg') ? unsafeSvg(text) : null;
+    if (unsafe) errors.push(`${rel} has ${unsafe}. Remove it, or leave the .svg out`);
+  }
+  if (errors.length) fail('BAD_RESULT', `The design files have ${errors.length} problem(s):\n- ${uniq(errors).slice(0, 40).join('\n- ')}`);
+}
+
+/** Requirements say whether there is a user interface. Without one, the design of screens is left out, with the reason. */
+function applyInterface(ctx, d, emit, given) {
+  const c = ctx.config.design.interface; const kind = c !== 'auto' ? c : given?.kind ?? null;
+  d.meta.interface = kind ? { kind, reason: c !== 'auto' ? 'Set in the configuration' : clip(given.reason || '', 600) } : null;
+  const ux = UX.map((id) => d.stages[id]).filter(Boolean); if (!ux.length || c !== 'auto') return;
+  if (kind === 'none') { const why = `No user interface: ${clip(given.reason || 'the requirements stage says so', 500)}`; for (const x of ux) if (x.status !== 'done') Object.assign(x, { status: 'skipped', note: why, skippedBy: 'interface' }); emit('stage.skipped', { summary: why }); }
+  else for (const x of ux) if (x.skippedBy === 'interface') { Object.assign(x, { status: 'pending', note: '' }); delete x.skippedBy; }
+}
+
+/** A designer or data architect found that its stage is not needed. The reason is kept. */
+function skipStage(ctx, d, emit, s, result) {
+  if (!s.design || !SKIPPABLE.includes(s.id)) fail('BAD_RESULT', 'Only the UI/UX design and data model stages can be skipped. Return "completed" or "blocked".');
+  const why = clip(result.summary, 600); const at = nowIso(ctx.now());
+  for (const x of s.id === 'ux-design' ? UX.map((id) => d.stages[id]) : [s]) if (x) Object.assign(x, { status: 'skipped', note: why, skippedBy: 'agent', doneAt: at });
+  if (s.id === 'ux-design') d.meta.interface = { kind: 'none', reason: why };
+  emit('stage.skipped', { summary: `${s.title} is not needed: ${why}` }); afterPlanning(ctx, d, emit);
+  return { next: 'stage' };
+}
+
+/** A review of a gated set passed: the user is asked to approve exactly these versions. */
+function askGate(ctx, d, emit, s) {
+  const m = readManifest(ctx.root); const ids = gateArtifacts(m, s.gate); if (!ids.length) return null;
+  const binding = gateBinding(m, ids); const versions = Object.fromEntries(ids.map((id) => [id, currentVersion(m, id).v]));
+  const given = Object.values(d.approvals).find((a) => a.kind === 'design' && a.items?.gate === s.gate && a.binding === binding && a.status === 'approved');
+  if (given) { s.approval = given.id; markVersions(ctx.root, ids, 'approved', { versions, approval: given.id }); return given; }
+  const what = GATES[s.gate].title; const main = versions[ids[0]];
+  const details = [...ids.map((id) => { const v = currentVersion(m, id); const n = Object.entries(v.ids).filter(([, x]) => x.length).map(([k, x]) => `${x.length} ${k}`); return `${ARTIFACTS[id].title}, version ${v.v}${n.length ? ` (${n.join(', ')})` : ''}: ${['.devpilot', 'artifacts', id, `v${v.v}`].join('/')}`; }), // relative, so no local user name ends up in the journal, the dashboard or an audit export
+    ...(versions['ui-design'] ? [`Prototype: .devpilot/artifacts/ui-design/v${versions['ui-design']}/prototype/index.html`] : []),
+    'Type "approve <id>" to go on, or "reject <id>" followed by what should be different'];
+  const a = requestApproval(ctx, d, emit, { kind: 'design', title: `Approve the ${what} (version ${main})`, details, binding, items: { gate: s.gate, stage: s.id, artifacts: versions } });
+  s.approval = a.id; markVersions(ctx.root, ids, 'awaiting-approval', { versions, approval: a.id });
+  return a;
+}
+
+/**
+ * Design first: keeps each gate in line with the files. A document that changed after its approval, by hand or by a
+ * revision, becomes a new version and is asked again. A gate without a live request (after "stage accept") is asked.
+ */
+export function designGates(ctx, d, emit) {
+  // The gates in the saved state count, not only the setting: turning design first off does not stop the checks of work
+  // that was designed.
+  if (!designOn(ctx.config) && !hasDesignStages(d)) return;
+  for (const s of stageList(d)) {
+    if (!s.gate || s.status !== 'done') continue;
+    const what = GATES[s.gate].title;
+    try {
+      let changed = false;
+      for (const id of Object.keys(ARTIFACTS).filter((x) => ARTIFACTS[x].gate === s.gate && d.stages[ARTIFACTS[x].stage]?.status === 'done')) changed = !!snapshotArtifact(ctx.root, id, { at: ctx.now(), summary: 'Changed after the review' })?.created || changed;
+      // Recorded files changed outside DevPilot: the tasks that name them wait, and nothing is approved again on its own.
+      const altered = alteredGate(ctx.root, s.gate);
+      const tamperTitle = (list) => `The recorded ${what} was changed outside DevPilot: ${uniq(list.map((f) => `${f.id} v${f.v} ${f.path} (${f.reason})`)).slice(0, 6).join(', ')}`;
+      if (altered.length) {
+        s.tampered = uniq(altered.map((f) => `${f.id}@v${f.v}`));
+        addBlocker(ctx, d, emit, { kind: 'technical', class: 'environment', title: tamperTitle(altered), source: 'stage', evidence: `SHA-256 of the files under .devpilot/artifacts no longer match the manifest. Tasks that name this design wait.`, options: ['Restore the files from a backup', 'Revise the design so that a new version is recorded and approved'], recommended: 'Revise the design so that a new version is recorded and approved', owner: 'user' });
+      } else if (s.tampered) {
+        delete s.tampered;
+        for (const b of openBlockers(d).filter((x) => x.source === 'stage' && x.title.startsWith(`The recorded ${what} was changed outside DevPilot`))) resolveBlocker(ctx, d, emit, b.id, { resolution: 'The recorded files match their hashes again', by: 'engine' });
+      }
+      const m = readManifest(ctx.root); const ids = gateArtifacts(m, s.gate); const a = d.approvals[s.approval];
+      // The manifest is written outside the state transaction. After a change of state that was rolled back it can be ahead
+      // of the state, so the request is compared with the manifest as it is now, not only with what this pass recorded.
+      const stale = !!a && ids.length > 0 && (a.kind !== 'design' || a.items?.gate !== s.gate || a.binding !== gateBinding(m, ids));
+      // A current version with changed files is never put to the user, and an earlier approval is never taken over for it.
+      if (altered.some((f) => currentVersion(m, f.id)?.v === f.v)) continue;
+      if (changed || stale) emit('design.changed', { summary: `The ${what} changed after ${a?.status === 'approved' ? `it was approved in ${a.id}` : 'its review'}. It is asked again` });
+      if (changed || stale || !a || !['pending', 'approved'].includes(a.status)) askGate(ctx, d, emit, s);
+    } catch (e) {
+      if (e.name !== 'DevPilotError') throw e;
+      if (e.code === 'DESIGN_HISTORY') s.tampered = ['history']; // the tasks of this gate wait until a person has looked
+      addBlocker(ctx, d, emit, { kind: 'technical', title: `The ${what} could not be recorded: ${clip(e.message, 300)}`, source: 'stage', ...(e.code === 'DESIGN_HISTORY' ? { owner: 'user' } : {}) });
+    }
+  }
+}
+
+/** The documents of a gated set are opened again, with the reason. Stack choices from a profile stay. */
+function reviseSet(ctx, d, emit, s, guidance) {
+  const docs = stageList(d).filter((x) => x.set === s.gate && x.order < s.order && x.id !== 'stack' && x.skippedBy !== 'config'); if (!docs.length) return;
+  replan(d, emit, ctx.config, { from: docs[0].id, compact: d.stages.plan?.mode === 'compact', guidance });
+  for (const x of docs) x.guidance = guidance;
+}
+
+/** The user answered a design approval. A rejection with words starts a revision; without words, the user is asked what to change. */
+export function applyDesignAnswer(ctx, d, emit, a) {
+  const versions = a.items?.artifacts ?? {}; markVersions(ctx.root, Object.keys(versions), a.status, { versions, approval: a.id });
+  const s = d.stages[a.items?.stage]; if (a.status !== 'rejected' || !s || s.approval !== a.id) return;
+  const what = GATES[s.gate]?.title ?? 'design';
+  if (a.note) return reviseSet(ctx, d, emit, s, `The user did not approve the ${what} (${a.id}). What they said: ${a.note}`);
+  s.status = 'blocked';
+  addBlocker(ctx, d, emit, { kind: 'decision', title: `The ${what} was rejected in ${a.id} without saying what should change`, source: 'stage', owner: 'user', options: ['Say what should be different', 'Accept it as it is'], recommended: 'Ask the user what should be different. Then run: devpilot stage retry <what to change>' });
 }
 
 /** Check a stage's output and move on. Throws when the agent has to correct it. */
@@ -201,6 +426,7 @@ export function applyStage(ctx, d, emit, w, result) {
   if (errors.length) fail('BAD_RESULT', `The result is not valid:\n- ${errors.join('\n- ')}`);
   const s = d.stages[w.stage]; const at = nowIso(ctx.now());
   if (!s || s.worker !== w.id) fail('STALE_REVIEW', `${w.id} is not the current worker of this stage.`);
+  if (result.status === 'skipped') return skipStage(ctx, d, emit, s, result);
   if (result.status === 'blocked') { s.status = 'blocked'; addBlocker(ctx, d, emit, { kind: 'technical', title: clip(result.blockers?.[0] ?? result.summary, 400), evidence: result.summary, source: 'stage' }); return { next: 'blocked' }; }
   if (s.reviews) {
     // The first check sends everything that matters back. After that only serious findings do, and the rest goes along as
@@ -209,9 +435,11 @@ export function applyStage(ctx, d, emit, w, result) {
     if (result.verdict === 'changes_requested' && !(result.findings ?? []).length) fail('INCOMPLETE_REVIEW', 'Changes were requested without a finding that says what is wrong.');
     s.attempts += 1; s.summary = result.summary; s.results = [...(s.results ?? []), { at, verdict: real.length ? 'changes_requested' : 'pass', findings: result.findings ?? [] }];
     const remarks = (result.findings ?? []).filter((f) => f.severity === 'medium' && minor(f)); if (!real.length && remarks.length) d.meta.remarks = [...(d.meta.remarks ?? []), ...remarks.map((f) => ({ stage: s.reviews, text: clip(`${f.title}. ${f.correction || f.expected}`, 400) }))].slice(-20);
-    if (!real.length) { s.status = 'done'; s.doneAt = at; afterPlanning(ctx, d, emit); emit('stage.finished', { summary: `${s.title}: clean` }); return { next: 'stage' }; }
+    if (!real.length) { s.status = 'done'; s.doneAt = at; if (s.gate) askGate(ctx, d, emit, s); else if (s.design && REVIEW_SET[s.id]) markVersions(ctx.root, gateArtifacts(readManifest(ctx.root), REVIEW_SET[s.id]), 'draft', { only: ['in-review'] }); afterPlanning(ctx, d, emit); emit('stage.finished', { summary: `${s.title}: clean` }); return { next: 'stage' }; }
     if (s.attempts >= MAX_ATTEMPTS) { s.status = 'blocked'; addBlocker(ctx, d, emit, { kind: 'technical', title: `${s.title}: ${real.length} finding(s) remain after ${s.attempts} rounds`, evidence: real.map((f) => `${f.severity}: ${f.title}`).join('\n'), source: 'stage', options: ['Give guidance and continue', 'Accept the remaining findings'] }); return { next: 'blocked' }; }
     Object.assign(target, { status: 'pending', findings: real, attempts: Math.max(0, target.attempts - 1) }); s.status = 'pending';
+    // Design first: the documents written after the one reviewed belong to the same set and are corrected too.
+    if (s.design) for (const x of stageList(d)) if (x.set && x.set === target.set && x.order > target.order && x.order < s.order && x.status === 'done') Object.assign(x, { status: 'pending', findings: real });
     emit('stage.returned', { summary: `${s.title}: ${real.length} finding(s). ${target.title} is corrected next` });
     return { next: 'stage' };
   }
@@ -223,13 +451,18 @@ export function applyStage(ctx, d, emit, w, result) {
     const r = importSource(ctx, d, emit, file('PRD.md'), 'requirements');
     if (!Object.values(d.instructions).some((x) => x.status === 'active' && x.type === 'requirement')) fail('NO_REQUIREMENTS', `No requirement was found in ${file('PRD.md')}. Write each as a bullet that starts with an ID, for example "- FR-1: ...".`);
     s.imported = r.id; if (result.registry?.length) classify(ctx, d, emit, result.registry);
+    if (s.design) applyInterface(ctx, d, emit, result.interface);
   }
+  if (s.design && WRITES[s.id]) checkDesign(ctx, d, s);
   if ((s.id === 'stack' || (s.id === 'discovery' && noChecks(ctx))) && result.tests && Object.keys(result.tests).length) {
     const raw = readJson(configFile(ctx.root)); const next = { ...raw, tests: { ...raw.tests, discover: result.tests.discover ?? raw.tests?.discover ?? [], units: result.tests.units ?? raw.tests?.units ?? [] } };
     normaliseConfig(next); writeJson(configFile(ctx.root), next);
   }
   if (s.id === 'plan') acceptPlan(ctx, d, emit, readJson(doc), result.notPlanned ?? []);
   for (const q of result.decisions ?? []) addDecision(ctx, d, emit, { ...q, source: s.id });
+  // Design first: the finished documents become a new version, which the review and the user's approval refer to.
+  // A design history that its index does not list is not the agent's to correct: the stage waits for a person.
+  if (s.design) for (const id of WRITES[s.id] ?? []) { try { snapshotArtifact(ctx.root, id, { at: ctx.now(), summary: result.summary }); } catch (e) { if (e.code !== 'DESIGN_HISTORY') throw e; s.status = 'blocked'; addBlocker(ctx, d, emit, { kind: 'technical', title: `The ${s.title} could not be recorded: ${clip(e.message, 300)}`, source: 'stage', owner: 'user' }); return { next: 'blocked' }; } }
   Object.assign(s, { status: 'done', doneAt: at, attempts: s.attempts + 1, findings: [], summary: result.summary, hash: sha256(fs.readFileSync(doc)), assumptions: result.assumptions ?? [] });
   d.meta.assumptions = uniq([...(d.meta.assumptions ?? []), ...(result.assumptions ?? [])]).slice(0, 200);
   emit('stage.finished', { summary: `${s.title} is ready` });
@@ -239,11 +472,19 @@ export function applyStage(ctx, d, emit, w, result) {
 
 /** Check a plan and make it the project's plan. Uncovered requirements are an error, so nothing is dropped silently. */
 export function acceptPlan(ctx, d, emit, plan, notPlanned = [], { strict = true } = {}) {
-  const check = checkPlan(plan, d.items);
+  // Enterprise workflow: a high-risk task waits for the user's security approval, an existing gate kind.
+  if (ctx.config.workflow === 'enterprise' && Array.isArray(plan?.items)) plan = { ...plan, items: plan.items.map((i) => (i?.risk === 'high' && !(i.gates ?? []).some((g) => g?.kind === 'security-approval') ? { ...i, gates: [...(i.gates ?? []), { kind: 'security-approval', title: 'Security approval of this high-risk task (enterprise workflow)' }] } : i)) };
+  const known = knownIds(ctx.root); const check = checkPlan(plan, d.items, { known });
   if (check.errors.length) fail('BAD_PLAN', `The plan has ${check.errors.length} problem(s):\n- ${check.errors.slice(0, 40).join('\n- ')}`);
   const trial = { ...d, items: check.items }; const skip = new Map(notPlanned.map((n) => [n.id, n.reason]));
   for (const i of Object.values(trial.items)) { i.requirements ??= []; }
   const cov = coverage(trial); const open = cov.rows.filter((r) => r.state === 'uncovered' && r.type !== 'constraint' && !skip.has(r.id));
+  // Design first: every screen, entity and endpoint is built by a task, or the plan says why not.
+  if (strict && designOn(ctx.config) && stageList(d).some((s) => s.design)) {
+    const named = new Set(Object.values(trial.items).flatMap((i) => REF_KINDS.flatMap((k) => (Array.isArray(i[k]) ? i[k] : []))));
+    const miss = [...known.screens, ...known.entities, ...known.endpoints].filter((x) => !named.has(x) && !skip.has(x));
+    if (miss.length) fail('UNCOVERED', `These parts of the approved design have no task. Plan them, or give a reason in "notPlanned":\n- ${miss.slice(0, 60).join(', ')}`);
+  }
   if (strict && open.length) fail('UNCOVERED', `These requirements have no task. Plan them, or give a reason in "notPlanned":\n- ${open.slice(0, 40).map((r) => `${r.id}: ${clip(r.text, 120)}`).join('\n- ')}`);
   const out = applyPlan(d, plan, { now: ctx.now() });
   d.meta.requirementChanges = null;
@@ -252,7 +493,14 @@ export function acceptPlan(ctx, d, emit, plan, notPlanned = [], { strict = true 
   return out;
 }
 
-/** The user said no to the plan. What they wrote goes to the planner, who changes the plan and asks again. */
+/**
+ * The user said no to the plan or to a design. What they wrote goes to the agent that wrote it, who changes it and asks
+ * again. A design rejected without words waits for the user to say what should change.
+ */
+export function applyRejected(ctx, d, emit, a) {
+  if (a.kind === 'design') return applyDesignAnswer(ctx, d, emit, a);
+  return applyRejectedScope(ctx, d, emit, a);
+}
 export function applyRejectedScope(ctx, d, emit, a) {
   if (!a.note || !d.stages.plan || stageList(d).every((s) => s.status === 'skipped')) return;
   replan(d, emit, ctx.config, { from: 'plan', compact: d.stages.plan.mode === 'compact', guidance: `The user did not accept the last plan. What they said: ${a.note}` });
@@ -262,14 +510,14 @@ export function retryStage(ctx, d, emit, { accept = false, guidance = '' } = {})
   const s = stageList(d).find((x) => x.status === 'blocked'); if (!s) fail('NO_STAGE', 'No preparation stage is blocked.');
   if (accept && !s.reviews) fail('USAGE', 'Only the remaining findings of a review stage can be accepted.');
   if (accept) Object.assign(s, { status: 'done', accepted: true });
-  else if (s.reviews) { Object.assign(d.stages[s.reviews], { status: 'pending', attempts: 0, guidance, findings: (s.results?.at(-1)?.findings ?? []).filter((f) => f.severity !== 'low') }); Object.assign(s, { status: 'pending', attempts: 0 }); } else Object.assign(s, { status: 'pending', attempts: 0, guidance });
+  else if (s.reviews) { const target = d.stages[s.reviews]; Object.assign(target, { status: 'pending', attempts: 0, guidance, findings: (s.results?.at(-1)?.findings ?? []).filter((f) => f.severity !== 'low') }); if (s.design) for (const x of stageList(d)) if (x.set && x.set === target.set && x.order > target.order && x.order < s.order && x.status === 'done') Object.assign(x, { status: 'pending', attempts: 0, guidance }); Object.assign(s, { status: 'pending', attempts: 0 }); } else Object.assign(s, { status: 'pending', attempts: 0, guidance });
   for (const b of openBlockers(d)) if (b.source === 'stage') resolveBlocker(ctx, d, emit, b.id, { resolution: accept ? 'Remaining findings accepted' : 'Tried again' });
   if (accept) afterPlanning(ctx, d, emit);
 }
 
 /** Once preparation is complete, ask for one approval that covers everything. */
 export function afterPlanning(ctx, d, emit) {
-  if (!planningDone(d) || !projectWork(Object.values(d.items)).length || ctx.config.mode === 'advisory') return null;
+  if (!planningDone(d) || !projectWork(Object.values(d.items)).length || ctx.config.mode === 'advisory' || designPending(d)) return null;
   writeDocuments({ ...ctx, state: d });
   const cur = scopeApproval(ctx, d).current.some((a) => projectWork(Object.values(d.items)).every((i) => a.items.scope[i.id] === i.scope));
   return cur ? null : requestScopeApproval(ctx, d, emit);

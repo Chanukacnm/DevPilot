@@ -167,6 +167,17 @@ function parsePy(src) {
   return { specs: [...specs], ...fileNames(code, { python: true }), dynamic: /\b(?:import_module|__import__|spec_from_file_location|run_path|run_module)\s*\(/.test(code) };
 }
 
+/** Files that change what a user sees, when a visual check does not name its own inputs. */
+export const FRONTEND_GLOBS = ['**/*.{tsx,jsx,vue,svelte,astro,html,htm,css,scss,sass,less,styl}', '**/{components,pages,views,screens,layouts,styles,public,assets}/**'];
+/**
+ * The changed files that can change a screen, for a visual check. Its own inputs are the project's frontend patterns;
+ * without them (or with the default "**") the patterns above are used. Data files and Markdown are left out either way.
+ */
+export function frontendChanges(changed, unit = {}) {
+  const own = Array.isArray(unit.inputs) && unit.inputs.length && !(unit.inputs.length === 1 && unit.inputs[0] === '**') ? unit.inputs : FRONTEND_GLOBS;
+  return changed.filter((f) => matchesAny(f, own) && !/\.(?:md|mdx|txt)$/i.test(f) && !/(^|\/)\.devpilot\//.test(f));
+}
+
 const uniqList = (l) => [...new Set(l)];
 export class ImpactGraph {
   /** files: every project file, as forward-slash paths relative to dir. */

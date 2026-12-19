@@ -61,7 +61,11 @@ const BAD_PATH = /^([\\/]|[A-Za-z]:)|(^|[\\/])\.\.([\\/]|$)|^\.(git|devpilot)([\
 // Task IDs become folder and Git reference names, and Windows reserves some of them.
 const UNSAFE_ID = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)|\.\.|\.$|\.lock$/i;
 
-export function checkPlan(plan, existing = {}) {
+/** Fields that trace a task to the design. Each names IDs of the current design versions. */
+export const DESIGN_REFS = ['screens', 'components', 'entities', 'dtos', 'endpoints', 'architecture'];
+
+/** `known`: the IDs of the current design, by kind. When it is given, every design ID a task names must be in it. */
+export function checkPlan(plan, existing = {}, { known = null } = {}) {
   const errors = validate(loadSchema('plan'), plan);
   const warnings = [];
   if (errors.length) return { errors, warnings };
@@ -84,6 +88,9 @@ export function checkPlan(plan, existing = {}) {
     if (it.parent && !items[it.parent]) errors.push(`${it.id}: parent ${it.parent} does not exist`);
     else if (it.parent && !PARENT_KIND[it.kind].includes(items[it.parent].kind)) errors.push(`${it.id}: a ${it.kind} cannot belong to a ${items[it.parent].kind}`);
     if (it.kind === 'micro' && !merged.parent) errors.push(`${it.id}: a micro-task needs a parent task`);
+    if (known) for (const k of DESIGN_REFS) for (const x of asArray(it[k])) if (!(known[k] ?? []).includes(x)) errors.push(`${it.id}: ${x} is not in the current design (${k})`);
+    if (it.feature && it.kind !== 'story') errors.push(`${it.id}: only a story can be a feature`);
+    if (it.feature && !asArray(it.layers).length) errors.push(`${it.id}: a feature names its layers, for example ["ui", "api", "data"]`);
     for (const d of asArray(it.dependsOn)) {
       if (d === it.id) errors.push(`${it.id}: depends on itself`);
       else if (!items[d]) errors.push(`${it.id}: depends on ${d}, which does not exist`);
@@ -114,7 +121,9 @@ const contract = (it) => ({
   gates: asArray(it.gates).map((g) => [g.kind, g.title, g.decision ?? '']), deferred: !!it.deferred, risk: it.risk ?? 'normal',
 });
 /** What was agreed for an item, including what its builder is told and may change. A change here needs a new approval. */
-export const scopeHash = (it) => hashOf({ ...contract(it), description: it.description ?? '', files: asArray(it.planned ?? it.files), tests: asArray(it.tests) });
+export const scopeHash = (it) => hashOf({ ...contract(it), description: it.description ?? '', files: asArray(it.planned ?? it.files), tests: asArray(it.tests), design: designRefs(it) });
+// Only tasks that name a design carry it in their hash, so that plans made before design first keep their approvals.
+const designRefs = (it) => { const r = Object.fromEntries(DESIGN_REFS.filter((k) => asArray(it[k]).length).map((k) => [k, asArray(it[k])])); return Object.keys(r).length ? r : undefined; };
 export const planHash = (items) => hashOf(Object.values(items).map((i) => [i.id, scopeHash(i)]).sort((a, b) => (a[0] < b[0] ? -1 : 1)));
 
 export function applyPlan(state, plan, { now = Date.now(), source = 'plan' } = {}) {

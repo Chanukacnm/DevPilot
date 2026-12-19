@@ -320,6 +320,8 @@ export function reachesState(command, cwd, root, depth = 0, agent = false) {
     const [first = '', second = ''] = rel.split(/[\\/]/);
     if (/^(?:state|inbox)$/i.test(first)) return true;
     if (reads || target) continue;
+    // Recorded design versions are written only by the engine, for everyone: an approval names their exact content.
+    if (/^artifacts$/i.test(first)) return true;
     // An agent writes in .devpilot only in working copies and planning documents, never in the settings.
     if (agent && !/^(?:worktrees|docs)$/i.test(first)) return true;
     if (/[*?[\]{]/.test(first) || first === '' || (/^worktrees$/i.test(first) && (!second || /[*?[\]{]/.test(second)))) return true;
