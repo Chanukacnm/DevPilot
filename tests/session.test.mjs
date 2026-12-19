@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { approveAll, defaults, drive, finish, launch, makeProject, start, task, tempDir, write } from './helpers.mjs';
 import { advance, run, runnerNeeded, setRun, wakeConditions } from '../src/lib/engine.mjs';
-import { claimCoordinator, createContext, hostId, processStart, releaseCoordinator } from '../src/lib/context.mjs';
+import { claimCoordinator, createContext, hostId, processStart, releaseCoordinator, sameStart } from '../src/lib/context.mjs';
 import { capacity, touchWorker } from '../src/lib/workers.mjs';
 import { replan } from '../src/lib/bootstrap.mjs';
 import { nowIso } from '../src/lib/util.mjs';
@@ -136,11 +136,62 @@ test('a process number that another program got after a crash does not keep the 
   delete process.env.CLAUDE_PID; const second = createContext(root, { session: 'session-2' });
   assert.throws(() => claimCoordinator(second), /Another Claude Code session/, 'its process still runs');
   // The same session goes on in a new process: the lease follows it, with the new start time (independent review R6-1).
-  const next = living(t); process.env.CLAUDE_PID = String(next.pid); claimCoordinator(mine); delete process.env.CLAUDE_PID;
-  assert.equal(mine.state.meta.coordinator.pid, next.pid); assert.equal(mine.state.meta.coordinator.start, processStart(next.pid), 'the start time of the new process'); assert.notEqual(processStart(next.pid), processStart(other.pid));
+  // The kept start time is first set to one that no running process has. Two processes started in the same second can
+  // have the same start time (macOS counts whole seconds), so comparing the two processes would not show that it was read again.
+  const next = living(t); mine.store.transact((d) => { d.meta.coordinator.start = processStart(other.pid) - 60_000; });
+  process.env.CLAUDE_PID = String(next.pid); claimCoordinator(mine); delete process.env.CLAUDE_PID;
+  assert.equal(mine.state.meta.coordinator.pid, next.pid); assert.equal(mine.state.meta.coordinator.start, processStart(next.pid), 'the start time of the new process, read again');
   assert.throws(() => claimCoordinator(createContext(root, { session: 'session-2' })), /Another Claude Code session/, 'the resumed session keeps the project');
   mine.store.transact((d) => { d.meta.coordinator.start -= 60_000; });
   assert.equal(claimCoordinator(createContext(root, { session: 'session-2' })).session, 'session-2', 'a crashed session loses the project at once');
+});
+
+test('a session that goes on in a new process with the number of its crashed one keeps the project, with the new start time', (t) => {
+  const { root, ctx } = makeProject(t); keepEnv(t, 'CLAUDE_PID'); start(ctx, [task('T1')]); const proc = living(t);
+  process.env.CLAUDE_PID = String(proc.pid); const mine = createContext(root, { session: 'session-9' }); claimCoordinator(mine, { takeover: true });
+  // Its crashed process had the same number and started a minute earlier: the number was given out again.
+  mine.store.transact((d) => { d.meta.coordinator.start = processStart(proc.pid) - 60_000; });
+  claimCoordinator(mine); delete process.env.CLAUDE_PID;
+  assert.equal(mine.state.meta.coordinator.start, processStart(proc.pid), 'the start time of the process that runs now');
+  assert.throws(() => claimCoordinator(createContext(root, { session: 'session-2' })), /Another Claude Code session/, 'a coordinator whose process runs keeps the project');
+  mine.store.transact((d) => { delete d.meta.coordinator.start; }); process.env.CLAUDE_PID = String(proc.pid); claimCoordinator(mine); delete process.env.CLAUDE_PID;
+  assert.equal(mine.state.meta.coordinator.start, processStart(proc.pid), 'a lease saved before start times were kept gets one');
+});
+
+test('other processes of the session renew the lease without writing back the process they were started from', async (t) => {
+  const { root, ctx } = makeProject(t); keepEnv(t, 'CLAUDE_PID'); start(ctx, [task('T1')]); const crashed = living(t); const now = living(t);
+  process.env.CLAUDE_PID = String(now.pid); const mine = createContext(root, { session: 'session-9' }); claimCoordinator(mine, { takeover: true });
+  mine.store.transact((d) => { d.meta.coordinator.expires = nowIso(Date.now() + 1000); }); const before = { ...mine.state.meta.coordinator }; assert.ok(before.start, 'the start time of the process was read');
+  // The background process was started from the Claude Code process that crashed, so it still carries that number.
+  process.env.CLAUDE_PID = String(crashed.pid); const runner = createContext(root, { session: 'session-9' });
+  // Its heartbeat, commits, test results and deliveries all check the lease in the same way.
+  runner.store.transact((d) => runner.assertCoordinator(d)); delete process.env.CLAUDE_PID;
+  const c = mine.state.meta.coordinator; assert.equal(c.pid, before.pid); assert.equal(c.start, before.start, 'the process of the session that runs now stays');
+  assert.ok(Date.parse(c.expires) > Date.parse(before.expires), 'the lease is renewed');
+  assert.throws(() => claimCoordinator(createContext(root, { session: 'session-2' })), /Another Claude Code session/, 'the living coordinator keeps the project');
+  // The background process itself, started from the crashed process: one pass checks the lease at its start and with its steps.
+  process.env.CLAUDE_PID = String(crashed.pid); await run(createContext(root, { session: 'session-9' }), { watch: false, sleep: async () => {} }); delete process.env.CLAUDE_PID;
+  assert.equal(mine.state.meta.coordinator.pid, before.pid, 'a pass of the background process'); assert.equal(mine.state.meta.coordinator.start, before.start);
+  assert.throws(() => claimCoordinator(createContext(root, { session: 'session-2' })), /Another Claude Code session/, 'the living coordinator still keeps the project');
+});
+
+test('a new session whose process got the number of a crashed coordinator does not inherit its session', (t) => {
+  const { root, ctx } = makeProject(t); keepEnv(t, 'CLAUDE_PID'); start(ctx, [task('T1')]); const proc = living(t);
+  process.env.CLAUDE_PID = String(proc.pid); const old = createContext(root, { session: 'session-9' }); claimCoordinator(old, { takeover: true });
+  const fence = old.state.meta.coordinator.fence;
+  old.store.transact((d) => { d.meta.coordinator.start = processStart(proc.pid) - 60_000; }); // it crashed, and its number went to a new program
+  const c = claimCoordinator(createContext(root, { session: 'session-3' })); delete process.env.CLAUDE_PID;
+  assert.equal(c.session, 'session-3'); assert.equal(c.fence, fence + 1, 'a new coordinator number, so work of the crashed session is refused');
+  assert.ok(!(c.earlier ?? []).includes('session-9'), 'the crashed session is not continued as its own'); assert.equal(c.previous, 'session-9');
+  assert.equal(c.start, processStart(proc.pid));
+});
+
+test('start times of one process read in different ways count as the same, and unknown ones do not end a lease', () => {
+  assert.equal(sameStart(1_797_677_652_000, 1_797_677_652_000), true, 'equal start times, also two processes started in the same second on macOS');
+  assert.equal(sameStart(1_797_677_652_000, 1_797_677_653_990), true, 'whole seconds against milliseconds');
+  assert.equal(sameStart(1_797_677_652_000, 1_797_677_712_000), false, 'a process started a minute later is another one');
+  assert.equal(sameStart(null, 1_797_677_652_000), true, 'a start time that cannot be read does not end a lease');
+  assert.equal(sameStart(1_797_677_652_000, undefined), true, 'a lease saved before start times were kept');
 });
 
 test('a background process whose process lives is not replaced, also when its heartbeat is late, and one that was replaced ends', async (t) => {
