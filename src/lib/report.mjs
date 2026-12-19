@@ -9,12 +9,13 @@ import { blockerView, decisionView, openBlockers } from './blockers.mjs';
 import { coverage } from './registry.mjs';
 import { evidenceLinks } from './testing.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
-import { clip } from './util.mjs';
+import { clip, nowIso } from './util.mjs';
 import { hostId, processStart, sameStart } from './context.mjs';
 import { designOverview } from './artifacts.mjs';
 import { requestedModel } from './config.mjs';
-import { phaseProgress, phaseText, readinessRecord, readinessText } from './readiness.mjs';
+import { READINESS_LEVELS, phaseProgress, phaseText, readinessRecord, readinessText } from './readiness.mjs';
 import { ciText, ciView } from './ci-failures.mjs';
+import { classText, flakyChecks } from './test-reliability.mjs';
 
 const pct = (a, b) => (b ? Math.floor((a / b) * 1000) / 10 : 0); // rounded down, so 100 % always means all of it
 const ago = (ctx, iso) => { const m = Math.max(0, Math.round((ctx.now() - Date.parse(iso)) / 60_000)); return m < 1 ? 'now' : m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`; };
@@ -130,11 +131,13 @@ export function evidenceState(d) {
  */
 export function releaseReadiness(ctx, d = ctx.state, p = progress(ctx, d), t = evidenceState(d)) {
   const high = Object.values(d.findings).filter((f) => ['OPEN', 'REOPENED', 'FIXED', 'DISPUTED'].includes(f.status) && ['critical', 'high'].includes(f.severity) && !isCapability(d.items[f.item]));
+  // Flaky on its current content: different results in separate runs. It never counts as passing.
+  const flaky = flakyChecks(d).map((f) => f.unit);
   const blockers = openBlockers(d).length; const delivered = p.delivery ? p.delivery.delivered : p.committed;
   const conditions = [
     { id: 'verified', met: p.total > 0 && p.verified === p.total, text: `${p.verified} of ${p.total} approved tasks verified` },
     { id: 'blockers', met: !blockers, text: `${blockers} open blocker(s)` },
-    { id: 'checks', met: !t.failing.length, text: `${t.failing.length} failing check(s)${t.failing.length ? `: ${t.failing.slice(0, 5).join(', ')}` : ''}` },
+    { id: 'checks', met: !t.failing.length && !flaky.length, text: `${t.failing.length} failing check(s)${t.failing.length ? `: ${t.failing.slice(0, 5).join(', ')}` : ''}${flaky.length ? `, ${flaky.length} flaky check(s): ${flaky.slice(0, 5).join(', ')}` : ''}` },
     { id: 'findings', met: !high.length, text: `${high.length} open high or critical finding(s)` },
     { id: 'delivery', met: p.total > 0 && delivered === p.total, text: `${delivered} of ${p.total} approved tasks ${p.delivery ? 'merged' : 'committed'}` },
   ];
@@ -153,6 +156,73 @@ export function metrics(ctx, d = ctx.state) {
     tests: t, continuations: m.continuations ?? 0, manualContinues: m.manualContinues ?? 0, idleSeconds: Math.round((m.idleMs ?? 0) / 1000), workers: Object.values(d.workers).filter((w) => w.status === 'finished').length, interrupted: Object.values(d.workers).filter((w) => w.status === 'interrupted').length,
     tokens: 'not available: Claude Code does not report token use to plugins',
   };
+}
+
+// ---- measured performance ------------------------------------------------------------------------------------------------
+// Every figure comes from times the state recorded when things happened: workers reserved, started and ended, checks run,
+// commits made, pull requests opened and merged, blockers and CI failures opened and closed. A figure without records is
+// null and says so; nothing is estimated. The figures are counts and durations only (no file names or content), are worked
+// out on this computer when asked, and are never sent anywhere. reliability.metrics set to false turns them off.
+
+const ms = (iso) => { const t = Date.parse(iso ?? ''); return Number.isFinite(t) ? t : null; };
+/** count, total, median and longest of a list of durations in milliseconds, or null without any. */
+export function durationStats(list) {
+  const v = list.filter((x) => Number.isFinite(x) && x >= 0).sort((a, b) => a - b); if (!v.length) return null;
+  const mid = v.length >> 1; return { count: v.length, totalMs: v.reduce((a, b) => a + b, 0), medianMs: v.length % 2 ? v[mid] : Math.round((v[mid - 1] + v[mid]) / 2), maxMs: v.at(-1) };
+}
+const span = (a, b) => { const x = ms(a); const y = ms(b); return x !== null && y !== null && y >= x ? y - x : null; };
+
+/** Busy time of the workers, the time they span, how many ran at once at most, and the share of the limit they used on average. */
+function utilization(spans, limit) {
+  if (!spans.length) return null;
+  const from = Math.min(...spans.map((s) => s[0])); const to = Math.max(...spans.map((s) => s[1])); const length = to - from; const busy = spans.reduce((n, s) => n + s[1] - s[0], 0);
+  const edges = spans.flatMap(([a, b]) => [[a, 1], [b, -1]]).sort((x, y) => x[0] - y[0] || x[1] - y[1]); let now = 0; let peak = 0; for (const [, d] of edges) { now += d; peak = Math.max(peak, now); }
+  return { workers: spans.length, busyMs: busy, windowMs: length, peak, limit, averageActive: length ? Math.round((busy / length) * 100) / 100 : null, percent: length && limit ? pct(busy, length * limit) : null };
+}
+
+export function performanceMetrics(ctx, d = ctx.state) {
+  if (ctx.config.reliability?.metrics === false) return { enabled: false };
+  const now = ctx.now(); const workers = Object.values(d.workers ?? {});
+  const end = (w) => (ACTIVE.has(w.status) ? now : ms(w.endedAt) ?? ms(w.lastSeen));
+  const spans = workers.filter((w) => ms(w.startedAt) !== null && end(w) !== null && end(w) >= ms(w.startedAt)).map((w) => [ms(w.startedAt), end(w), w]);
+  const byRole = (role) => durationStats(spans.filter((s) => s[2].role === role && !ACTIVE.has(s[2].status)).map((s) => s[1] - s[0]));
+  const ev = Object.values(d.evidence ?? {}); const prs = Object.values(d.prs ?? {}); const commits = Object.values(d.commits ?? {}).filter((c) => c.item);
+  const prOf = (sha) => prs.filter((p) => (p.commits ?? []).includes(sha)).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))[0];
+  // A failed check counts as recovered at the next passing run of the same check.
+  const recovered = []; const units = new Map(); for (const e of ev.filter((x) => ['PASSED', 'FAILED', 'FLAKY'].includes(x.status)).sort((a, b) => a.n - b.n)) { const f = units.get(e.unit); if (e.status === 'PASSED' && f) { recovered.push(span(f.endedAt, e.endedAt)); units.delete(e.unit); } else if (e.status !== 'PASSED' && !f) units.set(e.unit, e); }
+  const t = d.meta.testTotals ?? { executed: 0, reused: 0, avoided: 0 }; const confirm = Object.values(d.reviews ?? {}).filter((r) => r.mode === 'confirm').length;
+  const shared = Object.values(d.ciFailures ?? {}).filter((f) => f.task); const ciShared = shared.length - new Set(shared.map((f) => f.task)).size;
+  const reported = workers.map((w) => w.model?.reported).filter((x) => typeof x === 'string'); const tokens = workers.map((w) => w.tokens).filter((x) => Number.isFinite(x) && x >= 0);
+  return {
+    enabled: true, at: nowIso(now),
+    utilization: utilization(spans.map(([a, b]) => [a, b]), ctx.config.concurrency.maxWorkers),
+    durations: { builders: byRole('builder'), reviews: byRole('reviewer'), fixes: byRole('fixer'), tests: durationStats(ev.map((e) => e.durationMs)) },
+    queueWait: durationStats(workers.map((w) => span(w.createdAt, w.startedAt))),
+    deliveryWait: { toPullRequest: durationStats(commits.map((c) => span(c.at, prOf(c.sha)?.createdAt))), toMerge: durationStats(prs.filter((p) => p.state === 'merged').map((p) => span(p.createdAt, p.mergedAt))) },
+    duplicateWorkAvoided: { reusedResults: t.reused ?? 0, checksNotNeeded: t.avoided ?? 0, confirmationReviews: confirm, sharedCorrectiveTasks: ciShared },
+    recovery: { blockers: durationStats(Object.values(d.blockers ?? {}).filter((b) => b.status === 'resolved').map((b) => span(b.at, b.closedAt))), ciFailures: durationStats(Object.values(d.ciFailures ?? {}).filter((f) => f.status === 'resolved').map((f) => span(f.firstSeen, f.resolvedAt))), checks: durationStats(recovered) },
+    retries: { runs: ev.filter((e) => e.attempts?.length > 1).length, passedOnRetry: ev.filter((e) => e.outcome === 'passed-on-retry').length },
+    models: reported.length ? Object.fromEntries([...new Set(reported)].map((m) => [m, reported.filter((x) => x === m).length])) : null,
+    tokens: tokens.length ? { workers: tokens.length, total: tokens.reduce((a, b) => a + b, 0) } : null,
+  };
+}
+
+const dur = (x) => { if (x === null || x === undefined) return 'n/a'; const s = Math.round(x / 1000); return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`; };
+const statText = (x) => (x ? `${x.count}, median ${dur(x.medianMs)}, longest ${dur(x.maxMs)}` : 'none recorded');
+/** The measured figures as lines of text. Only what was recorded; "none recorded" where nothing was. */
+export function performanceText(m) {
+  if (!m.enabled) return 'Performance metrics are turned off (reliability.metrics).';
+  const u = m.utilization;
+  return [
+    `Worker utilization: ${u ? `${dur(u.busyMs)} of work by ${u.workers} worker(s) over ${dur(u.windowMs)}, ${u.averageActive ?? 'n/a'} active on average and ${u.peak} at most${u.percent !== null ? `; ${u.percent} % of the limit of ${u.limit}` : ''}` : 'no worker with a recorded start'}`,
+    `Durations: builders ${statText(m.durations.builders)}; reviews ${statText(m.durations.reviews)}; fixes ${statText(m.durations.fixes)}; check runs ${statText(m.durations.tests)}`,
+    `Queue wait (reserved to started): ${statText(m.queueWait)}`,
+    `Delivery wait: commit to pull request ${statText(m.deliveryWait.toPullRequest)}; pull request to merge ${statText(m.deliveryWait.toMerge)}`,
+    `Duplicate work avoided: ${m.duplicateWorkAvoided.reusedResults} result(s) reused, ${m.duplicateWorkAvoided.checksNotNeeded} unaffected check(s) not run, ${m.duplicateWorkAvoided.confirmationReviews} confirmation review(s), ${m.duplicateWorkAvoided.sharedCorrectiveTasks} shared CI corrective task(s)`,
+    `Recovery time: blockers ${statText(m.recovery.blockers)}; CI failures ${statText(m.recovery.ciFailures)}; failed checks until they passed ${statText(m.recovery.checks)}`,
+    `Retries: ${m.retries.runs} run(s) needed another attempt, ${m.retries.passedOnRetry} passed on a retry`,
+    `Models reported by Claude Code: ${m.models ? Object.entries(m.models).map(([k, v]) => `${k} (${v})`).join(', ') : 'none reported'}. Tokens: ${m.tokens ? `${m.tokens.total} reported for ${m.tokens.workers} worker(s)` : 'not reported by the runtime'}`,
+  ].join('\n');
 }
 
 /** Everything a screen shows, from one read of the state. The terminal, the dashboard and the reports all use it. */
@@ -184,7 +254,7 @@ export function overview(ctx, d = ctx.state) {
     capabilities: { enabled: ctx.config.capabilities.enabled, list: caps.map(({ id, name, type, version, status, uses, worked, failed, reason, at, versions, saved }) => ({ id, name, type, version, status, uses, worked, failed, reason, at, versions: (versions ?? []).map((v) => ({ version: v.version, status: v.status, hash: v.hash?.slice(0, 10) })), saved: saved ?? null })), patterns: Object.values(d.patterns ?? {}).map(({ id, name, count, capability, status }) => ({ id, name, count, capability, status })) },
     design: designOverview(ctx, d),
     readiness: readinessRecord(ctx, d, { release: releaseReadiness(ctx, d, p, tests), rows: p.rows }), phases: phaseProgress(ctx, d, { rows: p.rows }), ci: ciView(d),
-    metrics: metrics(ctx, d), recent: ctx.store.recent(25).map(({ seq, ts, type, item, summary }) => ({ seq, ts, type, item, summary: summary ?? type })).reverse(), lastProgress: d.meta.lastProgress ?? null, at: new Date(now).toISOString(),
+    metrics: metrics(ctx, d), performance: performanceMetrics(ctx, d), recent: ctx.store.recent(25).map(({ seq, ts, type, item, summary }) => ({ seq, ts, type, item, summary: summary ?? type })).reverse(), lastProgress: d.meta.lastProgress ?? null, at: new Date(now).toISOString(),
   };
 }
 
@@ -221,8 +291,21 @@ export function statusText(ctx, { p = null, plain = false } = {}) {
 /** Phases after the commit that a task still waits for: quality assurance, a live test, acceptance by people, release readiness, production. */
 const laterPhases = (d) => leaves(d.items).flatMap((i) => { const w = phases(i).filter((p) => p.status === 'waiting').map((p) => p.phase); return w.length ? [`${i.id} waits for ${w.join(', ')}`] : []; });
 
+/** One row per level: local, integration, remote delivery, human acceptance, production. Each keeps its own state. */
+export function verificationLevels(rec) {
+  return READINESS_LEVELS.map(([id, title, ids]) => {
+    const list = id === 'acceptance' ? [rec.acceptance] : rec.states.filter((s) => ids.includes(s.id));
+    const status = list.every((s) => s.status === 'not-required') ? 'not required' : list.every((s) => ['reached', 'not-required'].includes(s.status)) ? 'reached' : list.some((s) => s.status === 'not-reached') ? 'not reached' : 'unknown';
+    const open = list.find((s) => !['reached', 'not-required'].includes(s.status));
+    return { id, title, status, states: list.map((s) => `${s.title}: ${s.status}`), why: open ? `${open.title}: ${open.reason || open.status}` : '' };
+  });
+}
+const cell = (x) => String(x ?? '').replace(/\|/g, '\\|').replace(/\n/g, ' ');
+/** A check's latest result with its command, exit code, failure class and attempts: the evidence a reader can repeat. */
+const resultLine = (e) => `${e.unit}: ${String(e.state === 'FLAKY' ? 'flaky' : e.status).toLowerCase()}${e.outcome === 'passed-on-retry' ? ' on a retry' : ''}${e.counts ? ` (${e.counts.passed} passed, ${e.counts.failed} failed)` : ''}, ${e.id}${linksText(e)}. Command \`${clip(e.command ?? '', 200)}\`, exit code ${e.exitCode ?? 'none'}${Number.isFinite(e.durationMs) ? `, ${Math.round(e.durationMs / 100) / 10} s` : ''}${e.attempts?.length > 1 ? `, ${e.attempts.length} attempts` : ''}${e.failure ? `. Failure class: ${classText(e.failure)}` : ''}`;
+
 export function finalReport(ctx, d = ctx.state) {
-  const p = progress(ctx, d); const m = metrics(ctx, d); const r = releaseReadiness(ctx, d, p); const cov = coverage(d); const work = projectWork(leaves(d.items)); const ev = Object.values(d.evidence); const last = new Map(); for (const e of ev) last.set(e.unit, e);
+  const p = progress(ctx, d); const m = metrics(ctx, d); const r = releaseReadiness(ctx, d, p); const rec = readinessRecord(ctx, d, { release: r, rows: p.rows }); const flaky = flakyChecks(d); const perf = performanceMetrics(ctx, d); const cov = coverage(d); const work = projectWork(leaves(d.items)); const ev = Object.values(d.evidence); const last = new Map(); for (const e of ev) last.set(e.unit, e);
   const L = (a) => (a.length ? a.map((x) => `- ${x}`).join('\n') : '- None');
   return `# ${ctx.config.project.name}: implementation report
 
@@ -243,6 +326,14 @@ Acceptance criteria met: ${p.acceptance.met} of ${p.acceptance.total}. Requireme
 
 Release readiness: ${r.met} of ${r.of} conditions met${r.ready ? '' : ` (not yet: ${r.conditions.filter((c) => !c.met).map((c) => c.text).join('; ')})`}.
 
+## Verification levels
+
+Each level is reached only on its own evidence. Local results say nothing about the remote service, people or production.
+
+| Level | State | Steps | Not yet |
+|---|---|---|---|
+${verificationLevels(rec).map((l) => `| ${l.title} | ${l.status} | ${cell(l.states.join('; '))} | ${cell(clip(l.why, 300))} |`).join('\n')}
+
 ## Tasks
 
 | Task | State | Reviews | Findings | Commit |
@@ -257,15 +348,15 @@ ${m.reviews.total} reviews: ${m.reviews.full} complete, ${m.reviews.changeOnly} 
 
 ${m.tests.executed} checks were run, ${m.tests.reused} results were reused and ${m.tests.avoided} unaffected checks were not needed. Latest result for each check:
 
-${L([...last.values()].map((e) => `${e.unit}: ${e.status.toLowerCase()}${e.counts ? ` (${e.counts.passed} passed, ${e.counts.failed} failed)` : ''}, ${e.id}${linksText(e)}`))}
-
+${L([...last.values()].map(resultLine))}
+${flaky.length ? `\nFlaky checks (different results on the same content; they do not count as passing):\n\n${L(flaky.map((f) => `${f.unit}: ${f.passed ?? '?'} run(s) passed, ${f.failed ?? '?'} failed, ${f.evidence}${f.runs?.length ? ` (${f.runs.slice(-6).map((x) => `${x.id} ${String(x.result).toLowerCase()}`).join(', ')})` : ''}`))}\n` : ''}
 ## Still open
 
 ${L([...laterPhases(d), ...openBlockers(d).map((b) => blockerView(ctx, b)).map((b) => `${b.id}${b.stale ? ' (stale)' : ''}: ${b.title}. Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`), ...Object.values(d.findings).filter((f) => f.status === 'ACCEPTED_RISK').map((f) => `${f.id} (${f.item}) left open as accepted risk, approved in ${f.acceptedIn}: ${f.title}`), ...cov.rows.filter((r) => r.state === 'uncovered').map((r) => `${r.id} has no task: ${d.meta.notPlanned?.[r.id] ?? r.text.slice(0, 160)}`), ...p.gatedForProduction.map((x) => `${x} needs approval before it is used in production`), ...work.flatMap((i) => (i.gates ?? []).filter((g) => g.status !== 'cleared' && ['qa'].includes(g.kind)).map((g) => `${i.id}: ${g.title}`))])}
 
 ## Deployment readiness
 
-${readinessText(readinessRecord(ctx, d, { release: r, rows: p.rows }))}
+${readinessText(rec)}
 
 ${phaseText(phaseProgress(ctx, d, { rows: p.rows }))}
 
@@ -275,5 +366,11 @@ ${ciText(ciView(d))}
 ## How it ran
 
 Automatic continuations: ${m.continuations}. Times you had to ask it to continue: ${m.manualContinues}. Workers finished: ${m.workers}, interrupted: ${m.interrupted}. Token use: ${m.tokens}.
+
+${performanceText(perf)}
+
+## Limitations
+
+${L(['The VS Code extension installation is not recorded in the project state, so this report cannot confirm it', 'Visual checks and checks marked non-deterministic are left out of flaky detection', ...(perf.enabled ? [] : ['Performance metrics are turned off'])])}
 `;
 }

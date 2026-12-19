@@ -42,6 +42,12 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `retention.visualRuns` | 20 | Visual check runs kept for each task. Expected images, runs a finding or the latest result names, and artifact files are never deleted |
 | `ci.infraRechecks` | 3 | How often a CI job that failed for an infrastructure reason is read again before it becomes a blocker |
 | `ci.recheckMinutes` | 10 | Minutes between two such re-checks |
+| `reliability.retries` | 1 | Extra attempts for a check that failed for a transient reason (0 to 5). A defect is never retried. See [Test reliability](test-reliability.md). Experimental |
+| `reliability.retryOn` | environment, resource, external-service, runtime-limit | The failure classes that are retried. Only these four are accepted |
+| `reliability.retryDelaySeconds` | 2 | Seconds between two attempts |
+| `reliability.totalTimeoutSeconds` | 0 | The longest all attempts of one check may take together. A retry that could pass it is not started, and the record says so. 0: each attempt has the check's own time limit |
+| `reliability.flakyThreshold` | 1 | Changes of result between separate runs on the same content before a check is flaky. A pass on a retry alone never counts |
+| `reliability.metrics` | on | Performance figures measured from the recorded state, shown in the report. They stay on this computer |
 
 ## Pull requests
 

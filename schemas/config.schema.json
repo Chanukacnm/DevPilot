@@ -1074,6 +1074,64 @@
         }
       }
     },
+    "reliability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "retries": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 0,
+          "maximum": 5,
+          "description": "Extra attempts for a check that failed for a transient reason. 0 turns retries off. A defect is never retried, and every attempt is kept"
+        },
+        "retryOn": {
+          "type": "array",
+          "default": [
+            "environment",
+            "resource",
+            "external-service",
+            "runtime-limit"
+          ],
+          "items": {
+            "type": "string",
+            "enum": [
+              "environment",
+              "resource",
+              "external-service",
+              "runtime-limit"
+            ]
+          },
+          "description": "Failure classes that are retried. Only transient classes are allowed"
+        },
+        "retryDelaySeconds": {
+          "type": "integer",
+          "default": 2,
+          "minimum": 0,
+          "maximum": 300,
+          "description": "Seconds between two attempts"
+        },
+        "totalTimeoutSeconds": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 86400,
+          "description": "The longest all attempts of one check may take together. A retry that would start past it is not made. 0: the check's own time limit for each attempt"
+        },
+        "flakyThreshold": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Changes of result between separate runs on the same content before a check is flaky. A pass on a retry alone never counts"
+        },
+        "metrics": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show performance metrics measured from the recorded state. They stay on this computer. Off hides them"
+        }
+      }
+    },
     "policy": {
       "type": "object",
       "additionalProperties": false,

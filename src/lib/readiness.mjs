@@ -9,6 +9,7 @@
 import { approvalCheck, requestApproval } from './approvals.mjs';
 import { heldBy, isVerified, phases, rows } from './lifecycle.mjs';
 import { isCapability } from './spaces.mjs';
+import { ancestors } from './plan.mjs';
 import { execute } from './testing.mjs';
 import { openCiFailures } from './ci-failures.mjs';
 import { clip, fail, hashOf, nowIso, redact, sha256 } from './util.mjs';
@@ -19,6 +20,15 @@ export const READINESS_STATES = [
   ['deployment-authorized', 'Deployment authorized'], ['deployed', 'Deployed'], ['deployment-verified', 'Deployment verified'],
 ];
 const TITLE = Object.fromEntries(READINESS_STATES);
+/**
+ * The states by level, so that local results, the combined change, the remote service, people and production are never
+ * read as one. Human acceptance is not a step of the sequence: it is the user acceptance gates the plan gave tasks.
+ */
+export const READINESS_LEVELS = [
+  ['local', 'Local verification', ['locally-implemented', 'locally-verified']], ['integration', 'Integration verification', ['integration-verified']],
+  ['remote', 'Remote delivery', ['ci-verified', 'pr-approved', 'merged']], ['acceptance', 'Human acceptance', []],
+  ['production', 'Production readiness', ['release-prepared', 'deployment-ready', 'deployment-authorized', 'deployed', 'deployment-verified']],
+];
 /** Providers whose pull request data comes from a real service. */
 const LIVE = new Set(['github', 'azure-devops']);
 /** Only a typed message counts for a deployment: a dialog is put together by an agent. */
@@ -148,10 +158,15 @@ export function readinessRecord(ctx, d = ctx.state, { release = null, rows: give
   put('deployment-verified', verOk ? 'reached' : 'not-reached', ver ? [`${ver.id}: ${ver.command} exited ${ver.exitCode} at ${String(ver.at).slice(0, 16).replace('T', ' ')}`] : [],
     verOk ? '' : ver && !ver.ok ? ver.why : ver && !dep?.ok ? 'the verification ran without a recorded deployment of this commit' : !cfg.verifyCommand?.length ? 'never inferred: configure readiness.verifyCommand, a check of the deployed system' : 'no verification was recorded. Run: devpilot readiness check verified');
 
+  // Acceptance by people: only gates of kind uat count, on the task or a parent, and only once cleared.
+  const uat = scope.flatMap((r) => ancestors(d.items, r.item).flatMap((x) => (x.gates ?? []).filter((g) => g.kind === 'uat').map((g) => ({ item: r.item.id, g }))));
+  const accepted = uat.filter((x) => x.g.status === 'cleared');
+  const acceptance = !uat.length ? { status: 'not-required', evidence: [], reason: 'no approved task has a user acceptance gate, so no acceptance by people was asked for' }
+    : { status: accepted.length === uat.length ? 'reached' : 'not-reached', evidence: accepted.slice(0, 6).map((x) => `${x.item}: ${x.g.title ?? 'user acceptance'} cleared${x.g.evidence ? ` (${clip(x.g.evidence, 120)})` : ''}`), reason: accepted.length === uat.length ? '' : `waiting for people: ${uat.filter((x) => x.g.status !== 'cleared').slice(0, 6).map((x) => `${x.item}: ${x.g.title ?? 'user acceptance'}`).join('; ')}` };
   let current = null; for (const s of states) { if (s.status !== 'reached') break; current = s.id; }
   const at = current ? states.findIndex((s) => s.id === current) + 1 : 0;
   const warnings = states.slice(at + 1).filter((s) => s.status === 'reached').map((s) => `${s.title} is recorded while ${states[at].title.toLowerCase()} is not`);
-  return { scope: { tasks: n, ids, excluded, onHold }, provider, target, current, currentTitle: current ? TITLE[current] : null, states, warnings, note: 'Counted from recorded evidence only. CI passing never means a deployment.' };
+  return { scope: { tasks: n, ids, excluded, onHold }, provider, target, current, currentTitle: current ? TITLE[current] : null, states, acceptance: { title: 'User acceptance', ...acceptance }, warnings, note: 'Counted from recorded evidence only. CI passing never means a deployment.' };
 }
 
 // ---- actions ---------------------------------------------------------------------------------------------------------
@@ -198,9 +213,13 @@ export async function checkDeployment(ctx, which, record) {
 
 /** The record as text, for the terminal and the report. */
 export function readinessText(rec) {
-  const mark = { reached: '[x]', 'not-reached': '[ ]', unknown: '[?]' };
+  const mark = { reached: '[x]', 'not-reached': '[ ]', unknown: '[?]', 'not-required': '[-]' };
   const lines = [`Deployment readiness of ${rec.scope.tasks} approved task(s)${rec.scope.excluded.deferred || rec.scope.excluded.cancelled ? ` (not counted: ${rec.scope.excluded.deferred} deferred, ${rec.scope.excluded.cancelled} cancelled)` : ''}: ${rec.currentTitle ?? 'no state reached yet'}`];
-  for (const s of rec.states) lines.push(`${mark[s.status]} ${s.title}${s.status === 'unknown' ? ' (unknown)' : ''}${s.evidence.length ? `: ${s.evidence.join('; ')}` : ''}${s.reason ? `${s.evidence.length ? '. ' : ': '}${s.reason}` : ''}`);
+  const line = (s) => `  ${mark[s.status]} ${s.title}${s.status === 'unknown' ? ' (unknown)' : s.status === 'not-required' ? ' (not required)' : ''}${s.evidence.length ? `: ${s.evidence.join('; ')}` : ''}${s.reason ? `${s.evidence.length ? '. ' : ': '}${s.reason}` : ''}`;
+  for (const [key, title, ids] of READINESS_LEVELS) {
+    const list = key === 'acceptance' ? (rec.acceptance ? [rec.acceptance] : []) : rec.states.filter((s) => ids.includes(s.id));
+    if (list.length) lines.push(`${title}:`, ...list.map(line));
+  }
   for (const w of rec.warnings) lines.push(`Note: ${w}`);
   lines.push(rec.note);
   return lines.join('\n');

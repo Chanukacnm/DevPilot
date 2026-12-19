@@ -17,6 +17,7 @@ import { ARTIFACT_DIR, approvedVersion, artifactFile, readManifest, refsOf } fro
 import { VISUAL_CATEGORY, comparePng, encodePng, percent, visualSettings, visualVerdict } from './visual.mjs';
 import { pruneVisualRuns } from './retention.mjs';
 import { relatedTests } from './graph.mjs';
+import { classifyFailure, flakyEvidence, mayRetry, recordFlaky, retrySettings, runOutcome } from './test-reliability.mjs';
 
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
 
@@ -64,7 +65,8 @@ export const fingerprint = (ctx, graph, unit) => hashOf({ unit: unit.id, command
 /** The newest result for a check with this fingerprint, if it can be relied on. `tree` accepts only results for exactly this content of the whole project. */
 export function validEvidence(state, unit, print, tree = null) {
   if (unit.deterministic === false) return null;
-  const found = Object.values(state.evidence).filter((e) => e.unit === unit.id && e.fingerprint === print && ['PASSED', 'FAILED'].includes(e.status) && (!tree || e.tree === tree));
+  // A flaky result is the newest of its content too, so an older pass of the same content is not reused past it.
+  const found = Object.values(state.evidence).filter((e) => e.unit === unit.id && e.fingerprint === print && ['PASSED', 'FAILED', 'FLAKY'].includes(e.status) && (!tree || e.tree === tree));
   return found.sort((a, b) => b.n - a.n)[0] ?? null;
 }
 
@@ -184,16 +186,16 @@ export async function execute(unit, dir, extra = {}) {
   Object.assign(env, extra);
   const started = Date.now();
   const r = await new Promise((resolve) => {
-    let out = ''; let tail = ''; let cut = false; let timedOut = false; let timer = null; let late = null;
+    let out = ''; let tail = ''; let cut = false; let timedOut = false; let timer = null; let late = null; let signal = null;
     const child = spawn(cmd.file, cmd.args, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], windowsVerbatimArguments: !!cmd.verbatim, detached: process.platform !== 'win32' });
     const add = (b) => { if (out.length < OUTPUT_LIMIT) out += b; else { cut = true; tail = (tail + b).slice(-65_536); } }; // the totals are at the end
     child.stdout.setEncoding('utf8').on('data', add); child.stderr.setEncoding('utf8').on('data', add);
-    const done = (x) => { clearTimeout(timer); clearTimeout(late); child.stdout.destroy(); child.stderr.destroy(); resolve({ ...x, out: cut ? `${out}\n[output cut at ${OUTPUT_LIMIT} characters]\n${tail}` : out, timedOut }); };
+    const done = (x) => { clearTimeout(timer); clearTimeout(late); child.stdout.destroy(); child.stderr.destroy(); resolve({ ...x, out: cut ? `${out}\n[output cut at ${OUTPUT_LIMIT} characters]\n${tail}` : out, timedOut, signal }); };
     // A process that the check leaves behind keeps the output open. The check itself is over, so nobody waits for that process.
     const endsIn = (ms, code) => { clearTimeout(late); late = setTimeout(() => done({ code, left: true }), ms); };
     timer = setTimeout(() => { timedOut = true; stopTree(child); endsIn(5000, null); }, unit.timeoutSeconds * 1000);
     child.on('error', (e) => { out += `\n${e.message}`; done({ code: null, error: e.message }); });
-    child.on('exit', (code) => { clearTimeout(timer); endsIn(3000, code); });
+    child.on('exit', (code, sig) => { clearTimeout(timer); signal = sig ?? null; endsIn(3000, code); });
     child.on('close', (code) => done({ code }));
   });
   try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); } catch { /* a stray handle: the system cleans its temp folder */ }
@@ -207,7 +209,30 @@ export async function execute(unit, dir, extra = {}) {
   else if (status === 'PASSED' && counts?.passed === 1 && emptyFile(unit, dir, r.out)) { status = 'NOT_RUN'; note = 'The file contains no tests'; }
   else if (status === 'PASSED' && counts?.failed) { status = 'FAILED'; note = 'The command exited with 0 but reported failed tests'; }
   if (r.left && !r.timedOut) note = [note, 'It left a process running that still holds its output'].filter(Boolean).join('. ');
-  return { status, exitCode: r.code, counts, note, startedAt: nowIso(started), endedAt: nowIso(), durationMs: Date.now() - started, output: redact(r.out) };
+  // Why it failed, from the time limit, the exit code, a signal and the output. A time limit is the runtime-limit class.
+  const failure = status === 'FAILED' ? classifyFailure({ output: r.out, exitCode: r.code, signal: r.signal, timedOut: r.timedOut, error: r.error, counts }) : null;
+  return { status, exitCode: r.code, counts, note, startedAt: nowIso(started), endedAt: nowIso(), durationMs: Date.now() - started, output: redact(r.out), timedOut: !!r.timedOut, signal: r.signal ?? null, failure };
+}
+
+/**
+ * Run a check, and run it again while it fails for a transient reason (the machine, a service, a time limit), up to the
+ * configured number of retries. A defect is never retried. Every attempt is returned, so none is hidden.
+ */
+export async function executeWithRetries(unit, dir, { settings, moved = () => null, wait = (ms) => new Promise((res) => setTimeout(res, ms)) } = {}) {
+  const attempts = []; let spent = 0; let stop = null;
+  for (;;) {
+    const r = await execute(unit, dir); attempts.push(r); spent += r.durationMs ?? 0;
+    if (r.status !== 'FAILED' || !mayRetry(r.failure, attempts.length, settings) || moved()) break;
+    // A retry that could not finish within the total limit for all attempts is not started.
+    if (settings.totalMs && spent + settings.delayMs + unit.timeoutSeconds * 1000 > settings.totalMs) { stop = `Not retried: another attempt could pass the total time limit of ${Math.round(settings.totalMs / 1000)} s for all attempts`; break; }
+    if (settings.delayMs) { await wait(settings.delayMs); spent += settings.delayMs; }
+  }
+  if (stop && attempts.length === 1) return { ...attempts[0], note: [attempts[0].note, stop].filter(Boolean).join('. ') };
+  const last = attempts.at(-1); if (attempts.length === 1) return last;
+  const o = runOutcome(attempts);
+  return { ...last, startedAt: attempts[0].startedAt, durationMs: attempts.reduce((n, a) => n + a.durationMs, 0), note: [last.note, o.note, stop].filter(Boolean).join('. ') || null, outcome: o.outcome,
+    output: attempts.map((a, i) => `[attempt ${i + 1} of ${attempts.length}: ${a.status.toLowerCase()}${a.failure ? `, ${a.failure.class}` : ''}]\n${a.output}`).join('\n'),
+    attempts: attempts.map((a, i) => ({ n: i + 1, status: a.status, exitCode: a.exitCode, failure: a.failure, durationMs: a.durationMs, note: a.note })) };
 }
 
 /**
@@ -227,7 +252,7 @@ export const evidenceLinks = (e) => ({ acceptance: e.acceptance ?? [], findings:
  * content at once: the second waits for the first result. Returns one row per check.
  */
 export async function runChecks(ctx, { dir, selection, item = null, purpose = 'task', commit = null, force = false }) {
-  const results = []; const queue = [...selection.selected];
+  const results = []; const queue = [...selection.selected]; const reliability = retrySettings(ctx.config);
   const limit = ctx.config.concurrency.testRunners; const me = `${process.pid}-${shortId(3)}`;
   const claim = (s) => ctx.store.transact((d) => {
     const key = `${s.unit.id}@${s.fingerprint.slice(0, 16)}`;
@@ -238,7 +263,7 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
     const active = Object.values(d.runs);
     if (d.runs[key] || active.length >= limit) return { wait: true };
     for (const res of s.unit.resources ?? []) if (active.filter((r) => r.resources.includes(res)).length >= (ctx.config.concurrency.resources[res] ?? 1)) return { wait: true };
-    d.runs[key] = { unit: s.unit.id, item: item?.id ?? null, owner: me, pid: process.pid, at: nowIso(now), resources: s.unit.resources ?? [], timeoutSeconds: s.unit.timeoutSeconds };
+    d.runs[key] = { unit: s.unit.id, item: item?.id ?? null, owner: me, pid: process.pid, at: nowIso(now), resources: s.unit.resources ?? [], timeoutSeconds: s.unit.timeoutSeconds * (1 + reliability.retries) + Math.ceil(reliability.delayMs / 1000) * reliability.retries }; // retries hold the claim too
     return { key };
   });
   const record = (s, r, key) => ctx.store.transact((d, emit) => {
@@ -252,10 +277,22 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
       id, n, unit: s.unit.id, kind: s.unit.kind, item: item?.id ?? null, cycle: item?.cycle ?? null, purpose, acceptance: (d.items[item?.id]?.acceptance ?? []).map((a) => a.id), findings: relatedFindings(d, item, s.unit), phase: purpose === 'delivery' ? 'delivery suite' : failedBefore ? 'corrected or repeated run' : 'first run', reason: s.reason, command: s.unit.command.join(' '),
       commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, environment: environmentOf(ctx.config, s.unit), status: r.status, state: r.status === 'CHANGED' ? 'REQUIRES_RETEST' : r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
       ...(r.visual ? { visual: r.visual } : {}),
+      result: ['PASSED', 'FAILED'].includes(r.status) ? r.status : null, outcome: r.outcome ?? (r.status === 'CHANGED' ? 'changed' : String(r.status).toLowerCase()), failure: r.status === 'FAILED' ? r.failure ?? (r.visual?.commandOk && r.visual.results?.some((x) => !x.error && x.verdict && x.verdict !== 'pass') ? { class: 'application-defect', transient: false, reason: 'the screens differ from the approved design' } : classifyFailure({ output: r.output, exitCode: r.exitCode, counts: r.counts })) : null,
+      ...(r.attempts ? { attempts: r.attempts.slice(0, 6) } : {}),
     };
+    // Different results on exactly this content in separate runs: the check is flaky, and this result does not count as passing.
+    // Checks declared non-deterministic and visual checks are left out: their results are expected to vary, or are compared by pixels.
+    if (d.evidence[id].result && s.unit.deterministic !== false && !s.visual && reliability.flakyThreshold > 0) {
+      const found = flakyEvidence(d.evidence, s.unit.id, s.fingerprint, reliability.flakyThreshold);
+      if (found.flaky) {
+        const f = recordFlaky(d, { unit: s.unit.id, fingerprint: s.fingerprint, found, now: ctx.now() });
+        Object.assign(d.evidence[id], { status: 'FLAKY', state: 'FLAKY', failure: { class: 'flaky', transient: false, reason: `${found.changes} change(s) of result on the same content: ${found.passed} run(s) passed, ${found.failed} failed`, previous: d.evidence[id].failure }, note: [`Flaky: ${found.passed} run(s) passed and ${found.failed} failed on the same content (${found.runs.slice(-4).map((x) => `${x.id} ${x.result.toLowerCase()}`).join(', ')}). It does not count as passing`, r.note].filter(Boolean).join('. ') });
+        emit('test.flaky', { item: item?.id, summary: `${s.unit.id} is flaky: ${f.passed} run(s) passed and ${f.failed} failed on the same content` });
+      }
+    }
     for (const e of Object.values(d.evidence)) if (e.unit === s.unit.id && e.n < n && e.validity === 'valid' && e.fingerprint !== s.fingerprint) Object.assign(e, { validity: 'superseded by newer content', state: 'INVALIDATED' });
     delete d.runs[key];
-    emit('test.finished', { item: item?.id, summary: `${s.unit.id}: ${r.status.toLowerCase()}${r.counts ? ` (${r.counts.passed} passed, ${r.counts.failed} failed)` : ''}` });
+    emit('test.finished', { item: item?.id, summary: `${s.unit.id}: ${d.evidence[id].status.toLowerCase()}${r.outcome === 'passed-on-retry' ? ' on a retry' : ''}${r.counts ? ` (${r.counts.passed} passed, ${r.counts.failed} failed)` : ''}` });
     return d.evidence[id];
   });
   // A result belongs to the content it was worked out for. When files changed since then, it says nothing.
@@ -267,9 +304,9 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
         const c = claim(s);
         if (c.prior) { results.push({ unit: s.unit.id, status: 'VALID_REUSED', evidence: c.prior.id, reason: s.reason, why: `Nothing this check depends on has changed since ${c.prior.id}` }); break; }
         if (c.wait) { await new Promise((r) => setTimeout(r, 150)); continue; }
-        let r; try { r = moved(s.unit) ?? (s.visual ? await runVisual(ctx, s, dir, { item, purpose }) : await execute(s.unit, dir)); const now = r.status === 'CHANGED' ? null : moved(s.unit); if (now) r = { ...r, status: 'CHANGED', note: now.note }; } catch (e) { r = { status: 'FAILED', exitCode: null, counts: null, note: e.message, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, output: redact(e.message) }; }
+        let r; try { r = moved(s.unit) ?? (s.visual ? await runVisual(ctx, s, dir, { item, purpose }) : await executeWithRetries(s.unit, dir, { settings: reliability, moved: () => moved(s.unit) })); const now = r.status === 'CHANGED' ? null : moved(s.unit); if (now) r = { ...r, status: 'CHANGED', note: now.note }; } catch (e) { r = { status: 'FAILED', exitCode: null, counts: null, note: e.message, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, output: redact(e.message), failure: classifyFailure({ error: e.message }) }; }
         const ev = record(s, r, c.key);
-        results.push({ unit: s.unit.id, status: ev.status, evidence: ev.id, reason: s.reason, durationMs: ev.durationMs, note: ev.note });
+        results.push({ unit: s.unit.id, status: ev.status, evidence: ev.id, reason: s.reason, durationMs: ev.durationMs, note: ev.note, ...(ev.failure ? { failure: ev.failure.class } : {}), ...(ev.outcome === 'passed-on-retry' ? { outcome: ev.outcome } : {}) });
         break;
       }
     }
