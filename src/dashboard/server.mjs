@@ -9,6 +9,9 @@ import { overview } from '../lib/report.mjs';
 import { ARTIFACT_DIR, REF_KINDS, artifactFile, readManifest, refsOf } from '../lib/artifacts.mjs';
 import { dependencyGraph, graphData } from '../lib/graph.mjs';
 import { readKnowledge } from '../lib/knowledge.mjs';
+import { diagramFallback, renderMermaid } from '../lib/diagram.mjs';
+import { designReviews, versionChanges } from '../lib/design-versions.mjs';
+import { extraViews } from './views.mjs';
 
 const PAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'page.html');
 const infoFile = (ctx) => path.join(ctx.root, '.devpilot', 'dashboard.json');
@@ -19,7 +22,8 @@ const HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosnif
  */
 export const ARTIFACT_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:";
 const ARTIFACT_HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': ARTIFACT_CSP };
-// Markdown and Mermaid are shown as text: no renderer is bundled. Anything unknown is text too, never sniffed.
+// Markdown and Mermaid are served as text. A Mermaid file asked for with ?view=svg is drawn by the built-in renderer
+// (src/lib/diagram.mjs), or explained as text when it cannot be drawn. Anything unknown is text too, never sniffed.
 const TYPES = { '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.json': 'application/json; charset=utf-8', '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg' };
 export const artifactType = (rel) => TYPES[path.extname(String(rel)).toLowerCase()] ?? 'text/plain; charset=utf-8';
 const SHOT = /(?:^|\/)(S-\d{1,5})(?:[^/]*)\.(?:png|webp|jpe?g|svg)$/i;
@@ -82,12 +86,15 @@ export function visualFile(root, task, run, kind, screen, width) {
 /**
  * The design as the dashboard and the editor show it: the overview's design part, and for each version its files (path and
  * type), IDs and requirements, the tasks that name each screen, component, entity, DTO, endpoint and decision, and the latest
- * screenshot of each screen when a visual test stored one. Never the contents of a file.
+ * screenshot of each screen when a visual test stored one. Each version also says what changed since the one before it
+ * (files, and the IDs of its JSON files), and each artifact carries the findings of its design review. Never the contents
+ * of a file.
  */
 export function designView(ctx, o = overview(ctx)) {
   const base = o.design ?? { enabled: false, interface: null, gates: [], artifacts: [], coverage: {} };
   const m = readManifest(ctx.root); const items = ctx.state.items ?? {};
-  const artifacts = base.artifacts.map((a) => ({ ...a, versions: a.versions.map((v) => { const s = m.artifacts[a.id]?.versions.find((x) => x.v === v.v); return { ...v, ids: s?.ids ?? {}, requirements: s?.requirements ?? [], summary: s?.summary ?? '' }; }) }));
+  const reviews = designReviews(ctx.state);
+  const artifacts = base.artifacts.map((a) => { const changes = m.artifacts[a.id] ? versionChanges(ctx.root, m.artifacts[a.id]) : new Map(); return { ...a, review: reviews[a.id] ?? null, versions: a.versions.map((v) => { const s = m.artifacts[a.id]?.versions.find((x) => x.v === v.v); return { ...v, ids: s?.ids ?? {}, requirements: s?.requirements ?? [], summary: s?.summary ?? '', changes: changes.get(v.v) ?? null }; }) }; });
   const trace = Object.fromEntries(REF_KINDS.map((k) => [k, Object.create(null)]));
   for (const t of o.tasks ?? []) {
     const it = items[t.id]; if (!it) continue; const refs = refsOf(items, it);
@@ -108,14 +115,24 @@ export async function startDashboard(ctx, { port = ctx.config.dashboard.port } =
   // Read only: the knowledge is checked against its evidence on every request, but never refreshed here, so stale facts
   // show as stale. The graph built from it is kept while the knowledge (its version and which facts are stale or
   // outdated), the saved state and the design manifest stay the same: building it again for a large project takes long.
-  let graphCache = { key: null, body: null };
-  const graph = () => {
+  let graphCache = { key: null, body: null, data: null };
+  const graphObject = () => {
     try {
       const st = ctx.store.load(); const k = readKnowledge(ctx, { state: st.state });
       let manifest = ''; try { manifest = sha256(fs.readFileSync(path.join(ctx.root, ARTIFACT_DIR, 'manifest.json'))); } catch { /* no design yet */ }
       const key = hashOf([k.version, k.builtAt, k.facts.filter((f) => f.status === 'stale').map((f) => [f.id, f.changed]), k.outdated, k.missing, k.damaged, st.seq, st.hash, manifest]);
-      if (graphCache.key !== key) graphCache = { key, body: JSON.stringify(redactDeep(graphData(dependencyGraph(ctx, { state: st.state, knowledge: k }), { knowledge: k, recheck: st.state.meta?.recheck ?? {} }))) };
-      return graphCache.body;
+      if (graphCache.key !== key) { const data = redactDeep(graphData(dependencyGraph(ctx, { state: st.state, knowledge: k }), { knowledge: k, recheck: st.state.meta?.recheck ?? {} })); graphCache = { key, body: JSON.stringify(data), data }; }
+      return graphCache;
+    } catch (e) { return { body: JSON.stringify({ error: redact(e.message) }), data: { error: redact(e.message) } }; }
+  };
+  const graph = () => graphObject().body;
+  // Read only, beside the overview: security findings, team, policies, audit trail, graph summary and latest test results.
+  // The views are asked for on every update, so the graph summary in them is checked against the knowledge at most every 30 s.
+  let viewsGraph = { at: -Infinity, data: null };
+  const views = () => {
+    try {
+      if (Date.now() - viewsGraph.at >= 30_000) viewsGraph = { at: Date.now(), data: graphObject().data };
+      return JSON.stringify(redactDeep(extraViews(ctx, { graph: viewsGraph.data })));
     } catch (e) { return JSON.stringify({ error: redact(e.message) }); }
   };
   // Read only: the readiness record and the progress by phase. Nothing here can authorize or record anything.
@@ -125,7 +142,7 @@ export async function startDashboard(ctx, { port = ctx.config.dashboard.port } =
     // Another website must not reach this server through a name that points to this computer, or read its answers.
     if (![`127.0.0.1:${address.port}`, `localhost:${address.port}`].includes(req.headers.host)) return send(403, 'text/plain', 'Not allowed');
     if (req.headers.origin && ![`http://127.0.0.1:${address.port}`, `http://localhost:${address.port}`].includes(req.headers.origin)) return send(403, 'text/plain', 'Not allowed');
-    const pathname = String(req.url).split('?')[0];
+    const [pathname, query = ''] = String(req.url).split('?');
     // The one exception: an artifact may be shown in a frame of another page, the editor's preview. The frame cannot read
     // anything back (another origin, and the artifact runs sandboxed in an opaque origin), and the artifact holds no secret.
     const framed = req.method === 'GET' && pathname.startsWith('/artifact/') && req.headers['sec-fetch-dest'] === 'iframe';
@@ -137,13 +154,17 @@ export async function startDashboard(ctx, { port = ctx.config.dashboard.port } =
     if (pathname === '/api/design') return send(200, 'application/json; charset=utf-8', design());
     if (pathname === '/api/readiness') return send(200, 'application/json; charset=utf-8', readiness());
     if (pathname === '/api/graph') return send(200, 'application/json; charset=utf-8', graph());
+    if (pathname === '/api/views') return send(200, 'application/json; charset=utf-8', views());
     if (pathname.startsWith('/artifact/')) return artifact(pathname);
     if (pathname.startsWith('/visual/')) return visual(pathname);
     if (pathname === '/api/who') return send(200, 'application/json', JSON.stringify({ app: 'devpilot-flow', id: key.slice(0, 8) }));
     if (pathname === '/events') { if (clients.size >= 20) return send(503, 'text/plain', 'Too many viewers'); res.writeHead(200, { ...HEADERS, 'Content-Type': 'text/event-stream', Connection: 'keep-alive' }); res.write(`data: ${data()}\n\n`); clients.add(res); req.on('close', () => clients.delete(res)); return undefined; }
     return send(404, 'text/plain', 'Not found');
 
-    /** /artifact/<id>/<version>/<path>: one file listed in that version of the manifest, with the hash it was recorded with. */
+    /**
+     * /artifact/<id>/<version>/<path>: one file listed in that version of the manifest, with the hash it was recorded with.
+     * A Mermaid file with ?view=svg comes as the built-in drawing of those same checked bytes, or as text that says why not.
+     */
     function artifact(p) {
       const m = /^\/artifact\/([\w-]{1,60})\/(\d{1,6})\/(.{1,400})$/.exec(p); if (!m) return send(404, 'text/plain', 'Not found');
       let rel; try { rel = m[3].split('/').map(decodeURIComponent).join('/'); } catch { return send(404, 'text/plain', 'Not found'); }
@@ -154,7 +175,9 @@ export async function startDashboard(ctx, { port = ctx.config.dashboard.port } =
         const entry = readManifest(ctx.root).artifacts[m[1]].versions.find((x) => x.v === Number(m[2])).files.find((f) => f.path === rel);
         if (sha256(body) !== entry.sha256) return send(404, 'text/plain', 'Not found');
       } catch { return send(404, 'text/plain', 'Not found'); }
-      res.writeHead(200, { ...ARTIFACT_HEADERS, 'Content-Type': artifactType(rel), 'Content-Length': body.length }); res.end(body); return undefined;
+      let type = artifactType(rel);
+      if (query === 'view=svg' && /\.mmd$/i.test(rel)) { const source = body.toString('utf8'); const r = renderMermaid(source); body = Buffer.from(r.ok ? r.svg : diagramFallback(r, source)); type = r.ok ? 'image/svg+xml' : 'text/plain; charset=utf-8'; }
+      res.writeHead(200, { ...ARTIFACT_HEADERS, 'Content-Type': type, 'Content-Length': body.length }); res.end(body); return undefined;
     }
 
     /** /visual/<task>/<run>/<actual|expected|diff>/<S-n>-<width>: an image that result.json of that run names. */

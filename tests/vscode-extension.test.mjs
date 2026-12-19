@@ -118,7 +118,7 @@ test('the extension packs into a VSIX that VS Code can read, with every file it 
   const source = fs.readFileSync(path.join(ext, 'extension.js'), 'utf8');
   for (const id of declared) assert.ok(source.includes(`'${id}'`), `${id} is implemented`);
   for (const m of Object.values(pkg.contributes.menus).flat()) assert.ok(declared.includes(m.command), m.command);
-  for (const id of new Set(source.match(/devpilot\.[a-zA-Z]+(?=['"])/g))) if (!['devpilot.state', 'devpilot.multiRoot', 'devpilot.status', 'devpilot.designEnabled'].includes(id) && !id.startsWith('devpilot.overview') && !Object.keys(pkg.contributes.views.devpilot.reduce((a, v) => ({ ...a, [v.id]: 1 }), {})).includes(id) && !Object.keys(pkg.contributes.configuration.properties).includes(id)) assert.ok(declared.includes(id), `${id} is declared`);
+  for (const id of new Set(source.match(/devpilot\.[a-zA-Z]+(?=['"])/g))) if (!['devpilot.state', 'devpilot.multiRoot', 'devpilot.status', 'devpilot.designEnabled', 'devpilot.teamEnabled'].includes(id) && !id.startsWith('devpilot.overview') && !Object.keys(pkg.contributes.views.devpilot.reduce((a, v) => ({ ...a, [v.id]: 1 }), {})).includes(id) && !Object.keys(pkg.contributes.configuration.properties).includes(id)) assert.ok(declared.includes(id), `${id} is declared`);
   // The same files give the same package.
   const again = tempDir(t); spawnSync(process.execPath, [path.join(ext, 'scripts', 'package.mjs'), again]); assert.ok(Buffer.compare(bytes, fs.readFileSync(path.join(again, path.basename(file)))) === 0);
 });
@@ -227,7 +227,7 @@ test('the Design Studio tree is built from the status service\'s real design ans
   assert.equal(by('design/req/FR-2').description, 'screens S-2'); assert.equal(by('design/component/C-1').label, 'C-1 Request list'); assert.match(by('design/component/C-1').description, /default, compact · T1/);
   assert.equal(by('design/entity/E-1').label, 'E-1 LeaveRequest'); assert.equal(by('design/dto/D-1').label, 'D-1 LeaveRequestInput');
   assert.equal(by('design/endpoint/API-1').label, 'API-1 GET /leave'); assert.match(by('design/endpoint/API-1').tooltip, /Auth: session/); assert.match(by('design/endpoint/API-2').tooltip, /Auth: none/);
-  assert.equal(by('design/architecture/file/diagrams/context.mmd').description, 'Mermaid source'); assert.ok(all.some((n) => n.label === 'ADR-1'));
+  assert.equal(by('design/architecture/file/diagrams/context.mmd').description, 'diagram'); assert.match(by('design/architecture/file/diagrams/context.mmd').tooltip, /built-in renderer/); assert.ok(all.some((n) => n.label === 'ADR-1'));
   assert.ok(all.filter((n) => n.command?.id === 'devpilot.openArtifact').every((n) => /^[a-z-]+$/.test(n.command.args[0]) && n.command.args[1] === 1));
   // Changed design: the next overview brings the new version and the approval it waits for.
   // A visual check of S-1, as the engine writes its result: the next design answer brings it to the screen.

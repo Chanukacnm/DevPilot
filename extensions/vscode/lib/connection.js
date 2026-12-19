@@ -50,14 +50,33 @@ class Connection extends EventEmitter {
     Object.assign(this, { folder, plugin, node, autoStart, log });
     this.state = 'connecting'; this.overview = null; this.port = null; this.started = null; this.retries = 0; this.timer = null; this.stream = null; this.disposed = false;
     this.design = null; this.designSig = ''; this.designDocs = new Map(); this.designBusy = false; this.designAgain = false;
+    this.views = null; this.viewsSig = ''; this.viewsBusy = false; this.viewsAgain = false;
   }
 
   get hasProject() { try { return fs.statSync(path.join(this.folder, '.devpilot')).isDirectory(); } catch { return false; } }
   set(state, overview = this.overview) {
     const changed = state !== this.state || overview !== this.overview; this.state = state; this.overview = overview;
     if (state !== 'connected' || !overview?.design?.enabled) { this.design = null; this.designSig = ''; } // nothing old is shown as current
+    if (state !== 'connected') { this.views = null; this.viewsSig = ''; }
     if (changed) this.emit('change');
     if (state === 'connected' && overview?.design?.enabled) this.loadDesign();
+    if (state === 'connected' && overview && !overview.error) this.loadViews();
+  }
+
+  /**
+   * Security findings, team, policies, audit trail, graph summary and latest test results (/api/views), read on each overview
+   * from the same service, checked again by its key. A service too old to answer leaves the sections saying so.
+   */
+  async loadViews() {
+    if (this.viewsBusy) { this.viewsAgain = true; return; }
+    this.viewsBusy = true;
+    try {
+      const s = await this.service(); if (!s || s.port !== this.port) throw new Error('The status service is not the one connected to');
+      const text = await get(s.port, '/api/views'); const v = JSON.parse(text);
+      if (this.state !== 'connected') return;
+      if (text !== this.viewsSig) { this.viewsSig = text; this.views = v && typeof v === 'object' && !Array.isArray(v) ? v : null; this.emit('change'); }
+    } catch (e) { this.log(`The project views could not be read: ${e.message}`); }
+    finally { this.viewsBusy = false; if (this.viewsAgain) { this.viewsAgain = false; this.loadViews(); } }
   }
 
   /**

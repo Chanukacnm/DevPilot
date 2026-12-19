@@ -10,8 +10,11 @@ const { findPlugin, which } = require('./lib/locate');
 const model = require('./lib/model');
 const webview = require('./lib/webview');
 
-const VIEWS = { 'devpilot.overview': model.overviewNodes, 'devpilot.work': model.workNodes, 'devpilot.attention': model.attentionNodes, 'devpilot.delivery': model.deliveryNodes, 'devpilot.capabilities': model.capabilityNodes, 'devpilot.design': model.designNodes };
+const VIEWS = { 'devpilot.overview': model.overviewNodes, 'devpilot.work': model.workNodes, 'devpilot.attention': model.attentionNodes, 'devpilot.delivery': model.deliveryNodes, 'devpilot.capabilities': model.capabilityNodes, 'devpilot.design': model.designNodes,
+  'devpilot.approvals': model.approvalNodes, 'devpilot.plan': model.planNodes, 'devpilot.testing': model.testingNodes, 'devpilot.graph': model.graphNodes, 'devpilot.security': model.securityNodes, 'devpilot.team': model.teamNodes, 'devpilot.policies': model.policyNodes, 'devpilot.readiness': model.readinessNodes };
 const ID_RE = /^[A-Z]{1,3}-?\d{1,6}(?:\.\d{1,4})*$/;
+// An ID or a relative project path. Never an option: it cannot start with "-", and it has no spaces or "..".
+const IMPACT_RE = /^(?![-./\\])(?!.*\.\.)[\w.\-/]{1,200}$/;
 
 let out; let bar; let current = null; const connections = new Map(); const providers = new Map(); const panels = new Map();
 const cfg = () => vscode.workspace.getConfiguration('devpilot');
@@ -21,7 +24,7 @@ const folders = () => (vscode.workspace.workspaceFolders ?? []).filter((f) => f.
 class Tree {
   constructor(build) { this.build = build; this.emitter = new vscode.EventEmitter(); this.onDidChangeTreeData = this.emitter.event; }
   refresh() { this.emitter.fire(undefined); }
-  nodes() { const c = current; return c?.state === 'connected' && c.overview && !c.overview.error ? this.build(c.overview, c.design) : []; }
+  nodes() { const c = current; return c?.state === 'connected' && c.overview && !c.overview.error ? this.build(c.overview, c.design, c.views) : []; }
   getChildren(n) { return n ? n.children ?? [] : this.nodes(); }
   getTreeItem(n) {
     const item = new vscode.TreeItem(n.label, n.children ? (n.expanded ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed) : vscode.TreeItemCollapsibleState.None);
@@ -60,6 +63,7 @@ function render() {
   vscode.commands.executeCommand('setContext', 'devpilot.state', conn === 'connected' && c?.overview?.error ? 'error' : conn);
   vscode.commands.executeCommand('setContext', 'devpilot.multiRoot', folders().length > 1);
   vscode.commands.executeCommand('setContext', 'devpilot.designEnabled', conn === 'connected' && !!c?.overview?.design?.enabled);
+  vscode.commands.executeCommand('setContext', 'devpilot.teamEnabled', conn === 'connected' && !!c?.views?.team);
   bar.text = `$(${s.icon}) ${s.text}`; bar.tooltip = `${s.tooltip}${folders().length > 1 && c ? `\nProject folder: ${path.basename(c.folder)}` : ''}`; bar.show();
   for (const t of providers.values()) t.refresh();
 }
@@ -192,6 +196,13 @@ const commands = {
     if (id === undefined) { const pick = await vscode.window.showQuickPick(all.map((a) => ({ label: String(a.title ?? a.id), description: `v${a.current} · ${String(a.status ?? '').replaceAll('-', ' ')}`, id: a.id })), { title: 'DevPilot: Open a Design Artifact' }); if (!pick) return; id = pick.id; }
     if (typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,40}$/.test(id) || !all.some((a) => a.id === id)) return;
     await openArtifact(c, id, { v: Number.isInteger(v) ? v : undefined, file: webview.safePath(file) ? file : null, screen: /^S-\d{1,5}$/.test(String(screen ?? '')) ? screen : '' });
+  },
+  /** The impact of one ID or project file: asks for it, then runs the plugin's read-only "impact" command into the output. */
+  async 'devpilot.showImpact'() {
+    const c = need('Showing the impact'); if (!c) return;
+    const what = await vscode.window.showInputBox({ title: 'DevPilot: Show the Impact of an ID or File', prompt: 'An ID (a requirement, screen, entity, endpoint, task or finding) or a project file. It may refresh the project knowledge; it changes no plan, task or approval.', placeHolder: 'FR-1 or src/app.js', ignoreFocusOut: true, validateInput: (v) => (IMPACT_RE.test(v.trim()) ? null : 'One ID such as FR-1, or a relative project path without spaces.') });
+    if (!what?.trim() || !IMPACT_RE.test(what.trim())) return;
+    const r = await cliToOutput(['impact', what.trim()], `Impact of ${what.trim()}`); if (r) out.show(true);
   },
   async 'devpilot.showDetails'(id) { if (!ID_RE.test(String(id ?? ''))) return; const r = await cliToOutput(['show', String(id)], `Details of ${id}`); if (r) out.show(true); },
   async 'devpilot.openPullRequest'(url) { if (/^https:\/\/[^\s]+$/.test(String(url ?? ''))) await vscode.env.openExternal(vscode.Uri.parse(url)); },

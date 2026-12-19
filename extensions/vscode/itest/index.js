@@ -68,6 +68,9 @@ const scenarios = {
       assert.equal(api.nodes('devpilot.overview').find((n) => n.id === 'progress').label, `${real.progress.verified} of ${real.progress.total} tasks verified`);
       const flat = (ns) => ns.flatMap((n) => [n, ...flat(n.children ?? [])]);
       assert.ok(flat(api.nodes('devpilot.attention')).some((n) => n.id === `approval/${real.approvals[0].id}`));
+      // The scope approval is one that only a typed answer gives, and the Approvals view says so.
+      const typed = flat(api.nodes('devpilot.approvals')).find((n) => n.id === `approvals/${real.approvals[0].id}`); assert.match(typed.description, /typed answer only/);
+      await until(() => flat(api.nodes('devpilot.security')).some((n) => n.id === 'security/counts'), 'the security section', 20_000);
     });
     await check('approving only copies text: the clipboard gets "approve <id>", no program runs and nothing is approved', async () => {
       const saved = await vscode.env.clipboard.readText();

@@ -53,15 +53,39 @@ The [dashboard](dashboard.md) and the [VS Code extension](vscode-extension.md#de
 | Where | What |
 |---|---|
 | Dashboard, **Design Studio** | Each artifact with a version selector, its status and the approval it waits for. The prototype in a frame, with Desktop (1280), Tablet (834) and Mobile (390) widths, Light and Dark, and a screen selector. Screens with their requirements and the tasks that build them, the design system's components and tokens, and coverage: screens, entities and endpoints in total, planned and verified |
-| Dashboard, **Architecture Studio** | Architecture, data model and API with their versions. SVG diagrams as pictures; Mermaid diagrams as their source text, because no diagram library is bundled. Decisions, entities and DTOs from `models.json`, and endpoints from `openapi.json` (method, path, operationId, authentication) with their tasks |
-| VS Code, **Design Studio** view | Requirements (PRD), UI/UX designs (screens), design system, architecture, data model and API, each with its version and approval status. A screen or file opens a preview panel with the same device, theme, screen and version controls, and per screen "approved vs implemented": the tasks that build it and the latest visual-test screenshot, or "no visual test yet" |
+| Dashboard, **Architecture Studio** | Architecture, data model and API with their versions. SVG diagrams as pictures; Mermaid diagrams drawn by the built-in renderer (see [Diagrams](#diagrams)), with their source text beside them. Decisions, entities and DTOs from `models.json`, and endpoints from `openapi.json` (method, path, operationId, authentication) with their tasks |
+| Dashboard, both studios | For each artifact: its versions, the change summary of the version shown, the summary the engine stored with it, and the findings of its design review next to it (see [Versions and change summaries](#versions-and-change-summaries)) |
+| VS Code, **Design Studio** view | Requirements (PRD), UI/UX designs (screens), design system, architecture, data model and API, each with its version and approval status, its versions with their change summaries, and its design review with the findings of the latest round. A screen or file opens a preview panel with the same device, theme, screen and version controls, the change summary and review findings, and per screen "approved vs implemented": the tasks that build it and the latest visual-test screenshot, or "no visual test yet" |
 
 How the files are served:
 
 - Only a file listed in the manifest for that version is served, at `/artifact/<id>/<version>/<path>`, and only while its content still has the recorded SHA-256. Anything else, including `..` in any spelling, answers 404.
 - Every artifact answer carries `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; ...`. The sandbox has no `allow-same-origin`, so a prototype's scripts run in an opaque origin: they cannot call the dashboard's API, read its page or reach anything on the network. The frames that show prototypes are sandboxed the same way.
-- SVG is shown only through `<img>`, which runs no script. Markdown and Mermaid are served as plain text.
+- SVG is shown only through `<img>`, which runs no script. Markdown and Mermaid are served as plain text; a Mermaid file asked for with `?view=svg` comes drawn (below).
 - Approving is never done from these views. They show the text to type, for example `approve A-3`; the extension can copy `approve A-3` or `reject A-3 <your words>` for you to paste into Claude Code.
+
+### Diagrams
+
+> **Experimental.** The renderer and the change summaries are covered by unit and server tests only. They have not been seen in a real browser or VS Code window yet.
+
+DevPilot draws Mermaid diagrams with a small renderer of its own (`src/lib/diagram.mjs`, no dependency and nothing fetched). The status service runs it on the stored file after checking its hash, when the file is asked for as `/artifact/<id>/<version>/<file>.mmd?view=svg`. The dashboard shows the drawing through `<img>`, and the VS Code preview frames it like any artifact, under the same sandbox policy.
+
+| Diagram | Drawn |
+|---|---|
+| `flowchart` or `graph` (architecture, data flow) | Nodes with their label and shape, links (`-->`, `---`, `-.->`, `==>`, longer forms) with their labels, `&` groups and several statements on a line, in the direction given. Groups (`subgraph`) are named in a note under the drawing, not drawn as boxes |
+| `sequenceDiagram` | Participants and actors, messages with their arrow kind, `autonumber`, notes, and `loop`, `alt`, `opt`, `par`, `critical` and `break` blocks with their `else` parts |
+| `erDiagram` | Entities with their attributes and keys, and relationships with their cardinality and label |
+
+Every label is escaped and clipped, so text such as `<script>`, `javascript:` or `onload=` stays text. The drawing has no script, no link, no style sheet and no external reference; colours, classes and click actions in the source are never applied, and a note says so. A diagram larger than 64 KB, with a line longer than 1,000 characters or more than 150 nodes, 300 links, 30 participants, 300 messages or 60 entities, or of any other kind (for example `pie` or `classDiagram`), is not drawn: it is shown as its Mermaid source with the reason. The layout is simple and does not try to match Mermaid's own; an `.svg` the agent stored beside the `.mmd` is shown instead when there is one.
+
+### Versions and change summaries
+
+`/api/design` gives each version what changed since the version before it, from the manifest and never from file contents in the answer:
+
+- **Files** added, removed or changed, by their recorded hash.
+- **IDs** added, removed or changed in the version's JSON files: screens, components, entities, DTOs and other objects with an ID such as `S-1`, and OpenAPI operations by their `operationId` or `x-id`. An ID counts as changed when its definition differs. When a file is no longer as it was recorded, the IDs are not compared and the summary says so.
+
+Only the ten newest versions of an artifact are compared, and each list is cut at 200 entries with the count of the rest. Each artifact also carries its **design review**: the review stage of its gate, the number of rounds, the verdict and the findings of the latest round (severity, title, what was expected, what was found, the correction), and the remarks the review passed on to the next stage.
 
 ### What a prototype can rely on
 
@@ -141,6 +165,7 @@ A feature is finished only when every layer it needs is finished and verified: i
 | Stages, gates, interface detection, artifact versions and plan traceability in the engine | Being built, with automated tests |
 | Design views in the dashboard (Design Studio, Architecture Studio) and the artifact server | Built, with automated tests of the server's rules; the page was rendered in headless Edge with a project made by the engine |
 | Design Studio view and preview panel in VS Code | Built, with automated tests of the tree, the panel's policy and its messages. Not yet run in a real VS Code window |
+| Mermaid drawn by the built-in renderer, version change summaries and review findings in both views | Experimental: unit and server tests only, including labels that try to inject markup. Not yet seen in a real browser or VS Code window |
 | Screenshot comparison as a test kind (`visual`), its selection and the contract check helper | Being built, with automated tests on generated images. No real browser run yet |
 | Visual findings in the fix cycle, `visual-qa` and `accessibility-reviewer` review cycles | Connected in the engine, with an automated end-to-end test on generated images: a must-fix difference goes to a fixer and closes when the screen matches, an accepted medium difference is not raised again while it does not grow, the final cycle of a screen task goes to `visual-qa` (its packet lists the result and image paths) and the architecture and edge-case cycles of frontend work to `accessibility-reviewer`. No real run with agents yet |
 | Visual results in the previews | Built, with automated tests: `/api/design` gives each screen its latest result per width from `.devpilot/artifacts/visual-tests/<task>/<run>/result.json` (share, threshold, verdict, time), and `/visual/` serves only the images such a result names. The dashboard's "approved vs implemented" column and the VS Code screen nodes show it. Not yet seen in a real browser or VS Code window |

@@ -30,7 +30,15 @@
         { "id": "devpilot.overview", "name": "Overview", "icon": "resources/activity-bar.svg" },
         { "id": "devpilot.attention", "name": "Needs You" },
         { "id": "devpilot.work", "name": "Agents, Tasks and Tests" },
-        { "id": "devpilot.delivery", "name": "Delivery", "visibility": "collapsed" },
+        { "id": "devpilot.approvals", "name": "Approvals", "visibility": "collapsed" },
+        { "id": "devpilot.plan", "name": "Implementation Plan", "visibility": "collapsed" },
+        { "id": "devpilot.testing", "name": "Testing", "visibility": "collapsed" },
+        { "id": "devpilot.graph", "name": "Dependency Graph and Impact", "visibility": "collapsed" },
+        { "id": "devpilot.security", "name": "Security Findings", "visibility": "collapsed" },
+        { "id": "devpilot.team", "name": "Team", "visibility": "collapsed", "when": "devpilot.teamEnabled" },
+        { "id": "devpilot.policies", "name": "Policies", "visibility": "collapsed" },
+        { "id": "devpilot.readiness", "name": "Deployment Readiness", "visibility": "collapsed" },
+        { "id": "devpilot.delivery", "name": "Queue and Pull Requests", "visibility": "collapsed" },
         { "id": "devpilot.capabilities", "name": "Skills and Agents", "visibility": "collapsed" },
         { "id": "devpilot.design", "name": "Design Studio", "visibility": "collapsed", "when": "devpilot.designEnabled" }
       ]
@@ -57,6 +65,7 @@
       { "command": "devpilot.selectProject", "title": "Select Project Folder", "category": "DevPilot", "icon": "$(root-folder)" },
       { "command": "devpilot.copyApproval", "title": "Copy Approval Text", "category": "DevPilot", "icon": "$(copy)" },
       { "command": "devpilot.showDetails", "title": "Show Details", "category": "DevPilot" },
+      { "command": "devpilot.showImpact", "title": "Show the Impact of an ID or File", "category": "DevPilot", "icon": "$(search)" },
       { "command": "devpilot.openArtifact", "title": "Open Design Preview", "category": "DevPilot", "icon": "$(open-preview)" },
       { "command": "devpilot.openPullRequest", "title": "Open Pull Request", "category": "DevPilot" },
       { "command": "devpilot.openSettings", "title": "Open Project Settings", "category": "DevPilot", "icon": "$(settings-gear)" },
@@ -80,17 +89,20 @@
         { "command": "devpilot.stopService", "when": "view == devpilot.overview && devpilot.state == connected", "group": "3_settings@4" },
         { "command": "devpilot.openArtifact", "when": "view == devpilot.design && devpilot.state == connected", "group": "navigation@1" },
         { "command": "devpilot.refresh", "when": "view == devpilot.design", "group": "navigation@2" },
-        { "command": "devpilot.openDashboard", "when": "view == devpilot.design && devpilot.state == connected", "group": "navigation@3" }
+        { "command": "devpilot.openDashboard", "when": "view == devpilot.design && devpilot.state == connected", "group": "navigation@3" },
+        { "command": "devpilot.showImpact", "when": "view == devpilot.graph && devpilot.state == connected", "group": "navigation@1" }
       ],
       "view/item/context": [
         { "command": "devpilot.copyApproval", "when": "view == devpilot.attention && viewItem == approval", "group": "inline" },
+        { "command": "devpilot.copyApproval", "when": "view == devpilot.approvals && viewItem == approval", "group": "inline" },
         { "command": "devpilot.openArtifact", "when": "view == devpilot.design && viewItem == artifact", "group": "inline" }
       ],
       "commandPalette": [
         { "command": "devpilot.copyApproval", "when": "false" },
         { "command": "devpilot.showDetails", "when": "false" },
         { "command": "devpilot.openPullRequest", "when": "false" },
-        { "command": "devpilot.openArtifact", "when": "devpilot.designEnabled && devpilot.state == connected" }
+        { "command": "devpilot.openArtifact", "when": "devpilot.designEnabled && devpilot.state == connected" },
+        { "command": "devpilot.showImpact", "when": "devpilot.state == connected" }
       ]
     },
     "configuration": {
