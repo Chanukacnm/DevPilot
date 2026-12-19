@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { approveAll, defaults, drive, finish, launch, makeProject, start, task, tempDir, write } from './helpers.mjs';
 import { advance, run, runnerNeeded, setRun, wakeConditions } from '../src/lib/engine.mjs';
-import { claimCoordinator, createContext, hostId, processStart, releaseCoordinator, sameStart } from '../src/lib/context.mjs';
+import { START_CACHE_MS, claimCoordinator, createContext, hostId, processStart, releaseCoordinator, sameStart } from '../src/lib/context.mjs';
 import { capacity, touchWorker } from '../src/lib/workers.mjs';
 import { replan } from '../src/lib/bootstrap.mjs';
 import { nowIso } from '../src/lib/util.mjs';
@@ -223,4 +223,21 @@ test('a planning stage waits for a free worker like every other agent', async (t
   for (const w of (await advance(ctx)).started) launch(ctx, w); assert.equal(capacity(ctx, ctx.state).free, 0);
   ctx.store.transact((d, emit) => replan(d, emit, ctx.config, { idea: 'Also add a settings page', from: 'requirements' }));
   assert.deepEqual((await advance(ctx)).started, [], 'the one worker this project may use is busy');
+});
+
+// Regression: a start time once read was used for as long as the process lived. A long-running process, such as the
+// dashboard, kept the start time of a program that had ended, and could take a new program with its number for it.
+test('the start time of another process is read again after a few seconds; this process keeps its own', async (t) => {
+  // Each call is given the times its clock shows: when the cache is looked at (only if it holds the number), then when a
+  // read has finished. Reads here take seconds, as a slow read on Windows can; an entry counts from the end of its read.
+  const T = Date.now(); let calls = 0; const times = (...v) => { calls = 0; return { clock: () => v[Math.min(calls++, v.length - 1)] }; };
+  const c = living(t); const first = processStart(c.pid, times(T + 6_000)); assert.ok(Number.isFinite(first), 'the start time of a running process can be read');
+  const gone = new Promise((resolve) => c.once('exit', resolve)); c.kill(); await gone;
+  assert.equal(processStart(c.pid, times(T + 6_000 + START_CACHE_MS - 1)), first, 'used again within the window after a slow read');
+  assert.equal(calls, 1, 'and not read again');
+  assert.equal(processStart(c.pid, times(T + 6_000 + START_CACHE_MS, T + 20_000)), null, 'read again after the window: the process has ended');
+  assert.equal(calls, 2);
+  assert.equal(processStart(c.pid, times(T + 20_000 + START_CACHE_MS - 1)), null); assert.equal(calls, 1, 'a start time that cannot be read is also kept for the window');
+  const own = processStart(process.pid); assert.ok(Number.isFinite(own));
+  assert.equal(processStart(process.pid, { clock: () => Date.now() + 365 * 86_400_000 }), own, 'the own start time is kept');
 });

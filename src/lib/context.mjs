@@ -36,15 +36,16 @@ export function createContext(root, { session = process.env.CLAUDE_CODE_SESSION_
      * processes of the session, such as a background process that outlived the Claude Code process it was started from,
      * renew the lease without writing their process into it.
      */
-    assertCoordinator(d, { identity = false } = {}) {
+    assertCoordinator(d, { identity = false, start } = {}) {
       const c = d.meta.coordinator;
       if (!c || !holds(c, session)) fail('NOT_COORDINATOR', c ? `Another session coordinates this project (last active ${c.renewedAt}).` : 'No session coordinates this project yet. Run "devpilot next".');
       if (c.released) fail('NOT_COORDINATOR', 'The session that coordinated this project has stepped back. Run "devpilot next".');
       if (ctx.fence !== null && c.fence !== ctx.fence) fail('FENCED', 'This process belongs to an earlier coordinator, so its changes are not accepted.');
       // A resumed session may run in a new process: its start time goes with its number. The new process can also have the
-      // number of the crashed one, so the start time is compared too (read once for each process, before the state is
-      // locked), and a lease saved before start times were kept gets one.
-      if (identity) { const me = claudeProcess(); if (me.pid) { const start = processStart(me.pid); if (me.pid !== c.pid || (start !== null && (!Number.isFinite(c.start) || !sameStart(start, c.start)))) me.start = start; } Object.assign(c, me); } c.renewedAt = nowIso(now()); c.expires = nowIso(now() + ctx.config.continuation.leaseMinutes * 60_000);
+      // number of the crashed one, so the start time is compared too, and a lease saved before start times were kept gets
+      // one. The caller reads it before the state is locked and passes it in (null when it cannot be read), so no slow read
+      // happens under the lock; a caller that checks identity must pass it.
+      if (identity) { const me = claudeProcess(); if (me.pid) { if (start === undefined) start = processStart(me.pid); if (me.pid !== c.pid || (start !== null && (!Number.isFinite(c.start) || !sameStart(start, c.start)))) me.start = start; } Object.assign(c, me); } c.renewedAt = nowIso(now()); c.expires = nowIso(now() + ctx.config.continuation.leaseMinutes * 60_000);
     },
   };
   return ctx;
@@ -63,12 +64,22 @@ export const hostId = () => sha256(os.hostname()).slice(0, 12);
 /** The Claude Code process this command belongs to, when it says so. */
 function claudeProcess() { const pid = Number(process.env.CLAUDE_PID); return Number.isInteger(pid) && pid > 0 ? { pid, host: hostId() } : {}; }
 const starts = new Map();
+/** How long a start time read for another process is used again. */
+export const START_CACHE_MS = 5_000;
+const START_CACHE_MAX = 256;
 /**
  * When a process started, in milliseconds since 1970 (UTC), or null where that cannot be read. After a crash its number
- * may go to another program; the start time tells the two apart. Read once for each process number.
+ * may go to another program; the start time tells the two apart. A start time read for another process is used again for
+ * a few seconds only, so a long-running process such as the dashboard sees that a number went to a new program.
+ * This process's own start time is kept, since it cannot change. A read can take seconds on Windows, so an entry counts
+ * from the moment its read finished. `clock` (real time, not the project clock) is for tests.
  */
-export function processStart(pid) {
-  if (starts.has(pid)) return starts.get(pid);
+export function processStart(pid, { clock = Date.now } = {}) {
+  const hit = starts.get(pid);
+  if (hit) {
+    const age = clock() - hit.at; const own = pid === process.pid && hit.v !== null;
+    if (own || (age >= 0 && age < START_CACHE_MS)) return hit.v;
+  }
   const run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', windowsHide: true, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] });
   let v = null;
   try {
@@ -88,7 +99,9 @@ export function processStart(pid) {
     }
   } catch { v = null; }
   v = Number.isFinite(v) && v > 0 ? Math.floor(v) : null;
-  starts.set(pid, v); return v;
+  starts.delete(pid);
+  if (starts.size >= START_CACHE_MAX) starts.delete(starts.keys().next().value); // the one read longest ago
+  starts.set(pid, { v, at: clock() }); return v;
 }
 /** Two start times of one process, read in different ways, differ by less than this. */
 export const sameStart = (a, b) => !Number.isFinite(a) || !Number.isFinite(b) || Math.abs(a - b) < 2000;
@@ -120,7 +133,10 @@ export const isCoordinator = (ctx, d = ctx.state) => { const c = d.meta.coordina
  * another session. Where the start time cannot be read, the number decides, as before start times were kept.
  */
 export function continueSession(ctx) {
-  const me = claudeProcess(); const same = (c) => c && !c.released && c.session !== ctx.session && c.pid && c.pid === me.pid && c.host === me.host && sameStart(processStart(me.pid), c.start);
+  const me = claudeProcess(); const number = (c) => c && !c.released && c.session !== ctx.session && c.pid && c.pid === me.pid && c.host === me.host;
+  if (!number(ctx.state.meta.coordinator)) return false;
+  // The start time is read only when the number matches, and before the state is locked.
+  const start = processStart(me.pid); const same = (c) => number(c) && sameStart(start, c.start);
   if (!same(ctx.state.meta.coordinator)) return false;
   return ctx.store.transact((d, emit) => {
     const c = d.meta.coordinator; if (!same(c)) return false;
@@ -135,7 +151,7 @@ export function claimCoordinator(ctx, { takeover = false } = {}) {
   const me = claudeProcess(); if (me.pid) me.start = processStart(me.pid);
   return ctx.store.transact((d, emit) => {
     const c = d.meta.coordinator;
-    if (c && c.session === ctx.session && !c.released) { ctx.fence ??= c.fence; ctx.assertCoordinator(d, { identity: true }); return c; }
+    if (c && c.session === ctx.session && !c.released) { ctx.fence ??= c.fence; ctx.assertCoordinator(d, { identity: true, start: me.start }); return c; }
     if (leaseHeld(ctx, d) && !takeover) fail('COORDINATED_ELSEWHERE', `Another Claude Code session is coordinating this project (last active ${c.renewedAt}). Use that session, or take over with /devpilot:resume takeover.`);
     const next = { ...me, session: ctx.session, fence: (c?.fence ?? 0) + 1, since: nowIso(ctx.now()), renewedAt: nowIso(ctx.now()), expires: nowIso(ctx.now() + ctx.config.continuation.leaseMinutes * 60_000), previous: c?.session ?? null };
     d.meta.coordinator = next; ctx.fence = next.fence;
