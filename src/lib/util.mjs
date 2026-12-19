@@ -63,6 +63,9 @@ export const toPosix = (p) => String(p).replace(/\\/g, '/');
 
 /** Resolve a path inside root. Symlinks and junctions are resolved too, so a link cannot lead outside. */
 export function insideRoot(root, candidate) {
+  // A Windows drive or network path given on Linux or macOS would otherwise count as a relative name inside the project.
+  // On Windows such paths are absolute already, and the check below decides whether they lie inside.
+  if (process.platform !== 'win32' && /^(?:[A-Za-z]:|\\\\)/.test(String(candidate))) fail('PATH_OUTSIDE', `Path is outside the project: ${candidate}`);
   const base = fs.realpathSync.native(root);
   const abs = path.resolve(base, candidate);
   let probe = abs; const rest = [];
@@ -76,10 +79,10 @@ export function insideRoot(root, candidate) {
 
 const globCache = new Map();
 /** Glob to RegExp. Supports **, *, ? and {a,b}. A pattern ending in "/" matches everything below it. */
-export function globToRegExp(glob) {
-  const key = String(glob);
+export function globToRegExp(glob, { nocase = process.platform === 'win32' } = {}) {
+  const key = `${nocase ? 'i' : 's'}:${glob}`;
   if (globCache.has(key)) return globCache.get(key);
-  let g = toPosix(key).replace(/^\.\//, '');
+  let g = toPosix(String(glob)).replace(/^\.\//, '');
   if (g.endsWith('/')) g += '**';
   if ((g.match(/\{/g) ?? []).length !== (g.match(/\}/g) ?? []).length) g = g.replace(/[{}]/g, '?'); // a brace that belongs to the name
   let out = ''; let depth = 0;
@@ -93,11 +96,11 @@ export function globToRegExp(glob) {
     else if (c === ',' && depth) out += '|';
     else out += c.replace(/[.+^$()|[\]\\{}]/g, '\\$&');
   }
-  const re = new RegExp(`^${out}$`, process.platform === 'win32' ? 'i' : '');
+  const re = new RegExp(`^${out}$`, nocase ? 'i' : '');
   globCache.set(key, re);
   return re;
 }
-export const matchesAny = (file, globs) => asArray(globs).some((g) => globToRegExp(g).test(toPosix(file)));
+export const matchesAny = (file, globs, opts) => asArray(globs).some((g) => globToRegExp(g, opts).test(toPosix(file)));
 
 const literalPrefix = (g) => toPosix(g).replace(/^\.\//, '').split(/[*?{]/)[0];
 /** Could two patterns name the same file? Errs towards yes, because a missed overlap loses work. */
