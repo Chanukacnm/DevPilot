@@ -1,7 +1,7 @@
 // Task state. Implementation, verification, delivery and activation are separate facts, because "done" means something
 // different in each. effective() turns them into the one label that every screen shows.
 import { fail, nowIso } from './util.mjs';
-import { ancestors, effectiveDeps, leaves } from './plan.mjs';
+import { ancestors, effectiveDeps, featureLayers, isFeature, leaves } from './plan.mjs';
 
 const MOVES = {
   impl: {
@@ -124,4 +124,45 @@ export function effective(state, item, opts) {
 export function rows(state, opts = {}) {
   const all = leaves(state.items);
   return all.map((item) => ({ item, e: effective(state, item, { ...opts, deps: effectiveDeps(state.items, item, all) }) }));
+}
+
+// ---- features ----------------------------------------------------------------------------------------------------------
+
+const left = (state, x) => x.deferred === true || x.cancelled === true || ['deferred', 'cancelled'].includes(heldBy(state, x)?.kind);
+/** The pull request a task was delivered in last: an open or merged one. */
+const prOf = (state, id) => Object.values(state.prs ?? {}).filter((p) => (p.items ?? []).includes(id) && !['creating', 'closed'].includes(p.state)).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt))).at(-1) ?? null;
+const few = (ids) => `${ids.slice(0, 6).join(', ')}${ids.length > 6 ? ` and ${ids.length - 6} more` : ''}`;
+
+/**
+ * A feature in separate states, each from its own records and never one from another. Implementation is complete only
+ * when every layer the feature names has a task and every task below it is verified. Acceptance comes from the
+ * user-acceptance gates, the pull request approval from provider data (`live` says whether the provider is a real one),
+ * the merge from delivery, and production readiness from the release and production gates after the merge.
+ */
+export function featureState(state, feature, { live = false } = {}) {
+  const { tasks, layers } = featureLayers(state.items, feature, leaves(state.items));
+  const active = tasks.filter((x) => !left(state, x)); const ids = new Set(active.map((x) => x.id));
+  const perLayer = layers.map((l) => { const t = l.tasks.filter((id) => ids.has(id)); return { layer: l.layer, tasks: t, verified: t.filter((id) => isVerified(state.items[id])).length }; });
+  const missing = perLayer.filter((l) => !l.tasks.length).map((l) => l.layer); const unverified = active.filter((x) => !isVerified(x)).map((x) => x.id);
+  const implementation = !active.length ? { status: 'incomplete', reason: 'no task below the feature is in scope' } : missing.length ? { status: 'incomplete', reason: `no task builds the layer(s) ${missing.join(', ')}` } : unverified.length ? { status: 'incomplete', reason: `not verified yet: ${few(unverified)}` } : { status: 'complete', reason: `every layer has a task and all ${active.length} task(s) are verified` };
+  const ph = [feature, ...active].map(phases); const of = (name) => ph.map((p) => p.find((x) => x.phase === name).status);
+  const uat = of('user acceptance');
+  const acceptance = uat.every((x) => x === 'not_applicable') ? { status: 'not-requested', reason: 'no user acceptance gate is planned for the feature or its tasks' } : uat.some((x) => x === 'waiting') ? { status: 'waiting', reason: 'a user acceptance gate is not cleared' } : { status: 'accepted', reason: 'every user acceptance gate is cleared' };
+  const prs = active.map((x) => ({ id: x.id, pr: prOf(state, x.id) })); const without = prs.filter((x) => !x.pr).map((x) => x.id);
+  const approvedPr = (p) => p.state === 'merged' || p.review === 'approved';
+  const prApproval = !live ? { status: 'unknown', reason: 'no real pull request provider reported reviews' } : !active.length || without.length ? { status: 'not-requested', reason: without.length ? `not in a pull request: ${few(without)}` : 'no task in scope' } : prs.every((x) => approvedPr(x.pr)) ? { status: 'approved', reason: 'every pull request of the feature is approved or merged' } : { status: 'waiting', reason: `not approved: ${few(prs.filter((x) => !approvedPr(x.pr)).map((x) => x.id))}` };
+  const unmerged = active.filter((x) => x.delivery !== 'merged').map((x) => x.id);
+  const merge = active.length && !unmerged.length ? { status: 'merged', reason: 'every task of the feature is merged' } : { status: 'not-merged', reason: active.length ? `not merged: ${few(unmerged)}` : 'no task in scope' };
+  const later = [...of('release readiness'), ...of('production')];
+  const production = merge.status !== 'merged' ? { status: 'not-ready', reason: 'the feature is not merged' } : later.some((x) => x !== 'not_applicable' && x !== 'done') ? { status: 'waiting', reason: 'a release or production gate is not cleared' } : later.every((x) => x === 'not_applicable') ? { status: 'not-assessed', reason: 'no release or production gate is planned. See: devpilot readiness' } : { status: 'ready', reason: 'every release and production gate is cleared' };
+  return { id: feature.id, title: feature.title, layers: perLayer, missing, tasks: active.map((x) => x.id), excluded: tasks.length - active.length, states: { implementation, acceptance, prApproval, merge, production } };
+}
+/** Every feature of the plan that is not deferred or cancelled itself. */
+export const featureStates = (state, opts) => Object.values(state.items ?? {}).filter((f) => isFeature(f) && !left(state, f)).map((f) => featureState(state, f, opts));
+
+export function featureText(list) {
+  if (!list.length) return 'Features: the plan has none. A story with "feature": true and its "layers" is one';
+  const title = { implementation: 'implementation', acceptance: 'acceptance', prApproval: 'PR approval', merge: 'merge', production: 'production readiness' };
+  return list.map((f) => [`${f.id} ${f.title}`, `  Layers: ${f.layers.map((l) => `${l.layer} ${l.tasks.length ? `${l.verified} of ${l.tasks.length} verified` : 'NO TASK'}`).join(', ') || 'none named'}`,
+    ...Object.entries(f.states).map(([k, s]) => `  ${title[k]}: ${s.status}. ${s.reason}`)].join('\n')).join('\n');
 }

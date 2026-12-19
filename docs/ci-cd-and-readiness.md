@@ -22,6 +22,8 @@ devpilot ci generate [--provider github|azure] --write   create the files that d
 
 The same check runs while a task is tested, for the route files that task changed and the endpoints it names. Routes built at run time, from variables or loops, are not seen.
 
+`devpilot contract routes` runs only this check. `devpilot contract` with no word also compares the code's own API calls, `models.json` with the database schema and the types, breaking changes between API contract versions, and the states of full-stack features. Those parts are experimental; see [Contracts across layers](contracts.md). An unapproved breaking change to the approved API contract holds delivery and keeps **Release prepared** from being reached, and a feature with a layer no task builds keeps **Locally implemented** from being reached.
+
 ## Visual check runs are pruned
 
 Each visual check writes a run folder under `.devpilot/artifacts/visual-tests/<task>/`. The newest `retention.visualRuns` runs (20 by default) of each task are kept. Older run folders are deleted. Expected images, runs that an open finding or the latest result names, files an artifact manifest names, and anything outside that folder are never deleted.

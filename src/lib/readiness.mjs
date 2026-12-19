@@ -7,7 +7,8 @@
 //   - "deployed" and "deployment verified" only from a run of a command the project configured. Never inferred.
 // Progress per phase is counted here too: each task once, and deferred, cancelled and on-hold tasks never count as done.
 import { approvalCheck, requestApproval } from './approvals.mjs';
-import { heldBy, isVerified, phases, rows } from './lifecycle.mjs';
+import { featureStates, heldBy, isVerified, phases, rows } from './lifecycle.mjs';
+import { breakingReason, breakingStatus } from './api-changes.mjs';
 import { isCapability } from './spaces.mjs';
 import { ancestors } from './plan.mjs';
 import { execute } from './testing.mjs';
@@ -90,7 +91,9 @@ export function readinessRecord(ctx, d = ctx.state, { release = null, rows: give
   const none = !n ? 'there are no approved tasks' : '';
 
   const impl = scope.filter((r) => r.item.impl === 'implemented' && !held.has(r.item.id));
-  put('locally-implemented', n && impl.length === n ? 'reached' : 'not-reached', [`${impl.length} of ${n} approved task(s) implemented, from recorded worker results`], none || (onHold.length ? `on hold: ${onHold.slice(0, 6).join(', ')}` : impl.length < n ? `implementation still open: ${ids.filter((x) => !impl.some((r) => r.item.id === x)).slice(0, 6).join(', ')}` : ''));
+  // A feature that names a layer no task builds is never implemented, however many of its tasks are.
+  const gaps = featureStates(d).filter((f) => f.missing.length).map((f) => `feature ${f.id} has no task for the layer(s) ${f.missing.join(', ')}`);
+  put('locally-implemented', n && impl.length === n && !gaps.length ? 'reached' : 'not-reached', [`${impl.length} of ${n} approved task(s) implemented, from recorded worker results`], [none || (onHold.length ? `on hold: ${onHold.slice(0, 6).join(', ')}` : impl.length < n ? `implementation still open: ${ids.filter((x) => !impl.some((r) => r.item.id === x)).slice(0, 6).join(', ')}` : ''), ...gaps.slice(0, 6)].filter(Boolean).join('; '));
 
   const ev = Object.values(d.evidence ?? {}); const latest = newestByUnit(ev);
   const verified = scope.filter((r) => isVerified(r.item) && !held.has(r.item.id));
@@ -134,7 +137,9 @@ export function readinessRecord(ctx, d = ctx.state, { release = null, rows: give
   else {
     // A release is made from merged work, so it needs the merge confirmed by the provider first.
     const mergedOk = states.find((s) => s.id === 'merged').status === 'reached';
-    put('release-prepared', release.ready && !gates.length && mergedOk ? 'reached' : 'not-reached', [`${release.met} of ${release.of} release conditions met`], [...release.conditions.filter((c) => !c.met).map((c) => c.text), ...gates, ...(mergedOk ? [] : ['the merge is not confirmed from pull request data'])].join('; '));
+    // A breaking change to the approved API contract is released only with the user's typed approval of exactly that change.
+    const breaking = ctx.root ? breakingReason(breakingStatus(ctx.root, d)) : ''; // without a project folder there is no recorded contract
+    put('release-prepared', release.ready && !gates.length && mergedOk && !breaking ? 'reached' : 'not-reached', [`${release.met} of ${release.of} release conditions met`], [...release.conditions.filter((c) => !c.met).map((c) => c.text), ...gates, ...(mergedOk ? [] : ['the merge is not confirmed from pull request data']), ...(breaking ? [breaking] : [])].join('; '));
   }
 
   const target = live ? targetOf(d, known) : null; const before = (k) => states.slice(0, k).every((s) => s.status === 'reached');

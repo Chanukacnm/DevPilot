@@ -230,9 +230,23 @@
                 "api",
                 "data",
                 "model",
-                "integration"
+                "integration",
+                "service"
               ]
-            }
+            },
+            "description": "For a feature: the layers it spans. For a task: the layers it builds"
+          },
+          "layer": {
+            "type": "string",
+            "enum": [
+              "ui",
+              "api",
+              "data",
+              "model",
+              "integration",
+              "service"
+            ],
+            "description": "The layer a task of a feature builds"
           }
         },
         "required": [

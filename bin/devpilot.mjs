@@ -37,6 +37,8 @@ import { generatePipelines, pipelineText, writePipelines } from '../src/lib/cicd
 import { ciText, ciView } from '../src/lib/ci-failures.mjs';
 import { checkDeployment, phaseText, readinessText, requestDeploymentApproval } from '../src/lib/readiness.mjs';
 import { contractDrift, contractText } from '../src/lib/contract.mjs';
+import { PARTS, crossLayer, crossLayerExit, crossLayerText } from '../src/lib/cross-layer.mjs';
+import { requestBreakingApproval } from '../src/lib/api-changes.mjs';
 import { dependencyGraph, graphData, graphText, impactOf, impactText, traceOf, traceText } from '../src/lib/graph.mjs';
 import { knowledgeText, readKnowledge, refreshKnowledge } from '../src/lib/knowledge.mjs';
 import { authorizeMigration, checkMigrations, checkText, listMigrations, migrationsListText, verifyMigrations, migrationRunText } from '../src/lib/migrations.mjs';
@@ -262,10 +264,20 @@ const commands = {
     if (sub === 'check') { const rec = await checkDeployment(ctx, need(words[1], '"deployed" or "verified"'), overview(ctx).readiness); show(rec, `${rec.id}: ${rec.ok ? 'confirmed' : `not confirmed: ${rec.why}`}`); if (!rec.ok) process.exitCode = 1; return undefined; }
     return fail('USAGE', 'Use: devpilot readiness [show]   or: devpilot readiness authorize   or: devpilot readiness check deployed|verified');
   },
-  // The routes the code serves against the approved API contract. Exit 1 on drift or a missing route; "not checked" is never a pass.
+  // The code against the approved contracts. Exit 1 on drift or an unapproved breaking API change; 3 when a part was not checked, which is never a pass.
   contract() {
     const root = findRoot(process.cwd()) ?? process.cwd(); const git = new Git(root); const files = git.isRepo() ? git.zlist(['ls-files', '-z', '--cached', '--others', '--exclude-standard']).filter((f) => !f.startsWith('.devpilot/')) : [];
-    const r = contractDrift(root, { files }); show(r, contractText(r)); if (!r.checked) process.exitCode = 3; else if (r.drift.length || r.missing.length) process.exitCode = 1;
+    const sub = words[0] ?? 'all'; if (sub !== 'all' && !PARTS.includes(sub)) fail('USAGE', `Use: devpilot contract [${PARTS.join('|')}] [--against openapi.json] [--ask]`);
+    if (sub === 'routes') { const r = contractDrift(root, { files }); show(r, contractText(r)); if (!r.checked) process.exitCode = 3; else if (r.drift.length || r.missing.length) process.exitCode = 1; return; }
+    let ctx = null; try { const found = findRoot(process.cwd()); ctx = found ? createContext(found) : null; if (ctx && (!ctx.store.exists || foreignState(ctx))) ctx = null; } catch { ctx = null; } // without a set-up project only the files are compared
+    if (sub === 'features' && !ctx) project();
+    const against = str(flags.against) ? { path: path.resolve(str(flags.against)), label: str(flags.against) } : null;
+    const r = crossLayer(root, { files, state: ctx?.state ?? null, live: ['github', 'azure-devops'].includes(ctx?.config.delivery?.provider), against, parts: sub === 'all' ? PARTS : [sub] });
+    if (flags.ask) {
+      const b = [r.breaking?.proposed, r.breaking?.approved].find((x) => x?.checked && x.open); if (!b) fail('NOT_BREAKING', 'There is no unapproved breaking API change to ask about.');
+      const pc = project(); const a = pc.store.transact((d, emit) => requestBreakingApproval(pc, d, emit, b)); return print(a.status === 'rejected' ? `${a.id} was rejected for exactly these two versions. Revise the API contract instead.` : `Waiting for the user: ${a.id}. ${a.title}. Only a typed answer counts: approve ${a.id}`);
+    }
+    show(sub === 'all' ? { ...r.routes, calls: r.calls, models: r.models, breaking: r.breaking, features: r.features } : r, crossLayerText(r, ctx?.state ?? null)); process.exitCode = crossLayerExit(r) || undefined;
   },
   // The knowledge model and the dependency graph. They write only .devpilot/knowledge; the state is read, never changed,
   // except that an impact assessment of requirements is recorded in the journal.
@@ -315,7 +327,7 @@ Security    sbom [--format cyclonedx|spdx] [--out file], licenses [--deny id,...
             security assign <ID> --owner <name> (experimental: code, container, configuration, auth and external tool scans)
 Policy      policy [show], policy check (exit 1 on a violation), policy accept
 Audit       audit verify [--anchor <hash>] (exit 1 on a break), audit export [--since ISO] [--out file]
-CI/CD       ci generate [--provider github|azure] [--write] (dry run by default; never overwrites), ci failures, contract (exit 1 drift, 3 not checked)
+CI/CD       ci generate [--provider github|azure] [--write] (dry run by default; never overwrites), ci failures, contract [routes|calls|models|breaking|features] [--against openapi.json] [--ask] (exit 1 drift, 3 not checked; experimental)
 Readiness   readiness [show], readiness authorize, readiness check deployed|verified (runs the configured command; exit 1 when not confirmed)
 Migrations  migrations [show], migrations check [--base ref] (exit 1 while delivery is held), migrations authorize <file> | --run, migrations verify (experimental)
 Dev env     env [--write] (dry run by default; only creates missing files, installs and starts nothing; experimental)
