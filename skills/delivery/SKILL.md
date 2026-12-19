@@ -1,6 +1,6 @@
 ---
 name: delivery
-description: "Show or manage the pull requests of a DevPilot Flow project. Use for /devpilot:delivery or questions about its pull requests."
+description: "Show or manage the pull requests of a DevPilot project. Use for /devpilot:delivery or questions about its pull requests."
 ---
 
 # Delivery

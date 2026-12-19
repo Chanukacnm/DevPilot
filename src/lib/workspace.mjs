@@ -9,7 +9,7 @@ import { homeDir, isCapability } from './spaces.mjs';
 import { isVerified } from './lifecycle.mjs';
 import { ACTIVE, owners } from './workers.mjs';
 
-const AUTHOR = { GIT_AUTHOR_NAME: 'DevPilot Flow', GIT_AUTHOR_EMAIL: 'snapshots@devpilot.invalid', GIT_COMMITTER_NAME: 'DevPilot Flow', GIT_COMMITTER_EMAIL: 'snapshots@devpilot.invalid' };
+const AUTHOR = { GIT_AUTHOR_NAME: 'DevPilot', GIT_AUTHOR_EMAIL: 'snapshots@devpilot.invalid', GIT_COMMITTER_NAME: 'DevPilot', GIT_COMMITTER_EMAIL: 'snapshots@devpilot.invalid' };
 
 export const taskDir = (ctx, item) => (item.workspace ? path.join(ctx.root, item.workspace) : ctx.root);
 

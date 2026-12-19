@@ -1,6 +1,6 @@
 # Skills and agents it makes for itself
 
-When two tasks needed the same kind of multi-step work, DevPilot Flow makes a skill for it, with a script where no judgment is needed. When an agent finds that expertise is missing for a task that is already planned, it can ask for a specialized agent.
+When two tasks needed the same kind of multi-step work, DevPilot makes a skill for it, with a script where no judgment is needed. When an agent finds that expertise is missing for a task that is already planned, it can ask for a specialized agent.
 
 ## How one comes into being
 

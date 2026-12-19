@@ -1,6 +1,6 @@
 ---
 name: blocker-analyst
-description: "Finds the cause of a blocker in a DevPilot Flow project and recommends one way forward. Use it with a blocker ID."
+description: "Finds the cause of a blocker in a DevPilot project and recommends one way forward. Use it with a blocker ID."
 tools: Read, Grep, Glob, Bash
 ---
 

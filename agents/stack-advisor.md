@@ -1,6 +1,6 @@
 ---
 name: stack-advisor
-description: "Chooses a technology stack that fits the requirements. Started only by DevPilot Flow with a ticket."
+description: "Chooses a technology stack that fits the requirements. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Write, Edit, Bash, WebSearch, WebFetch
 ---
 

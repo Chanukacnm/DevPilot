@@ -1,6 +1,6 @@
 ---
 name: security-reviewer
-description: "Reviews one high-risk task for security, privacy and permissions. Started only by DevPilot Flow with a ticket."
+description: "Reviews one high-risk task for security, privacy and permissions. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Bash
 ---
 

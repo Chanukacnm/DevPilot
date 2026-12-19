@@ -1,6 +1,6 @@
 ---
 name: performance-reviewer
-description: "Reviews one task whose requirements are about speed, load or resource use. Started only by DevPilot Flow with a ticket."
+description: "Reviews one task whose requirements are about speed, load or resource use. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Bash
 ---
 

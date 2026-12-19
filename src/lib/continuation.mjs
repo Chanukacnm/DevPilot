@@ -23,7 +23,7 @@ export function stopDecision(ctx) {
     }
     x.meta.continuation = { mark, blocks: count, at }; m.continuations = (m.continuations ?? 0) + 1; x.meta.metrics = m;
     emit('continuation.continued', { summary: `Continued automatically: ${todo.length ? todo.map((t) => t.id).slice(0, 6).join(', ') : 'the background process'} could start` });
-    return { block: true, reason: `DevPilot Flow: work can continue without the user. ${todo.length ? `Ready to start: ${todo.map((t) => `${t.id} (${t.role})`).slice(0, 8).join(', ')}. ` : ''}${slow ? slowWork(ctx, d) ? 'Tests or delivery steps are waiting. ' : 'The background process that watches over the agents is not running. ' : ''}Run "devpilot next" and follow its output. If something prevents that, record it with "devpilot blocker add" so that the rest can go on.` };
+    return { block: true, reason: `DevPilot: work can continue without the user. ${todo.length ? `Ready to start: ${todo.map((t) => `${t.id} (${t.role})`).slice(0, 8).join(', ')}. ` : ''}${slow ? slowWork(ctx, d) ? 'Tests or delivery steps are waiting. ' : 'The background process that watches over the agents is not running. ' : ''}Run "devpilot next" and follow its output. If something prevents that, record it with "devpilot blocker add" so that the rest can go on.` };
   });
 }
 
@@ -38,7 +38,7 @@ const utc = (iso) => `${String(iso).slice(0, 16).replace('T', ' ')} UTC`;
 export function briefing(ctx, source = 'startup') {
   const d = ctx.state; const p = progress(ctx, d); const a = d.meta.activation ?? {}; const out = [];
   if (a.status !== 'ACTIVE') return '';
-  out.push(`DevPilot Flow coordinates the development work in this project (${ctx.config.project.name}). Status: ${d.meta.run?.state ?? 'running'}${p.total ? `, ${p.verified} of ${p.total} tasks verified` : ''}. Waiting for: ${waitingFor(ctx, d)}.`);
+  out.push(`DevPilot coordinates the development work in this project (${ctx.config.project.name}). Status: ${d.meta.run?.state ?? 'running'}${p.total ? `, ${p.verified} of ${p.total} tasks verified` : ''}. Waiting for: ${waitingFor(ctx, d)}.`);
   const kept = openWakeups(d); if (kept.length) out.push(`Wake-up conditions on record:\n${kept.map((r) => `- ${r.what}, since ${utc(r.since)}. Ends when ${r.endsWhen}`).join('\n')}`);
   if (source === 'compact') out.push('The conversation was shortened. The saved state is complete and is the only source for what is done. Do not repeat finished work.');
   out.push([
@@ -49,7 +49,7 @@ export function briefing(ctx, source = 'startup') {
     '- Only the user can approve. Show them what is waiting and how to answer ("approve A-1"). Never answer for them.',
     '- Stop when the user says so (/devpilot:pause or /devpilot:stop).',
   ].join('\n'));
-  if (['INDEPENDENT_COEXISTENCE', 'CONFLICT_RESTRICTED'].includes(a.mode)) out.push(`Another development workflow plugin is loaded in this session. Planned tasks of this project follow the DevPilot Flow workflow and its own approvals, reviews and state. Do not run the other plugin's steps for them, and do not change or turn off that plugin. Policies of your organization and the user's instructions still apply in full: if one of them requires something for this work, follow it and tell the user.${a.restrictions?.length ? ` Not available now: ${a.restrictions.map((r) => r.operation).join(', ')}.` : ''}`);
+  if (['INDEPENDENT_COEXISTENCE', 'CONFLICT_RESTRICTED'].includes(a.mode)) out.push(`Another development workflow plugin is loaded in this session. Planned tasks of this project follow the DevPilot workflow and its own approvals, reviews and state. Do not run the other plugin's steps for them, and do not change or turn off that plugin. Policies of your organization and the user's instructions still apply in full: if one of them requires something for this work, follow it and tell the user.${a.restrictions?.length ? ` Not available now: ${a.restrictions.map((r) => r.operation).join(', ')}.` : ''}`);
   const waiting = Object.values(d.approvals).filter((x) => x.status === 'pending'); if (waiting.length) out.push(`Waiting for the user: ${waiting.map((x) => `${x.id} (${x.title})`).join('; ')}`);
   return out.join('\n\n');
 }

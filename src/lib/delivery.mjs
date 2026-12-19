@@ -107,7 +107,7 @@ function describe(ctx, d, commits, checks) {
   const other = commits.map((s) => d.commits[s]).filter((c) => c && !c.item);
   const title = items.length === 1 ? `${items[0].id}: ${items[0].title}` : items.length ? `${items[0].title} and ${items.length - 1} more` : other[0]?.subject ?? 'Verified changes';
   const body = [`## What changes\n\n${items.map((i) => `- **${i.id}** ${i.title}${i.objective ? `. ${clip(i.objective, 200)}` : ''}`).join('\n') || '- See the commits'}`,
-    other.length ? `## Included at your request\n\n${other.map((c) => `- ${c.sha.slice(0, 10)} ${c.subject}. Not reviewed by DevPilot Flow`).join('\n')}` : '',
+    other.length ? `## Included at your request\n\n${other.map((c) => `- ${c.sha.slice(0, 10)} ${c.subject}. Not reviewed by DevPilot`).join('\n')}` : '',
     `## Checks\n\n- Each task passed ${ctx.config.review.cycles === 1 ? 'one independent review' : `up to ${Math.max(0, ...items.map((i) => i.cycle))} independent review cycles`}, and all blocking findings are fixed\n- Combined result: ${checks ? `${checks.results.length} checks pass (${checks.executed} run for this pull request, ${checks.reused} with a result that is still valid)` : 'no checks are configured'}`,
     items.some((i) => i.activation === 'gated') ? `## Before production\n\n${items.filter((i) => i.activation === 'gated').map((i) => `- ${i.id} needs approval before it is used in production`).join('\n')}` : ''].filter(Boolean).join('\n\n');
   return { title: clip(title, 200), body };
@@ -259,7 +259,7 @@ async function open(ctx, provider, route) {
 /** For projects that allow no extra branches: push the working branch itself, only up to the last commit that may go. */
 function frozen(ctx, route, queue, target) {
   const head = ctx.git.head(); const old = ctx.git.lines(['rev-list', '--reverse', '--topo-order', `${target}..${ctx.state.meta.branch?.baseline ?? target}`]).filter((x) => !ctx.state.commits[x]);
-  // Commits from before DevPilot Flow was started would be pushed along with the rest. That is for the user to decide.
+  // Commits from before DevPilot was started would be pushed along with the rest. That is for the user to decide.
   if (old.length) ctx.store.transact((x, emit) => registerForeign(ctx, x, emit, old));
   const d = ctx.state; const ok = new Set(queue.map((c) => c.sha)); let tip = null; const taken = [];
   for (const sha of ctx.git.lines(['rev-list', '--reverse', '--topo-order', `${target}..${head}`])) {
@@ -283,7 +283,7 @@ async function follow(ctx, provider, route, key) {
   const rec = ctx.state.prs[key]; const pr = await provider.getPullRequest(rec.id);
   if (pr.state === 'open') {
     const changed = record(ctx, key, pr); const notes = [];
-    if (pr.headSha && pr.headSha !== rec.head && pr.headSha !== rec.amending?.tip && rec.pushes) notes.push(['source', 'Someone pushed to the branch of the open pull request. DevPilot Flow leaves it as it is and checks the content again after the merge']);
+    if (pr.headSha && pr.headSha !== rec.head && pr.headSha !== rec.amending?.tip && rec.pushes) notes.push(['source', 'Someone pushed to the branch of the open pull request. DevPilot leaves it as it is and checks the content again after the merge']);
     if (pr.review === 'changes_requested') notes.push(['changes', 'A reviewer asked for changes. Add a task for them. When it is verified, run: devpilot delivery amend ' + key]);
     if (pr.mergeable === false) notes.push(['conflict', `The pull request conflicts with ${route.target}. A person has to decide how to combine them`]);
     if (pr.checks === 'failed') notes.push(['checks', 'A required check of the pull request fails. Read its log, then add a task to correct it']);

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { policyFingerprint } from './config.mjs';
 
 export const CAPABILITY_DIR = '.devpilot/capabilities';
-const IDENTITY = { name: 'DevPilot Flow', email: 'capabilities@devpilot.invalid' };
+const IDENTITY = { name: 'DevPilot', email: 'capabilities@devpilot.invalid' };
 // Tests of generated capabilities run before anybody has reviewed them, so they run in the sandbox as well.
 const SANDBOX = path.join(path.dirname(fileURLToPath(import.meta.url)), 'sandbox.mjs');
 const TESTS = { discover: [{ pattern: '**/*.test.mjs', command: ['node', SANDBOX, '{file}'], kind: 'test', timeoutSeconds: 120, resources: [], deterministic: true }], units: [], mappings: [], environment: [], deliveryScope: 'affected' };

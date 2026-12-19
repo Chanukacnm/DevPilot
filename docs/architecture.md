@@ -82,7 +82,7 @@ The background process counts as running while its process exists on this comput
 
 ## Beside other plugins
 
-DevPilot Flow uses only its own state, rules and agents. It looks for other plugins that also run a development workflow and works in one of four ways:
+DevPilot uses only its own state, rules and agents. It looks for other plugins that also run a development workflow and works in one of four ways:
 
 | Mode | Meaning |
 |---|---|

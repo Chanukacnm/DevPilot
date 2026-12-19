@@ -1,6 +1,6 @@
 ---
 name: plan
-description: "Show, change or extend the implementation plan of a DevPilot Flow project. Use for /devpilot:plan."
+description: "Show, change or extend the implementation plan of a DevPilot project. Use for /devpilot:plan."
 argument-hint: "[what to change]"
 ---
 

@@ -1,6 +1,6 @@
 ---
 name: import
-description: "Import requirement documents or standing instructions into a DevPilot Flow project. Use for /devpilot:import."
+description: "Import requirement documents or standing instructions into a DevPilot project. Use for /devpilot:import."
 argument-hint: "<file> [--instructions]"
 ---
 

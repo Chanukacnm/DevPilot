@@ -380,7 +380,7 @@ test('a high finding of a security review is told at once, even when its title d
   await drive(ctx, { reviewer, fixer }, { onRound: () => { for (const x of notices(ctx)) told[x.key] = x.text; } });
   const all = findingsOf(ctx.state, ctx.state.items.T1); const first = all.find((f) => f.cycle === 1); const sec = all.find((f) => f.cycle === 3);
   assert.ok(first && sec, JSON.stringify(all.map((f) => [f.id, f.cycle])));
-  assert.equal(reviewsOf(ctx.state, ctx.state.items.T1).find((r) => r.cycle === 3).focus, 'security, privacy and permissions');
+  const r3 = reviewsOf(ctx.state, ctx.state.items.T1).find((r) => r.cycle === 3); assert.equal(r3.responsibility, 'R3'); assert.match(r3.focus, /^R3 security and data integrity/);
   assert.equal(sec.dimension, 'security'); assert.equal(first.dimension, undefined);
   assert.match(told[`finding:${sec.id}`] ?? '', /High security finding in T1: Wrong value in cycle 3/);
   assert.equal(told[`finding:${first.id}`], undefined, 'a high finding about something else waits for the status');

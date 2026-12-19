@@ -1,6 +1,6 @@
 ---
 name: help
-description: "Explain how to use DevPilot Flow. Use for /devpilot:help."
+description: "Explain how to use DevPilot. Use for /devpilot:help."
 ---
 
 # Help

@@ -1,6 +1,6 @@
 ---
 name: configure
-description: "Change DevPilot Flow settings: workers, reviews, tests, pull requests, team. Use for /devpilot:configure."
+description: "Change DevPilot settings: workers, reviews, tests, pull requests, team. Use for /devpilot:configure."
 argument-hint: "[setting] [value]"
 ---
 

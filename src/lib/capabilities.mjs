@@ -1,4 +1,4 @@
-// Skills, agents and helper scripts that DevPilot Flow makes for itself.
+// Skills, agents and helper scripts that DevPilot makes for itself.
 //
 // Workers report the procedures they carried out. A procedure seen twice, or a well-founded request from an agent,
 // becomes a capability task. That task goes through the same five reviews, tests and commit as any other (see spaces.mjs)
@@ -210,7 +210,7 @@ function activateVersion(ctx, d, emit, cap, v) {
   emit('capability.active', { key: `active:${cap.id}:${v.version}`, summary: `${cap.id} "${cap.name}" v${v.version} is active` });
 }
 
-const MARK = '<!-- made by DevPilot Flow -->';
+const MARK = '<!-- made by DevPilot -->';
 /** Also place it where Claude Code looks, for use outside the engine. Existing files of other origin are never touched. */
 function publish(ctx, cap, from) {
   if (!ctx.config.capabilities.publish) return; const name = `devpilot-${cap.slug}`;
@@ -282,7 +282,7 @@ export function matchCapabilities(ctx, d, emit, item, role) {
     const score = (promised ? 10 : 0) + overlap / Math.max(6, Math.min(c.words.length, 24)) * 4 + (overlap ? tech : 0);
     if (score < 1) continue;
     const dir = activeDir(ctx, c); let ok = false; try { ok = contentHash(dir) === c.hash; } catch { /* missing */ }
-    if (!ok) { c.status = 'QUARANTINED'; c.versions.find((v) => v.version === c.version).status = 'QUARANTINED'; unpublish(ctx, c); emit('capability.quarantined', { summary: `${c.id} "${c.name}" was changed outside DevPilot Flow and is no longer used` }); continue; }
+    if (!ok) { c.status = 'QUARANTINED'; c.versions.find((v) => v.version === c.version).status = 'QUARANTINED'; unpublish(ctx, c); emit('capability.quarantined', { summary: `${c.id} "${c.name}" was changed outside DevPilot and is no longer used` }); continue; }
     out.push({ c, score, dir });
   }
   out.sort((a, b) => b.score - a.score);
@@ -323,7 +323,7 @@ const PRIVATE = /^(?:\.git|\.devpilot|\.claude|node_modules)(?:\/|$)/i;
 export function runScript(ctx, id, script, args, { cwd = ctx.root, write = ['.'] } = {}) {
   if (!ctx.config.capabilities.enabled) fail('NOT_ACTIVE', 'Own skills, agents and scripts are turned off (capabilities.enabled).');
   const c = ctx.state.capabilities[id]; if (c?.status !== 'ACTIVE') fail('NOT_ACTIVE', `${id} is not an active capability.`);
-  const dir = activeDir(ctx, c); if (contentHash(dir) !== c.hash) fail('CHANGED', `${c.name} was changed outside DevPilot Flow, so it was not run.`);
+  const dir = activeDir(ctx, c); if (contentHash(dir) !== c.hash) fail('CHANGED', `${c.name} was changed outside DevPilot, so it was not run.`);
   const file = insideRoot(dir, path.join('scripts', script.endsWith('.mjs') ? script : `${script}.mjs`)).abs; if (!fs.existsSync(file)) fail('NO_SCRIPT', `${c.name} has no script "${script}".`);
   const base = insideRoot(ctx.root, cwd).abs; const own = toPosix(path.relative(ctx.root, base)); const allowed = [];
   if (PRIVATE.test(own) && !/^\.devpilot\/worktrees\/[^/]+(\/|$)/i.test(own)) fail('PATH_OUTSIDE', `Scripts cannot run in ${own}.`);
@@ -342,7 +342,7 @@ export function runScript(ctx, id, script, args, { cwd = ctx.root, write = ['.']
 /**
  * Links and junctions that a script could read and write through. A link may lead only into the folder the script runs
  * in, or, for the folders the plugin shares with a working copy (such as node_modules), into the project's own folder
- * of that name. No link may lead into the records of DevPilot Flow, Git or Claude Code.
+ * of that name. No link may lead into the records of DevPilot, Git or Claude Code.
  */
 export const LINK_SCAN_LIMIT = 200_000;
 export function linksOut(base, { project = base, shared = [] } = {}) {

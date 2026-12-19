@@ -1,6 +1,6 @@
 ---
 name: planner
-description: "Breaks approved requirements and a design into tasks that agents can build in parallel. Started only by DevPilot Flow with a ticket."
+description: "Breaks approved requirements and a design into tasks that agents can build in parallel. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Write, Edit, Bash, WebSearch, WebFetch
 ---
 

@@ -1,6 +1,6 @@
 ---
 name: pause
-description: "Pause DevPilot Flow. Running agents finish, nothing new starts. Use for /devpilot:pause."
+description: "Pause DevPilot. Running agents finish, nothing new starts. Use for /devpilot:pause."
 disable-model-invocation: true
 ---
 

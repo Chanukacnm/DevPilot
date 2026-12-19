@@ -1,6 +1,6 @@
 ---
 name: builder
-description: "Builds one planned task with its tests. Started only by DevPilot Flow with a ticket."
+description: "Builds one planned task with its tests. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Edit, Write, Bash
 ---
 

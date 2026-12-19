@@ -10,7 +10,7 @@ import { closeWorkspace, currentTree, dropDrafts, taskDir } from './workspace.mj
 import { scanText } from './identity.mjs';
 import { homeDir, isCapability } from './spaces.mjs';
 
-export const gitLock = (ctx, fn, { timeoutMs = 120_000 } = {}) => withLock(path.join(ctx.store.stateDir, 'git.lock'), fn, { timeoutMs, staleMs: 600_000, what: 'Git work of DevPilot Flow' });
+export const gitLock = (ctx, fn, { timeoutMs = 120_000 } = {}) => withLock(path.join(ctx.store.stateDir, 'git.lock'), fn, { timeoutMs, staleMs: 600_000, what: 'Git work of DevPilot' });
 
 export function commitMessage(ctx, item, snap) {
   const cycles = item.cycle;
@@ -153,7 +153,7 @@ export function rebaseOntoHead(ctx, item, to) {
 }
 
 /** Notice commits that the engine did not make. They are never changed or undone, only kept out of delivery. */
-/** Remember commits that DevPilot Flow did not make. They stay out of delivery until the user decides. */
+/** Remember commits that DevPilot did not make. They stay out of delivery until the user decides. */
 export function registerForeign(ctx, d, emit, list) {
   const out = [];
   for (const sha of list) {
@@ -161,7 +161,7 @@ export function registerForeign(ctx, d, emit, list) {
     const [parents, ...subject] = ctx.git.text(['show', '-s', '--format=%P%n%s', sha]).split('\n');
     d.commits[sha] = { sha, item: null, files: ctx.git.zlist(['diff-tree', '--no-commit-id', '--name-only', '-r', '-m', '--root', '-z', sha]), subject: subject.join(' '), merge: parents.split(' ').length > 1, status: 'unexpected', at: nowIso(ctx.now()), n: Object.keys(d.commits).length + 1 };
     out.push(sha);
-    emit('commit.unexpected', { key: `unexpected:${sha}`, summary: `Commit ${sha.slice(0, 10)} was not made by DevPilot Flow. It is kept out of delivery until you decide` });
+    emit('commit.unexpected', { key: `unexpected:${sha}`, summary: `Commit ${sha.slice(0, 10)} was not made by DevPilot. It is kept out of delivery until you decide` });
   }
   return out;
 }
@@ -171,7 +171,7 @@ export function findUnexpectedCommits(ctx, d, emit) {
   if (!b || !head || head === b.lastSeen) return [];
   if (ctx.git.branch() !== b.name) return [];
   if (b.lastSeen && !ctx.git.isAncestor(b.lastSeen, head)) {
-    if (emit('commit.history-changed', { key: `history:${head}`, summary: `The history of ${b.name} was changed outside DevPilot Flow. Delivery is on hold` })) b.hold = { reason: 'The branch history was changed outside DevPilot Flow', at: nowIso(ctx.now()), head };
+    if (emit('commit.history-changed', { key: `history:${head}`, summary: `The history of ${b.name} was changed outside DevPilot. Delivery is on hold` })) b.hold = { reason: 'The branch history was changed outside DevPilot', at: nowIso(ctx.now()), head };
     b.lastSeen = head;
     return [];
   }

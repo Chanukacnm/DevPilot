@@ -1,6 +1,6 @@
 ---
 name: status
-description: "Show the progress of a DevPilot Flow project: tasks, agents, reviews, tests, pull requests and what is waiting. Use when the user asks how far the work is."
+description: "Show the progress of a DevPilot project: tasks, agents, reviews, tests, pull requests and what is waiting. Use when the user asks how far the work is."
 ---
 
 # Status

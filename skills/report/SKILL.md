@@ -1,6 +1,6 @@
 ---
 name: report
-description: "Write the report of a DevPilot Flow project: scope, tasks, reviews, tests and what is still open. Use for /devpilot:report or when all work is finished."
+description: "Write the report of a DevPilot project: scope, tasks, reviews, tests and what is still open. Use for /devpilot:report or when all work is finished."
 ---
 
 # Report
