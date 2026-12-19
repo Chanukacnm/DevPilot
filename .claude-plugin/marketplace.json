@@ -1,16 +1,24 @@
 {
   "name": "devpilot-local",
   "owner": {
-    "name": "DevPilot Flow"
+    "name": "DevPilot"
   },
   "metadata": {
-    "description": "Local source for the DevPilot Flow plugin"
+    "description": "Local source for the DevPilot plugin"
   },
   "plugins": [
     {
       "name": "devpilot",
       "source": "./",
-      "description": "Plan, build, review, test and deliver software with parallel agents"
+      "description": "AI-powered full-stack software engineering orchestration: plan, build with parallel agents, review, test and deliver",
+      "category": "development",
+      "tags": [
+        "orchestration",
+        "multi-agent",
+        "code-review",
+        "testing",
+        "delivery"
+      ]
     }
   ]
 }

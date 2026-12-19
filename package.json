@@ -2,7 +2,7 @@
   "name": "devpilot-flow",
   "version": "0.2.3",
   "private": true,
-  "description": "DevPilot Flow: a Claude Code plugin that takes a project from idea or existing code to reviewed, tested and delivered changes.",
+  "description": "DevPilot: AI-powered full-stack software engineering orchestration for Claude Code.",
   "type": "module",
   "engines": { "node": ">=20.11" },
   "bin": { "devpilot": "bin/devpilot.mjs" },

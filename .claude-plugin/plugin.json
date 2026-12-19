@@ -1,16 +1,22 @@
 {
   "name": "devpilot",
-  "displayName": "DevPilot Flow",
+  "displayName": "DevPilot",
   "version": "0.2.3",
-  "description": "Takes a project from an idea or an existing code base to reviewed, tested and delivered changes: plan, parallel agents, five independent reviews, change-aware tests, verified commits and pull requests.",
+  "description": "AI-powered full-stack software engineering orchestration: requirements, architecture and dependency-aware plans, parallel agents, five independent reviews, change-aware tests, verified commits and pull requests.",
   "keywords": [
+    "orchestration",
+    "multi-agent",
+    "full-stack",
+    "software-engineering",
     "planning",
-    "agents",
     "code-review",
     "testing",
-    "delivery"
+    "continuous-delivery",
+    "workflow-automation"
   ],
   "author": {
-    "name": "DevPilot Flow maintainers"
-  }
+    "name": "DevPilot maintainers"
+  },
+  "homepage": "https://github.com/Chanukacnm/DevPilot#readme",
+  "repository": "https://github.com/Chanukacnm/DevPilot"
 }
