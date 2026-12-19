@@ -20,6 +20,7 @@ import { restricted } from './activation.mjs';
 import { renewLease } from './context.mjs';
 import { inspectCapability, matchCapabilities, recordProcedures, recordUse, requestCapability } from './capabilities.mjs';
 import { refsOf } from './artifacts.mjs';
+import { designOverlap } from './graph.mjs';
 import { visualProblems } from './testing.mjs';
 import { contractProblems } from './contract.mjs';
 
@@ -118,7 +119,16 @@ export function reserve(ctx, d, emit, { role, item = null, stage = null, agent, 
 }
 
 /** Why a builder may not start on a ready task right now, or null. Shared by dispatch, the stop hook and the runner. */
-export function builderObstacle(ctx, d, item) {
+export const builderObstacle = (ctx, d, item) => obstacleOf(ctx, d, item)?.why ?? null;
+/** The obstacle, and whether it is a conflict with another task's work (shared files or design elements), which is recorded. */
+function obstacleOf(ctx, d, item) { const why = otherObstacle(ctx, d, item); if (why) return { why }; const c = conflictOf(d, item); return c ? { why: c.why, conflict: c } : null; }
+/** Another task holds files or design elements this one would change too, and neither waits for the other: wait for it. */
+function conflictOf(d, item) {
+  const other = ownershipConflict(d, item); if (other) return { with: other.id, why: `${other.id} is working on the same files` };
+  const g = designOverlap(d.items, item, owners(d).filter((o) => isCapability(o) === isCapability(item)));
+  return g ? { with: g.task, element: g.element, why: `${g.task} builds ${g.element} too, so they run one after the other` } : null;
+}
+function otherObstacle(ctx, d, item) {
   if (ctx.config.team.enabled && !isCapability(item)) {
     const claim = d.meta.team?.claims?.[item.id]; const live = claim && Date.parse(claim.expires) > ctx.now();
     if (d.meta.team?.doneElsewhere?.[item.id]) return `${d.meta.team.doneElsewhere[item.id]} has finished it. Pull the newest commits`;
@@ -129,8 +139,6 @@ export function builderObstacle(ctx, d, item) {
   const limit = ctx.config.concurrency.workstreams[item.workstream];
   if (limit !== undefined && activeWorkers(d).filter((w) => w.role === 'builder' && w.workstream === item.workstream).length >= limit) return `workstream ${item.workstream} is at its limit`;
   if (isCapability(item) && activeWorkers(d).filter((w) => isCapability(d.items[w.item])).length >= ctx.config.capabilities.maxInProgress) return 'enough capability work is running';
-  const other = ownershipConflict(d, item);
-  if (other) return `${other.id} is working on the same files`;
   const res = resourceConflict(ctx, d, item);
   return res ? `${res} is in use` : null;
 }
@@ -143,7 +151,7 @@ function fill(ctx, d, { open, begin, skip = () => {} }) {
     if (free <= 0) { skip(item, 'all workers are busy'); continue; }
     if (role === 'reviewer' && reviewers >= ctx.config.concurrency.reviewers) { skip(item, 'all reviewers are busy'); continue; }
     if (role === 'builder') {
-      const why = builderObstacle(ctx, d, item) ?? open(item); if (why) { skip(item, why); continue; }
+      const o = obstacleOf(ctx, d, item); const why = o?.why ?? open(item); if (why) { skip(item, why, o?.conflict ?? null); continue; }
       move(item, 'impl', 'assigned', '', ctx.now());
     }
     if (role === 'reviewer') reviewers++;
@@ -167,9 +175,13 @@ export function dispatch(ctx) {
   });
   return ctx.store.transact((d, emit) => {
     ctx.assertCoordinator(d);
-    const started = []; const skipped = [];
+    const started = []; const skipped = []; const waiting = new Set();
     fill(ctx, d, {
-      skip: (item, why) => skipped.push({ item: item.id, why }),
+      // A task that waits for another one's files or design elements says so once, and keeps the reason until it starts.
+      skip: (item, why, conflict) => {
+        skipped.push({ item: item.id, why }); if (!conflict) return; waiting.add(item.id);
+        if (item.waitingOn?.with !== conflict.with || item.waitingOn?.why !== why) { item.waitingOn = { with: conflict.with, why, ...(conflict.element ? { element: conflict.element } : {}), since: nowIso(ctx.now()) }; emit('task.waits', { item: item.id, summary: `${item.id} waits: ${why}` }); }
+      },
       open(item) {
         const p = places.get(item.id); if (!p) return 'its working copy is prepared in the next step'; if (p.busy) return GIT_BUSY;
         if (p.error) { const b = addBlocker(ctx, d, emit, { item: item.id, kind: p.error.code === 'DIRTY_FILES' ? 'external' : 'technical', title: p.error.message, source: 'workspace' }); if (p.error.details?.files) b.dirty = p.error.details.files; return p.error.message; }
@@ -180,6 +192,7 @@ export function dispatch(ctx) {
         started.push(reserve(ctx, d, emit, { role, item, agent: agentFor(item, role, scope ?? {}, refsOf(d.items, item).screens), cycle: scope?.cycle ?? null, scope }));
       },
     });
+    for (const i of leaves(d.items)) if (i.waitingOn && !waiting.has(i.id)) delete i.waitingOn;
     return { started, skipped, capacity: capacity(ctx, d) };
   });
 }

@@ -9,6 +9,7 @@ import { relevantInstructions } from './registry.mjs';
 import { taskDir } from './workspace.mjs';
 import { designReferences, refsOf } from './artifacts.mjs';
 import { addedLineHits } from './codescan.mjs';
+import { MANDATORY_RULES, contextPackage } from './context-packages.mjs';
 
 const DIFF_LIMIT = 400 * 1024;
 const bullets = (list, empty = 'None') => (list?.length ? list.map((x) => `- ${x}`).join('\n') : `- ${empty}`);
@@ -57,6 +58,11 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   out.push(section('Acceptance criteria', bullets(criteria)));
   if (item.requirements.length) out.push(section('Requirements', bullets(item.requirements.map((r) => { const q = d.instructions[r]; return q ? `${r}: ${q.text}${d.instructions[q.overriddenBy]?.status === 'active' ? ` (overridden by ${q.overriddenBy}: ${d.instructions[q.overriddenBy].text})` : ''}` : r; }))));
   if (rules.length) out.push(section('Rules that apply', bullets(rules.map((r) => `${r.id}: ${r.text}`))));
+  // The context package: what the dependency graph and the knowledge model say this task needs, bounded in size. The
+  // mandatory rules are always there, also when the package could not be made.
+  let pack = null; try { pack = contextPackage(ctx, d, item); } catch (e) { w.context = { error: clip(e.message, 200) }; }
+  out.push(section('Rules that always apply', bullets(MANDATORY_RULES)));
+  if (pack) { out.push(section('Project context', pack.text)); w.context = { bytes: pack.bytes, truncated: pack.truncated, sections: pack.sections, knowledge: pack.knowledge, summaries: pack.summaries }; }
   // Tasks traced to the design get the approved files by path, not their content, so the packet stays small.
   const design = w.role === 'fixer' ? null : designReferences(ctx.root, d.items, item);
   if (design) out.push(section('Approved design', `${design}\n\n${w.role === 'builder' ? 'Build what these name as designed. The prototype shows layout and behaviour; its data is made up. Use real data from real endpoints. No mock data in production code, no dead buttons, placeholder endpoints or fake success. A screen is done only when its actions work end to end.' : 'Check the change against these files. A screen without the endpoint and data behind it, mock data in production code, a dead button or fake success is a finding.'}`));
@@ -100,7 +106,7 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   const how = {
     full: 'This is the complete first review. Check the whole task: requirements, correctness, architecture, permissions, security, privacy, error handling, concurrency, repeated calls, maintainability, performance, regressions, tests and documentation. Do not review unrelated parts of the project.',
     delta: 'This is a focused review. Check only the change since the last review, the findings below, and what that change could break. Do not review the rest again.',
-    expanded: `This is a focused review with a wider scope, because ${scope.moved ? 'the task was moved onto newer commits' : scope.sensitive?.length ? `the change touches a sensitive area (${scope.sensitive.slice(0, 5).join(', ')})` : 'the task is high risk'}. Check the change since the last review, the findings below, and every caller or dependant that the change could affect.`,
+    expanded: `This is a focused review with a wider scope, because ${scope.moved ? 'the task was moved onto newer commits' : scope.sensitive?.length ? `the change touches a sensitive area (${scope.sensitive.slice(0, 5).join(', ')})` : scope.unmapped?.length ? `the dependency graph could not map part of the change (${scope.unmapped.join('; ')})` : 'the task is high risk'}. Check the change since the last review, the findings below, and every caller or dependant that the change could affect.`,
     confirm: `Nothing has changed since the last clean review, so this is a short independent confirmation. Focus on: ${scope.focus}. Read only the code you need for that. If it is sound, say so. Do not look for something to report.`,
   }[scope.mode];
   out.push(section(`Review ${scope.cycle} of ${ctx.config.review.cycles}`, `${how}${scope.mode !== 'confirm' && scope.focus ? `\n\nThis is also the final standard cycle: confirm ${scope.focus}.` : ''}${scope.lens && scope.mode !== 'confirm' && scope.focus !== scope.lens ? `\n\nYour responsibility in this cycle (${scope.responsibility}): ${scope.lens}.${scope.mode === 'full' ? ' Cover the whole task as described above, and judge it first of all through this responsibility.' : ' Keep to the change and the findings named here, and judge them through this responsibility.'}` : ''}`));

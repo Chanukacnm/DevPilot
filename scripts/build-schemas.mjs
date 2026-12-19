@@ -406,7 +406,7 @@ schemas.knowledge = {
     extractors: { type: 'object', additionalProperties: obj({ key: { type: 'string', maxLength: 64 }, ranAt: text(40), facts: { type: 'integer', minimum: 0 }, error: { type: 'string', maxLength: 300 } }, { required: ['key', 'ranAt', 'facts'] }) },
     evidence: { type: 'array', items: evidence, description: 'Every file or state record that a fact names, with its SHA-256 at that time' },
     facts: { type: 'object', additionalProperties: obj({
-      id: text(800), kind: { type: 'string', enum: ['structure', 'stack', 'conventions', 'architecture', 'modules', 'components', 'models', 'schemas', 'contracts', 'tests', 'builds', 'decisions'] }, owner: text(40), subject: text(700),
+      id: text(800), kind: { type: 'string', enum: ['structure', 'stack', 'conventions', 'architecture', 'modules', 'components', 'models', 'schemas', 'contracts', 'tests', 'builds', 'decisions', 'project', 'auth', 'logic', 'libraries', 'deployment', 'debt', 'standards'] }, owner: text(40), subject: text(700),
       value: { description: 'What was found. Its form depends on the kind' },
       evidence: { type: 'array', items: { type: 'integer', minimum: 0 }, description: 'What the fact was derived from: positions in the evidence list. A test fact whose closure is "<evidence>" reads the files after its first two entries' },
       since: { type: 'integer', minimum: 1, description: 'The model version in which this value first appeared' }, derivedAt: text(40),

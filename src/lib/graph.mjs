@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { clip, globsOverlap, hashOf, matchesAny, nowIso, toPosix, uniq } from './util.mjs';
 import { ARTIFACTS, REF_KINDS, approvedVersion, artifactFile, currentVersion, gateArtifacts, readManifest, refsOf } from './artifacts.mjs';
-import { leaves } from './plan.mjs';
+import { effectiveDeps, leaves } from './plan.mjs';
 import { currentFacts, moduleFolders, moduleOf } from './knowledge.mjs';
 
 export const NODE_TYPES = ['requirement', 'screen', 'component', 'architecture', 'decision', 'entity', 'dto', 'endpoint', 'artifact', 'approval', 'task', 'finding', 'test', 'file', 'module', 'deployment'];
@@ -172,8 +172,8 @@ export function dependencyGraph(ctx, { state = ctx.state, knowledge = null } = {
     else { g.node(`test:${p}`, 'test', p, { file: /[*?{]/.test(p) ? null : p, named: true, ...(knowledge ? { uncertain: 'no check of the project matches this name' } : {}) }); g.edge(`test:${p}`, `task:${it.id}`, 'tests'); }
   }
   // Deployment files ship the modules. Which module a deployment really needs is not worked out, so it depends on all.
-  for (const f of currentFacts(knowledge, 'builds').filter((x) => x.value?.deploy)) {
-    const id = `deployment:${f.subject}`; g.node(id, 'deployment', f.subject, { kind: f.value.kind });
+  for (const f of [...currentFacts(knowledge, 'builds').filter((x) => x.value?.deploy), ...currentFacts(knowledge, 'deployment')]) {
+    const id = `deployment:${f.subject}`; g.node(id, 'deployment', f.subject, { kind: f.value.kind, ...(f.value.tool ? { tool: f.value.tool } : {}) });
     for (const mod of g.modules) { g.node(`module:${mod}`, 'module', mod); g.edge(id, `module:${mod}`, 'depends-on'); }
   }
   g.builtAt = nowIso(ctx.now?.() ?? Date.now());
@@ -275,6 +275,24 @@ export function traceOf(g, requirement) {
   return { requirement: r.id.slice(12), known: !r.missing, text: r.label, design: sorted(design), tasks: sorted(tasks), tests: sorted(tests), gaps };
 }
 
+/**
+ * For scheduling: the first task holding work that builds a design element this task builds too (an entity, DTO, endpoint
+ * or component the task names itself), when neither waits for the other. Such tasks run one after the other. Elements a
+ * parent names are shared context and do not count. Null when there is none.
+ */
+export function designOverlap(items, item, holders) {
+  const own = (x) => new Set(OVERLAP_KINDS.flatMap(([k, t]) => list(x[k]).map((y) => `${t}:${y}`)));
+  const mine = own(item); if (!mine.size) return null;
+  const waits = (a, b) => { const seen = new Set(); const q = [a]; while (q.length) { const x = q.shift(); if (x === b.id) return true; if (seen.has(x)) continue; seen.add(x); const it = items[x]; if (!it) continue; for (const dep of effectiveDeps(items, it)) q.push(dep); } return false; };
+  for (const o of holders) {
+    if (o.id === item.id) continue; const shared = [...own(o)].find((e) => mine.has(e)); if (!shared) continue;
+    if (waits(item.id, o) || waits(o.id, item)) continue;
+    return { task: o.id, element: shared };
+  }
+  return null;
+}
+const OVERLAP_KINDS = [['entities', 'entity'], ['dtos', 'dto'], ['endpoints', 'endpoint'], ['components', 'component']];
+
 /** Unfinished tasks that build the same design element and do not wait for each other: their changes may collide. */
 export function conflictsOf(g) {
   const reaches = (a, b) => { const seen = new Set([a]); const q = [a]; while (q.length) { const x = q.shift(); if (x === b) return true; for (const e of g.out.get(x) ?? []) if (e.type === 'depends-on' && !seen.has(e.to)) { seen.add(e.to); q.push(e.to); } } return false; };
@@ -356,7 +374,12 @@ export function relatedWork(ctx, d, item, files = []) {
     const g = dependencyGraph({ ...ctx, state: d }, { state: d }); const r = impactOf(g, [`task:${item.id}`, ...files]);
     const tasks = r.nodes.filter((n) => n.type === 'task' && n.id !== `task:${item.id}` && !n.missing && g.nodes.get(n.id)?.leaf).map((n) => ({ id: n.id.slice(5), title: n.label, status: g.nodes.get(n.id).status, reason: n.path.map((x) => x.replace(/^[a-z]+:/, '')).join(' <- '), files: (d.snapshots?.[d.items[n.id.slice(5)]?.snapshot]?.files ?? g.nodes.get(n.id).files ?? []).slice(0, 12) }));
     return { scope: r.scope, widened: r.widened, tasks, design: r.nodes.filter((n) => DESIGN_TYPES.has(n.type)).map((n) => n.id.replace(/^[a-z]+:/, '')) };
-  } catch (e) { return { scope: 'unknown', error: clip(e.message, 200), tasks: [], design: [] }; }
+  } catch (e) {
+    // A graph that cannot be built maps nothing, so every other task counts as possibly affected. Nothing is dropped.
+    const why = `the dependency graph could not be built (${clip(e.message, 160)})`;
+    const tasks = leaves(d.items ?? {}).filter((x) => x.id !== item.id).map((x) => ({ id: x.id, title: x.title, status: x.verification === 'verified' ? 'verified' : x.impl ?? 'proposed', reason: why, files: (d.snapshots?.[x.snapshot]?.files ?? x.files ?? []).slice(0, 12) }));
+    return { scope: 'all', error: clip(e.message, 200), widened: [{ input: `task:${item.id}`, to: 'all', why }], tasks, design: [] };
+  }
 }
 /**
  * Tests of verified tasks that a change to this task can affect: regression checks the selection adds. Unfinished tasks
@@ -365,6 +388,8 @@ export function relatedWork(ctx, d, item, files = []) {
 export function relatedTests(ctx, item, files = []) {
   const r = relatedWork(ctx, ctx.state, item, files); const d = ctx.state; const out = [];
   for (const t of r.tasks) { const x = d.items[t.id]; if (x?.verification !== 'verified') continue; for (const p of list(x.tests)) out.push({ pattern: p, reason: `dependency graph: ${t.id} is verified and may be affected (${clip(t.reason, 160)})` }); }
+  // Where the graph had to widen to everything (a change it cannot map, or no graph at all), every check is added.
+  if (r.scope === 'all') out.push({ pattern: '**', all: true, reason: `dependency graph: widened to every check, because ${clip(r.widened?.[0]?.why ?? r.error ?? 'the change could not be mapped', 160)}` });
   return out;
 }
 

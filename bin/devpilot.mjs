@@ -41,6 +41,7 @@ import { dependencyGraph, graphData, graphText, impactOf, impactText, traceOf, t
 import { knowledgeText, readKnowledge, refreshKnowledge } from '../src/lib/knowledge.mjs';
 import { authorizeMigration, checkMigrations, checkText, listMigrations, migrationsListText, verifyMigrations, migrationRunText } from '../src/lib/migrations.mjs';
 import { devEnvText, planDevEnv, writeDevEnv } from '../src/lib/devenv.mjs';
+import { isRequirement, journalImpact, requirementImpact, requirementImpactText } from '../src/lib/change-impact.mjs';
 
 const [, , command = 'help', ...rest] = process.argv;
 const flags = {}; const words = [];
@@ -266,7 +267,8 @@ const commands = {
     const root = findRoot(process.cwd()) ?? process.cwd(); const git = new Git(root); const files = git.isRepo() ? git.zlist(['ls-files', '-z', '--cached', '--others', '--exclude-standard']).filter((f) => !f.startsWith('.devpilot/')) : [];
     const r = contractDrift(root, { files }); show(r, contractText(r)); if (!r.checked) process.exitCode = 3; else if (r.drift.length || r.missing.length) process.exitCode = 1;
   },
-  // The knowledge model and the dependency graph. They write only .devpilot/knowledge; the state is read, never changed.
+  // The knowledge model and the dependency graph. They write only .devpilot/knowledge; the state is read, never changed,
+  // except that an impact assessment of requirements is recorded in the journal.
   knowledge() { const ctx = project(); const k = words[0] === 'refresh' ? refreshKnowledge(ctx) : readKnowledge(ctx); show(flags.json && !flags.facts ? { ...k, facts: k.facts.map(({ value, evidence, ...f }) => ({ ...f, evidence: evidence.length })) } : k, knowledgeText(k)); },
   graph() {
     const ctx = project(); const k = refreshKnowledge(ctx); const g = dependencyGraph(ctx, { knowledge: k }); const recheck = ctx.state.meta.recheck ?? {};
@@ -288,7 +290,11 @@ const commands = {
     const plan = planDevEnv(root, { git: git.isRepo() ? git : null }); const written = flags.write ? writeDevEnv(root, plan) : null;
     show({ ...plan, written }, devEnvText(plan, written));
   },
-  impact() { const ctx = project(); need(words.length, 'An ID or a file'); const k = refreshKnowledge(ctx); const r = impactOf(dependencyGraph(ctx, { knowledge: k }), words); show(r, impactText(r)); },
+  impact() {
+    const ctx = project(); need(words.length, 'An ID or a file'); const k = refreshKnowledge(ctx); const g = dependencyGraph(ctx, { knowledge: k });
+    if (words.every((w) => isRequirement(g, ctx.state, w))) { const a = requirementImpact(ctx, ctx.state, words, { graph: g }); const recorded = journalImpact(ctx, a); return show({ ...a, recorded }, `${requirementImpactText(a)}${recorded ? '' : '\nNot recorded in the journal: the state was busy.'}`); }
+    const r = impactOf(g, words); show(r, impactText(r));
+  },
   log() { const ctx = project(); print(ctx.store.recent(Number(words[0]) || 30).map((e) => `${e.ts.slice(0, 19).replace('T', ' ')}  ${e.summary ?? e.type}`).join('\n')); },
   help() { print(`devpilot <command>
 
@@ -303,6 +309,7 @@ Delivery    delivery [check | retry | amend | accept]
 Own tools   capabilities, capability run|rollback|off|export
 Monitoring  dashboard [stop], team [sync | handoff <task> <developer>]
 Knowledge   knowledge [refresh], graph [trace <requirement>], impact <ID or file>... (experimental; an unmapped file widens the answer)
+            impact <requirement>...: what a change of the requirement reaches (tasks, findings, tests, approvals, delivery); recorded in the journal
 Security    sbom [--format cyclonedx|spdx] [--out file], licenses [--deny id,...], audit-deps [--allow-build-tools] (exit 1 findings, 3 not fully scanned)
             security [status], security scan [--only kinds] [--allow-build-tools], security accept <ID> --reason "..." [--days n] (exit 1 while delivery is held)
             security assign <ID> --owner <name> (experimental: code, container, configuration, auth and external tool scans)

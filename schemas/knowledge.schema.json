@@ -104,7 +104,14 @@
               "contracts",
               "tests",
               "builds",
-              "decisions"
+              "decisions",
+              "project",
+              "auth",
+              "logic",
+              "libraries",
+              "deployment",
+              "debt",
+              "standards"
             ]
           },
           "owner": {

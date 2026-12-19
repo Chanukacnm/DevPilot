@@ -23,7 +23,9 @@ import { reconcileCapabilities } from './capabilities.mjs';
 import { writeDocuments } from './documents.mjs';
 import { progress, runnerAlive } from './report.mjs';
 import { desktopNotices } from './notify.mjs';
+import { autoRefreshKnowledge } from './knowledge.mjs';
 
+const PLANNING = new Set(['discovery', 'stack', 'architecture', 'data-model', 'plan']);
 export const running = (d) => (d.meta.run?.state ?? 'running') === 'running';
 /** A project that was set up but not started waits for /devpilot:start or /devpilot:execute, which run "devpilot next". */
 const STARTS = 'the user starts the work with /devpilot:start or /devpilot:execute';
@@ -329,6 +331,9 @@ export async function advance(ctx, { takeover = false } = {}) {
   reconcile(ctx); settle(ctx); commitVerified(ctx, { quick: true });
   const d0 = ctx.state; let started = []; let skipped = [];
   if (running(d0)) {
+    // Before a stage that studies the project or plans, the knowledge is brought up to date (bounded, never failing).
+    const upcoming = !restricted(d0, 'agents') ? nextStage(d0) : null;
+    if (upcoming && PLANNING.has(upcoming.id) && capacity(ctx, d0).free > 0) autoRefreshKnowledge(ctx, { trigger: `before ${upcoming.id}` });
     const stage = nextStage(d0) && !restricted(d0, 'agents') ? ctx.store.transact((d, emit) => { ctx.assertCoordinator(d); return dispatchStage(ctx, d, emit); }) : null;
     if (stage) started.push(stage);
     ctx.store.transact((d, emit) => { afterPlanning(ctx, d, emit); });

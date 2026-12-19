@@ -46,9 +46,10 @@ test('a fact whose evidence changed is stale: it is reported, left out of curren
   // The graph does not trust the stale closure: that test counts as affected by any change, even one it does not read.
   const g = dependencyGraph(ctx, { knowledge: k }); assert.match(g.nodes.get('test:tests/tax.test.mjs').uncertain, /stale/);
   const r = impactOf(g, ['src/users/name.mjs']); assert.ok(r.byType.test.includes('test:tests/tax.test.mjs')); assert.match(r.nodes.find((n) => n.id === 'test:tests/tax.test.mjs').reason, /uncertain.*stale/);
-  // A refresh derives only the stale closure again and keeps the rest.
-  const before = model(root).facts['tests:tests/name.test.mjs'];
-  const r2 = refreshKnowledge(ctx); assert.equal(r2.version, 2); assert.deepEqual(r2.stale.map((s) => s.id), ['tests:tests/tax.test.mjs']); assert.deepEqual(r2.ran, ['tests']);
+  // A refresh derives only the stale closure (and the debt count of the changed module, which reads the file) again and keeps the rest.
+  const before = model(root).facts['tests:tests/name.test.mjs']; const users = model(root).facts['debt:src/users'];
+  const r2 = refreshKnowledge(ctx); assert.equal(r2.version, 2); assert.deepEqual(r2.stale.map((s) => s.id), ['debt:src/orders', 'tests:tests/tax.test.mjs']); assert.deepEqual(r2.ran, ['tests', 'debt']);
+  assert.equal(model(root).facts['debt:src/users'].derivedAt, users.derivedAt, 'the debt count of an unchanged module was not derived again');
   assert.equal(model(root).facts['tests:tests/name.test.mjs'].derivedAt, before.derivedAt, 'the unchanged closure was not derived again');
   assert.equal(fact(readKnowledge(ctx), 'tests:tests/tax.test.mjs').status, 'current'); assert.equal(model(root).facts['tests:tests/tax.test.mjs'].since, 1, 'same closure, so the value dates from version 1');
   // Nothing changed: nothing runs and no version is added.

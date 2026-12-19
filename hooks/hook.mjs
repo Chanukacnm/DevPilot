@@ -16,6 +16,7 @@ import { applyStage } from '../src/lib/bootstrap.mjs';
 import { applyInbox, recordWakeups, saveCheckpoint } from '../src/lib/engine.mjs';
 import { desktopNotices, takeNotices } from '../src/lib/notify.mjs';
 import { briefing, isContinuePrompt, stopDecision } from '../src/lib/continuation.mjs';
+import { autoRefreshKnowledge } from '../src/lib/knowledge.mjs';
 
 const out = (v) => { process.stdout.write(JSON.stringify(v)); };
 const context = (event, text) => { if (text) out({ hookSpecificOutput: { hookEventName: event, additionalContext: text } }); };
@@ -93,6 +94,8 @@ const handlers = {
     if (['startup', 'resume'].includes(e.source) && !same && isCoordinator(ctx)) ctx.store.transact((d, emit) => interruptSession(ctx, d, emit));
     if (isCoordinator(ctx)) recordWakeups(ctx); // interrupted agents no longer count as awaited
     context('SessionStart', briefing(ctx, e.source));
+    // The knowledge model is brought up to date within a second; a refresh already running is not waited for. Never fails the start.
+    if (e.source !== 'compact') autoRefreshKnowledge(ctx, { trigger: `session ${e.source ?? 'start'}`, budgetMs: 1000 });
   },
 
   'user-prompt'(ctx, e) {

@@ -106,7 +106,7 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
     else if (gone.length) reason = `file removed: ${gone[0]}`;
     else { const hit = [...c.files].find((f) => touched.has(f)); if (hit) reason = hit === u.file ? 'the test changed' : `uses ${hit}`; }
     // The dependency graph can only add a check (tests of verified tasks the change may affect), never drop one.
-    if (!reason) reason = related.find((r) => r.pattern === u.id || (u.file && matchesAny(u.file, r.pattern)))?.reason ?? null;
+    if (!reason) reason = related.find((r) => r.all || r.pattern === u.id || (u.file && matchesAny(u.file, r.pattern)))?.reason ?? null;
     if (!reason) continue;
     const print = fingerprint(ctx, graph, u);
     const prior = validEvidence(state, u, print, whole);
