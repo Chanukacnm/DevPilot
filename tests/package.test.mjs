@@ -17,7 +17,7 @@ test('the command line refuses unknown commands and works outside a project', (t
 });
 
 test('the package holds the security policy, and its package.json names only scripts that are packed', () => {
-  assert.ok(PACKED.test('SECURITY.md')); assert.ok(!PACKED.test('scripts/check.mjs')); assert.ok(!PACKED.test('tests/engine.test.mjs'));
+  assert.ok(PACKED.test('SECURITY.md')); for (const f of ['ROADMAP.md', 'CONTRIBUTING.md', 'assets/branding/icon.png', 'assets/screenshots/dashboard-working-dark.webp']) assert.ok(PACKED.test(f), f); assert.ok(!PACKED.test('assets/other/x.png')); assert.ok(!PACKED.test('extensions/vscode/extension.js')); assert.ok(!PACKED.test('scripts/check.mjs')); assert.ok(!PACKED.test('tests/engine.test.mjs'));
   const p = JSON.parse(packed('package.json', Buffer.from(JSON.stringify({ name: 'x', scripts: { test: 'node --test', check: 'node scripts/check.mjs', demo: 'node examples/demo/run-demo.mjs' } }))).toString());
   assert.deepEqual(Object.keys(p.scripts), ['demo']); assert.equal(packed('README.md', Buffer.from('same')).toString(), 'same');
 });

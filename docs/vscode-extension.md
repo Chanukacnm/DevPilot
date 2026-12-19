@@ -1,0 +1,155 @@
+# The VS Code extension
+
+DevPilot has two parts that you install separately:
+
+| | Claude Code plugin | VS Code extension |
+|---|---|---|
+| What it is | DevPilot itself: the skills, agents, hooks, the engine and the `devpilot` command-line tool | A companion that shows the plugin's live state in VS Code and starts the plugin's commands |
+| Needed? | Yes | No. The plugin works without it |
+| Where it runs | In Claude Code (terminal or the Claude Code panel in VS Code) | In VS Code, in the window of the project |
+| Installed with | `claude plugin marketplace add` and `claude plugin install` | `code --install-extension <file>.vsix`, or Extensions: Install from VSIX |
+| Its source | The repository root | [`extensions/vscode`](../extensions/vscode) |
+
+The extension keeps no task data of its own. Everything it shows comes from the project's saved state, through the plugin's local, read-only status service, the same one behind `/devpilot:board`. Approvals are never given from VS Code: clicking an approval copies the text, for example `approve A-2`, to type in Claude Code.
+
+## Install
+
+### Both at once, from a clone (simplest)
+
+```bash
+git clone https://github.com/Chanukacnm/DevPilot.git
+cd DevPilot
+node scripts/install.mjs
+```
+
+The installer lists every command first and asks `Install? [y/N]`. It then adds the folder as the local marketplace `devpilot-local`, installs `devpilot@devpilot-local` for your user, builds the VSIX from `extensions/vscode` and installs it into VS Code. If the marketplace or the plugin is already installed, it updates them instead.
+
+| Option | |
+|---|---|
+| `--dry-run` | Show what would run, install nothing. It only asks Claude Code, read-only, what is installed already |
+| `--yes` | Agree without being asked |
+| `--plugin-only`, `--extension-only` | Only one of the two |
+| `--vsix <file>` | Install this VSIX, for example one from a release, instead of building one |
+| `--source <folder>` | Install the plugin from another folder |
+
+It needs `claude` and `code` on the `PATH`. If one is missing, it says so and what to do, and `--plugin-only` or `--extension-only` installs the other. It starts every program with an argument list, never through a shell, and edits no settings file: Claude Code and VS Code record the installation themselves. Keep the clone in place, because Claude Code loads the plugin from it.
+
+### Each part by hand
+
+1. The plugin, as in the [README](../README.md#install-from-a-local-folder-verified):
+
+   ```bash
+   claude plugin marketplace add <plugin folder>
+   claude plugin install devpilot@devpilot-local
+   ```
+
+2. The extension, from the `devpilot-vscode-<version>.vsix` of a GitHub release (compare its checksum with the `.sha256` file first) or built from a clone with `node extensions/vscode/scripts/package.mjs`, which writes `extensions/vscode/dist/devpilot-vscode-<version>.vsix`:
+
+   ```bash
+   code --install-extension devpilot-vscode-0.1.0.vsix
+   ```
+
+   In VS Code the same is **Extensions: Install from VSIX...** in the Command Palette.
+
+The extension is not in the VS Code Marketplace or Open VSX. What publishing needs is in [extensions/vscode/PUBLISHING.md](../extensions/vscode/PUBLISHING.md).
+
+### Upgrade and remove
+
+Run the installer again, or install the newer VSIX the same way: it replaces the earlier version. **Project state is kept.** Each project keeps its plans, tasks, approvals and history in its own `.devpilot` folder. Installing, upgrading or removing the plugin or the extension never reads, moves or deletes it; both installations live in Claude Code's and VS Code's own folders.
+
+Remove the extension with `code --uninstall-extension devpilot.devpilot-vscode` or in the Extensions view. Removing the plugin is described in [installing, updating and going back](updating.md).
+
+## Where it appears
+
+The DevPilot icon is in the Activity Bar as soon as the extension is installed and VS Code is reloaded, also in a folder that does not use DevPilot. The view container is declared in the extension's `package.json`, so VS Code shows it without running any of the extension's code. The extension itself starts when the folder contains `.devpilot/config.json`, or when you open the DevPilot sidebar.
+
+The status bar item on the left shows the state of the project, for example `DevPilot: 3 agents`, `DevPilot: Awaiting approval`, `DevPilot: Paused`, `DevPilot: Completed`, `DevPilot: Disconnected`, `DevPilot: Not set up` or `DevPilot: Restricted`. Click it to open the sidebar.
+
+## Views
+
+| View | Shows |
+|---|---|
+| Overview | Project and run state, verified tasks of the approved scope, active, ready, waiting and blocked tasks, workers in use, verified commits, release readiness, the coordinating session and what the work waits for |
+| Needs You | Approvals and decisions waiting for you, and open blockers with the recommended way out |
+| Agents, Tasks and Tests | Running agents, every task with its state, review cycles with open and fixed findings, and test figures |
+| Delivery (collapsed) | Pull requests with review and checks, and the tasks queued for the next one |
+| Skills and Agents (collapsed) | Skills, agents and scripts that DevPilot generated for the project |
+| Design Studio (collapsed; only in projects that design first) | Requirements, screens, design system, architecture, data model and API with versions and approvals. See [Design Studio](#design-studio) |
+
+When the folder has no DevPilot project, the Overview offers **Start a Project** and **Check Setup** instead. When the plugin is not found, it offers **Install Claude Code Plugin**.
+
+The views update by themselves: the status service pushes a new overview whenever the project's journal changes. When the service stops, the views empty and the status bar shows `Disconnected`, so nothing old is shown as current.
+
+## Commands
+
+All are in the Command Palette under **DevPilot:**. The ones that start work open Claude Code in a terminal, or copy the command to paste into the Claude Code panel.
+
+| Command | What it does |
+|---|---|
+| Start a Project | Asks what to build, then `/devpilot:start <your idea>` in Claude Code |
+| Set Up Project Without Starting | `/devpilot:init` |
+| Continue Work | `/devpilot:execute`. If a Claude Code session already coordinates the project, it tells you to use that session instead of opening a second one |
+| Resume Interrupted Work | `/devpilot:resume` |
+| Pause | Runs the plugin's `devpilot pause` after you confirm. Running agents finish their step; nothing new starts |
+| Open Full Dashboard | The plugin's dashboard in your browser |
+| Refresh, Connect | Read the status again, or start the status service |
+| Stop the Status Service | Ends the project's status service |
+| Select Project Folder | In a multi-root workspace: which folder's project is shown |
+| Open Project Settings, Show Effective Settings | `.devpilot/config.json`, and every value with its default |
+| Check Setup | Finds Claude Code and the plugin and runs `devpilot doctor`. The result is in the **DevPilot** output |
+| Install Claude Code Plugin | Installs the plugin from a folder you choose, in a terminal, after you confirm |
+| Open Design Preview | Opens a stored design artifact in a preview panel. Without arguments it asks which one |
+
+Clicking a task, blocker or queued item shows its details. Clicking a pull request opens it, for https links only. Clicking an approval copies its text.
+
+## Design Studio
+
+In a project that designs first ([design first](design-studio.md)), the **Design Studio** view lists what the design stages stored, each group with its current version and approval status, for example `v2 · awaiting approval (A-5)`:
+
+| Group | Items |
+|---|---|
+| Requirements (PRD) | `PRD.md` and its requirement IDs, with the screens that name each |
+| UI/UX Designs | The prototype, and each screen S-n with its requirements and the tasks that build it |
+| Design System | `tokens.json`, `components.json` and each component C-n |
+| Architecture | `ARCHITECTURE.md`, `TECH_STACK.md`, the diagrams and each ADR |
+| Data Model | Entities E-n and DTOs D-n with their tasks, the ER diagram and `DATABASE_DESIGN.md` |
+| API | Endpoints API-n with method and path, `openapi.json` and `API_CONTRACTS.md` |
+
+The view is hidden in projects that do not design first. Its data comes from the same status service as the other views (`/api/design`, read on each update while the project designs first) and a few design files of the current versions, for the names of screens, components, entities and endpoints.
+
+Clicking a screen or file opens a **preview panel**, one per artifact, reused. It has device widths (Desktop 1280, Tablet 834, Mobile 390), Light and Dark, a screen selector, a version selector and a file selector, the version's approval status, and per screen "approved vs implemented": the tasks that build the screen and the latest visual-test screenshot, or "no visual test yet".
+
+The panel never approves. When the version waits for an approval, **Copy approval command** copies `approve A-n`, and **Request changes…** asks what should change, shows the command and copies `reject A-n <your words>`. Paste it into Claude Code and send it yourself.
+
+How the panel is kept safe:
+
+- The artifact is shown in a frame with `sandbox="allow-scripts"` and no same-origin access, served by the status service with its own sandbox policy, so a prototype's scripts run in an opaque origin.
+- The panel's policy is `default-src 'none'`; frames and pictures only from `http://127.0.0.1:<port>/artifact/` of the connected service, whose port was checked with its key; style and script only with a fresh nonce. It loads no local files (`localResourceRoots` is empty).
+- The panel's own script sends only `setDevice`, `setTheme`, `setScreen`, `setVersion`, `copyApprove` and `copyReject`, each with fixed, typed fields. Every other message is dropped. The approval ID always comes from the extension's own state, never from the panel.
+
+## Settings
+
+| Setting | Default | |
+|---|---|---|
+| `devpilot.pluginPath` | empty | The plugin folder. Empty: the installation that Claude Code recorded |
+| `devpilot.nodePath` | `node` | Node.js 20.11 or later |
+| `devpilot.claudePath` | `claude` | The Claude Code program, for the terminal |
+| `devpilot.startStatusService` | on | Start the project's status service when the sidebar connects. One started this way is stopped when VS Code closes; one started by someone else is left running |
+
+The first three can be set only in user settings, not by a workspace, so a project you open cannot choose which programs VS Code starts.
+
+## Workspace trust and multi-root workspaces
+
+- **Untrusted workspace.** DevPilot shows `DevPilot: Restricted` and a button to manage workspace trust. It starts no program, starts no status service and reads nothing of the project. Trust the workspace to see the project; the sidebar connects at once.
+- **Multi-root workspace.** One project folder is shown at a time: the one chosen with **Select Project Folder**, otherwise the first folder that uses DevPilot. Each folder has its own connection and state, so switching shows the other folder's current state at once and changes nothing in either project. The status bar tooltip names the folder.
+- **Remote and virtual workspaces.** The extension runs where the files are (`extensionKind: workspace`). Virtual workspaces are not supported, because DevPilot needs the files and Git.
+
+## Troubleshooting
+
+See [the VS Code extension in troubleshooting](troubleshooting.md#the-vs-code-extension). The **DevPilot** output (View > Output, then DevPilot) logs every connection, every command the extension ran and its result.
+
+## Tests and screenshots
+
+- `node --test tests/vscode-extension.test.mjs` tests what can be tested without VS Code: what the views and the status bar show for real engine states, the live connection to the status service, the Design Studio tree from a real design, the preview panel's policy and message check, finding the plugin, and the VSIX.
+- `node extensions/vscode/scripts/itest.mjs` runs the tests inside VS Code ([`extensions/vscode/itest/index.js`](../extensions/vscode/itest/index.js)) with the VS Code installed on the computer. It starts a separate VS Code for each scenario, with its own empty user data and extensions folders, so the VS Code you work in is not touched: a DevPilot project, a folder without DevPilot, a multi-root workspace with both, the project in an untrusted workspace, and a project that designs first (`design`: the Design Studio view and the preview panel). VS Code cannot start a second instance while it installs an update of itself; restart the VS Code you work in first.
+- `node extensions/vscode/scripts/screenshots.mjs` takes the sidebar screenshots of a made-up project, on Windows, in the Dark Modern, Light Modern and High Contrast themes, into `assets/screenshots/vscode-sidebar-{dark,light,hc}.webp`. `--dry-run` drives the project without VS Code.
