@@ -31,6 +31,14 @@ import { exportProfile, loadProfile, shippedProfiles } from '../src/lib/profiles
 import { doctor } from '../src/lib/doctor.mjs';
 import { exportAudit, verifyChain, verifyText } from '../src/lib/audit.mjs';
 import { auditDependencies, auditText, checkLicences, inventory, licencePolicy, licenceReport, writeSbom } from '../src/lib/supply.mjs';
+import { askToAcceptPolicy, checkPolicy, loadPolicies, policyText, violationText } from '../src/lib/policy.mjs';
+import { SCAN_KINDS, askToAcceptSecurityRisk, runScans, securityGate, securityText } from '../src/lib/security.mjs';
+import { generatePipelines, pipelineText, writePipelines } from '../src/lib/cicd.mjs';
+import { ciText, ciView } from '../src/lib/ci-failures.mjs';
+import { checkDeployment, phaseText, readinessText, requestDeploymentApproval } from '../src/lib/readiness.mjs';
+import { contractDrift, contractText } from '../src/lib/contract.mjs';
+import { dependencyGraph, graphData, graphText, impactOf, impactText, traceOf, traceText } from '../src/lib/graph.mjs';
+import { knowledgeText, readKnowledge, refreshKnowledge } from '../src/lib/knowledge.mjs';
 
 const [, , command = 'help', ...rest] = process.argv;
 const flags = {}; const words = [];
@@ -99,7 +107,7 @@ const commands = {
   report() { const ctx = project(); const text = finalReport(ctx); writeDocuments(ctx); const f = path.join(ctx.root, '.devpilot', 'docs', 'REPORT.md'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, redact(text)); print(`${text}\nSaved as ${f}`); },
   metrics() { const ctx = project(); json(metrics(ctx)); },
   show() {
-    const ctx = project(); const d = ctx.state; const id = need(words[0], 'An ID'); const hit = ['items', 'findings', 'reviews', 'workers', 'evidence', 'decisions', 'blockers', 'approvals', 'prs', 'commits', 'instructions', 'sources', 'capabilities', 'patterns', 'stages', 'snapshots', 'wakeups'].map((c) => d[c][id]).find(Boolean);
+    const ctx = project(); const d = ctx.state; const id = need(words[0], 'An ID'); const hit = ['items', 'findings', 'reviews', 'workers', 'evidence', 'decisions', 'blockers', 'approvals', 'prs', 'commits', 'instructions', 'sources', 'capabilities', 'patterns', 'stages', 'snapshots', 'wakeups', 'security', 'ciFailures'].map((c) => d[c]?.[id]).find(Boolean);
     if (!hit) fail('UNKNOWN_ID', `Nothing has the ID ${id}.`); json(d.items[id] ? { ...hit, phases: phases(hit), reviews: reviewsOf(d, hit), findings: findingsOf(d, hit) } : hit);
   },
   tasks() { const ctx = project(); const o = overview(ctx); const list = o.tasks.filter((t) => !words[0] || t.group === words[0] || t.workstream === words[0]); show(list, list.map((t) => `${t.id.padEnd(10)} ${t.status.padEnd(26)} ${t.title}${t.cycle ? `  [${t.cycle}/${t.cycles} reviews${t.findings.open ? `, ${t.findings.open} open` : ''}]` : ''}${t.detail ? `\n           ${t.detail}` : ''}`).join('\n') || 'No tasks'); },
@@ -201,8 +209,28 @@ const commands = {
   },
   // Supply chain of the project in this folder. It need not be set up for DevPilot; when it is, its settings count.
   sbom() { const root = findRoot(process.cwd()) ?? process.cwd(); const r = writeSbom(root, { format: str(flags.format) || 'cyclonedx', out: str(flags.out) || null }); show({ file: r.file, format: r.format, commit: r.inventory.git.commit, components: r.inventory.components.length, sources: r.inventory.sources, summary: r.lines }, r.lines.join('\n')); },
-  licenses() { const root = findRoot(process.cwd()); const r = checkLicences(inventory(root ?? process.cwd()), licencePolicy(root ? createContext(root).config : null, { deny: many(flags.deny) })); show(r, licenceReport(r)); if (!r.ok) process.exitCode = 1; },
+  licenses() { const root = findRoot(process.cwd()); const config = root ? createContext(root).config : null; const extra = loadPolicies({ config }).settings.licenses; const base = licencePolicy(config, { deny: [...many(flags.deny), ...extra.deny] }); const r = checkLicences(inventory(root ?? process.cwd()), { ...base, review: [...new Set([...base.review, ...extra.review])] }); show(r, licenceReport(r)); if (!r.ok) process.exitCode = 1; },
   async 'audit-deps'() { const r = await auditDependencies(findRoot(process.cwd()) ?? process.cwd(), { allowBuildTools: flags['allow-build-tools'] === true }); show(r, auditText(r)); process.exitCode = r.findings.length ? 1 : r.complete ? 0 : 3; },
+  // Policies. The organization policy file is only read. "check" records the policy in the journal and exits 1 on a violation.
+  policy() {
+    const sub = words[0] ?? 'show'; const root = findRoot(process.cwd()); const ctx = root ? createContext(root) : null; const ready = !!ctx?.store.exists;
+    if (sub === 'show') { const r = loadPolicies({ config: ctx?.config ?? null }); const rec = ready ? ctx.state.meta.policy ?? null : null; return show({ organization: r.org, project: r.project, effective: r.effective, settings: r.settings, recorded: rec }, `${policyText(r)}${rec ? `\nRecorded in the journal: ${rec.at}${rec.hash === r.hash ? '' : '. The policy differs from it now: run devpilot policy check'}` : ''}`); }
+    if (sub === 'check') { const r = ready ? ctx.store.transact((d, emit) => checkPolicy(ctx, d, emit)) : checkPolicy(ctx); show({ ok: r.ok, violations: r.violations, effective: r.effective, settings: r.settings }, violationText(r.violations)); if (!r.ok) process.exitCode = 1; return undefined; }
+    if (sub === 'accept') { const c = project(); const a = c.store.transact((d, emit) => askToAcceptPolicy(c, d, emit, loadPolicies({ config: c.config }))); return print(a ? `Waiting for the user: ${a.id}. Answer: approve ${a.id}` : 'The policy is not weaker than the one recorded, so there is nothing to accept.'); }
+    return fail('USAGE', 'Use: devpilot policy [show] [--json]   or: devpilot policy check   or: devpilot policy accept');
+  },
+  // Security findings: scans, the delivery gate and risk acceptance, which only the user can give.
+  async security() {
+    const sub = words[0] ?? 'status'; const ctx = project();
+    if (sub === 'scan') {
+      const kinds = many(flags.only).flatMap((x) => String(x).split(',')).map((x) => x.trim()).filter(Boolean); const bad = kinds.filter((k) => !SCAN_KINDS.includes(k)); if (bad.length) fail('USAGE', `Unknown scan: ${bad.join(', ')}. Use: ${SCAN_KINDS.join(', ')}`);
+      const r = await runScans(ctx, { kinds: kinds.length ? kinds : SCAN_KINDS, audit: { allowBuildTools: flags['allow-build-tools'] === true } }); const g = ctx.store.transact((d, emit) => securityGate(ctx, d, emit));
+      show({ scans: r, gate: g }, `${r.map((x) => `${x.kind}: ${x.findings} finding(s), ${x.found} new, ${x.fixed} fixed${x.complete ? '' : ', INCOMPLETE'}`).join('\n')}\n\n${securityText(ctx.state, g)}`); if (!g.ok) process.exitCode = 1; return undefined;
+    }
+    if (sub === 'accept') { const id = need(words[1], 'A finding ID'); const a = ctx.store.transact((d, emit) => askToAcceptSecurityRisk(ctx, d, emit, id, { reason: str(flags.reason), days: flags.days === undefined ? null : Number(str(flags.days)) })); return print(`Waiting for the user: ${a.id}. Answer: approve ${a.id}. Until the user answers, ${id} still blocks delivery.`); }
+    if (sub === 'status' || sub === 'list') { const g = ctx.store.transact((d, emit) => securityGate(ctx, d, emit)); show({ findings: Object.values(ctx.state.security), scans: ctx.state.meta.securityScans ?? {}, gate: g }, securityText(ctx.state, g)); if (!g.ok) process.exitCode = 1; return undefined; }
+    return fail('USAGE', 'Use: devpilot security [status]   or: devpilot security scan [--only dependencies,licences,secrets] [--allow-build-tools]   or: devpilot security accept <ID> --reason <why> [--days n]');
+  },
   // The hash chain of the state journal. Both only read the journal: a break is reported, never repaired.
   audit() {
     const ctx = project(); const sub = words[0];
@@ -213,6 +241,36 @@ const commands = {
   async doctor() { const root = findRoot(process.cwd()); const r = await doctor(root ? createContext(root) : null, { repair: !!flags.repair, restore: !!flags['restore-snapshot'] }); show(r, r.map((c) => `${c.ok === true ? 'ok     ' : c.ok === false ? 'PROBLEM' : 'note   '} ${c.name}: ${c.text}`).join('\n')); if (r.some((c) => c.ok === false)) process.exitCode = 1; },
   scan() { const ctx = project(); const r = scanRepository(ctx); print(JSON.stringify(r, null, 2)); if (!r.ok) process.exitCode = 1; },
   checkpoint() { const ctx = project(); const v = ctx.store.verify(); saveCheckpoint(ctx, 'saved with "devpilot checkpoint"', 'Checkpoint saved'); writeDocuments(ctx); print(v.ok ? `Saved. ${v.entries} entries, all intact.` : `Saved, with problems: ${v.problems.join('; ')}`); },
+  // CI/CD for the project in this folder, which need not be set up for DevPilot. A dry run unless --write, which only creates new files.
+  ci() {
+    // The CI failures DevPilot recorded from the provider for open pull requests. Read only.
+    if (words[0] === 'failures') { const v = ciView(project().state); return show(v, ciText(v)); }
+    need(words[0] === 'generate', 'Use: devpilot ci generate [--provider github|azure] [--write]   or: devpilot ci failures. "generate"'); const found = findRoot(process.cwd()); const root = found ?? process.cwd();
+    let config = null; try { config = found ? createContext(root).config : null; } catch { config = null; } // a broken configuration only loses its configured checks
+    const r = generatePipelines(root, { provider: str(flags.provider) || null, config, git: new Git(root) }); const written = flags.write ? writePipelines(root, r) : null;
+    show({ plan: r.plan, outputs: r.outputs, written }, pipelineText(r, written));
+  },
+  // Deployment readiness. Nothing here deploys: "authorize" asks the user, "check" runs the configured command and records what it showed.
+  async readiness() {
+    const ctx = project(); const sub = words[0] ?? 'show';
+    if (sub === 'show') { const o = overview(ctx); return show({ readiness: o.readiness, phases: o.phases }, `${readinessText(o.readiness)}\n\n${phaseText(o.phases)}`); }
+    if (sub === 'authorize') { const rec = overview(ctx).readiness; const a = ctx.store.transact((d, emit) => requestDeploymentApproval(ctx, d, emit, rec)); return print(`Waiting for the user: ${a.id}. ${a.title}. Only a typed answer counts: approve ${a.id}`); }
+    if (sub === 'check') { const rec = await checkDeployment(ctx, need(words[1], '"deployed" or "verified"'), overview(ctx).readiness); show(rec, `${rec.id}: ${rec.ok ? 'confirmed' : `not confirmed: ${rec.why}`}`); if (!rec.ok) process.exitCode = 1; return undefined; }
+    return fail('USAGE', 'Use: devpilot readiness [show]   or: devpilot readiness authorize   or: devpilot readiness check deployed|verified');
+  },
+  // The routes the code serves against the approved API contract. Exit 1 on drift or a missing route; "not checked" is never a pass.
+  contract() {
+    const root = findRoot(process.cwd()) ?? process.cwd(); const git = new Git(root); const files = git.isRepo() ? git.zlist(['ls-files', '-z', '--cached', '--others', '--exclude-standard']).filter((f) => !f.startsWith('.devpilot/')) : [];
+    const r = contractDrift(root, { files }); show(r, contractText(r)); if (!r.checked) process.exitCode = 3; else if (r.drift.length || r.missing.length) process.exitCode = 1;
+  },
+  // The knowledge model and the dependency graph. They write only .devpilot/knowledge; the state is read, never changed.
+  knowledge() { const ctx = project(); const k = words[0] === 'refresh' ? refreshKnowledge(ctx) : readKnowledge(ctx); show(flags.json && !flags.facts ? { ...k, facts: k.facts.map(({ value, evidence, ...f }) => ({ ...f, evidence: evidence.length })) } : k, knowledgeText(k)); },
+  graph() {
+    const ctx = project(); const k = refreshKnowledge(ctx); const g = dependencyGraph(ctx, { knowledge: k }); const recheck = ctx.state.meta.recheck ?? {};
+    if (words[0] === 'trace') { const t = traceOf(g, need(words[1], 'A requirement ID')); show(t, traceText(t)); if (!t.known || t.gaps.length) process.exitCode = 1; return; }
+    show(graphData(g, { knowledge: k, recheck }), graphText(g, { knowledge: k, recheck }));
+  },
+  impact() { const ctx = project(); need(words.length, 'An ID or a file'); const k = refreshKnowledge(ctx); const r = impactOf(dependencyGraph(ctx, { knowledge: k }), words); show(r, impactText(r)); },
   log() { const ctx = project(); print(ctx.store.recent(Number(words[0]) || 30).map((e) => `${e.ts.slice(0, 19).replace('T', ' ')}  ${e.summary ?? e.type}`).join('\n')); },
   help() { print(`devpilot <command>
 
@@ -226,8 +284,13 @@ Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
 Delivery    delivery [check | retry | amend | accept]
 Own tools   capabilities, capability run|rollback|off|export
 Monitoring  dashboard [stop], team [sync | handoff <task> <developer>]
+Knowledge   knowledge [refresh], graph [trace <requirement>], impact <ID or file>... (experimental; an unmapped file widens the answer)
 Security    sbom [--format cyclonedx|spdx] [--out file], licenses [--deny id,...], audit-deps [--allow-build-tools] (exit 1 findings, 3 not fully scanned)
+            security [status], security scan [--only kinds] [--allow-build-tools], security accept <ID> --reason "..." [--days n] (exit 1 while delivery is held)
+Policy      policy [show], policy check (exit 1 on a violation), policy accept
 Audit       audit verify [--anchor <hash>] (exit 1 on a break), audit export [--since ISO] [--out file]
+CI/CD       ci generate [--provider github|azure] [--write] (dry run by default; never overwrites), ci failures, contract (exit 1 drift, 3 not checked)
+Readiness   readiness [show], readiness authorize, readiness check deployed|verified (runs the configured command; exit 1 when not confirmed)
 
 Add --json for machine-readable output. Approvals are given by the user in the chat: approve A-1`); },
 };

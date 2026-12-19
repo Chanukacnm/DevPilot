@@ -4,9 +4,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fail, readJson, redact, redactDeep, sha256, shortId, writeJson } from '../lib/util.mjs';
+import { fail, hashOf, readJson, redact, redactDeep, sha256, shortId, writeJson } from '../lib/util.mjs';
 import { overview } from '../lib/report.mjs';
-import { REF_KINDS, artifactFile, readManifest, refsOf } from '../lib/artifacts.mjs';
+import { ARTIFACT_DIR, REF_KINDS, artifactFile, readManifest, refsOf } from '../lib/artifacts.mjs';
+import { dependencyGraph, graphData } from '../lib/graph.mjs';
+import { readKnowledge } from '../lib/knowledge.mjs';
 
 const PAGE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'page.html');
 const infoFile = (ctx) => path.join(ctx.root, '.devpilot', 'dashboard.json');
@@ -103,6 +105,21 @@ export async function startDashboard(ctx, { port = ctx.config.dashboard.port } =
   const clients = new Set(); const key = shortId(12); let last = ''; let address;
   const data = () => { try { return JSON.stringify(redactDeep(overview(ctx))); } catch (e) { return JSON.stringify({ error: redact(e.message) }); } };
   const design = () => { try { return JSON.stringify(redactDeep(designView(ctx))); } catch (e) { return JSON.stringify({ error: redact(e.message) }); } };
+  // Read only: the knowledge is checked against its evidence on every request, but never refreshed here, so stale facts
+  // show as stale. The graph built from it is kept while the knowledge (its version and which facts are stale or
+  // outdated), the saved state and the design manifest stay the same: building it again for a large project takes long.
+  let graphCache = { key: null, body: null };
+  const graph = () => {
+    try {
+      const st = ctx.store.load(); const k = readKnowledge(ctx, { state: st.state });
+      let manifest = ''; try { manifest = sha256(fs.readFileSync(path.join(ctx.root, ARTIFACT_DIR, 'manifest.json'))); } catch { /* no design yet */ }
+      const key = hashOf([k.version, k.builtAt, k.facts.filter((f) => f.status === 'stale').map((f) => [f.id, f.changed]), k.outdated, k.missing, k.damaged, st.seq, st.hash, manifest]);
+      if (graphCache.key !== key) graphCache = { key, body: JSON.stringify(redactDeep(graphData(dependencyGraph(ctx, { state: st.state, knowledge: k }), { knowledge: k, recheck: st.state.meta?.recheck ?? {} }))) };
+      return graphCache.body;
+    } catch (e) { return JSON.stringify({ error: redact(e.message) }); }
+  };
+  // Read only: the readiness record and the progress by phase. Nothing here can authorize or record anything.
+  const readiness = () => { try { const o = overview(ctx); return JSON.stringify(redactDeep({ readiness: o.readiness, phases: o.phases, ci: o.ci })); } catch (e) { return JSON.stringify({ error: redact(e.message) }); } };
   const server = http.createServer((req, res) => {
     const send = (code, type, body) => { res.writeHead(code, { ...HEADERS, 'Content-Type': type }); res.end(body); };
     // Another website must not reach this server through a name that points to this computer, or read its answers.
@@ -118,6 +135,8 @@ export async function startDashboard(ctx, { port = ctx.config.dashboard.port } =
     if (pathname === '/') return send(200, 'text/html; charset=utf-8', fs.readFileSync(PAGE));
     if (pathname === '/api/overview') return send(200, 'application/json; charset=utf-8', data());
     if (pathname === '/api/design') return send(200, 'application/json; charset=utf-8', design());
+    if (pathname === '/api/readiness') return send(200, 'application/json; charset=utf-8', readiness());
+    if (pathname === '/api/graph') return send(200, 'application/json; charset=utf-8', graph());
     if (pathname.startsWith('/artifact/')) return artifact(pathname);
     if (pathname.startsWith('/visual/')) return visual(pathname);
     if (pathname === '/api/who') return send(200, 'application/json', JSON.stringify({ app: 'devpilot-flow', id: key.slice(0, 8) }));

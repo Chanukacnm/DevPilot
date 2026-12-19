@@ -10,7 +10,7 @@ import { continueSession, createContext, findRoot, foreignState, isCoordinator, 
 import { fullPath, reachesState, startsSession } from '../src/lib/guard.mjs';
 import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
 import { activate } from '../src/lib/activation.mjs';
-import { looksLikeAnswer, parseAnswer, resolveApproval, typed, unclear } from '../src/lib/approvals.mjs';
+import { TYPED_ONLY, looksLikeAnswer, parseAnswer, resolveApproval, typed, typedOnly, unclear } from '../src/lib/approvals.mjs';
 import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
 import { applyStage } from '../src/lib/bootstrap.mjs';
 import { applyInbox, recordWakeups, saveCheckpoint } from '../src/lib/engine.mjs';
@@ -163,8 +163,9 @@ const handlers = {
     for (const [q, v] of Object.entries(answers)) {
       // The question has to show what is approved: the ID and the title. Other dialogs never count as an approval.
       const id = /\b(A-\d{1,6})\b/.exec(q)?.[1]; const ap = ctx.state.approvals[id]; if (!ap || !plain(q).includes(plain(ap.title))) continue;
-      // The scope covers the whole plan. Its title is the same for every plan, so a dialog cannot show which plan is meant.
-      if (['scope', 'design'].includes(ap.kind)) { told.push(`not ${id}: ${ap.kind === 'scope' ? 'the scope' : 'a design'} is approved only by typing "approve ${id}"`); continue; } const value = [v].flat().join(', ');
+      // An agent puts the dialog together. The scope's title is the same for every plan, and a design, a deployment, a
+      // weaker policy or an accepted security risk needs the user's own words, so none of them is answered in a dialog.
+      if (typedOnly(ap.kind)) { told.push(`not ${id}: ${TYPED_ONLY[ap.kind]} is approved only by typing "approve ${id}"`); continue; } const value = [v].flat().join(', ');
       const yes = /^\s*approved?\b/i.test(value); const no = /^\s*(reject|decline)d?\b/i.test(value); if (!yes && !no) continue;
       if (yes && unclear(ap, value.replace(/^\s*approved?[\s:,-]*/i, '').replace(/^\((?:recommended)\)$/i, ''))) continue;
       ctx.store.transact((d, emit) => { const r = resolveApproval(ctx, d, emit, id, yes ? 'approved' : 'rejected', { source: 'user-question', session: ctx.session, text: `${q} → ${value}`, note: value.replace(/^\s*(approve|reject|decline)d?[\s:,-]*/i, '') }); if (r.changed) told.push(`${id} ${r.approval.status}`); });

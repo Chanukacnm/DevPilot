@@ -1,8 +1,8 @@
-// A small JSON Schema subset: type, enum, const, pattern, minimum, maximum, minLength, maxLength, minItems, properties,
+// A small JSON Schema subset: type, enum, const, pattern, minimum, maximum, minLength, maxLength, minItems, maxItems, uniqueItems, properties,
 // required, additionalProperties, items. It covers the files in schemas/ and avoids a runtime dependency.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { clone, readJson } from './util.mjs';
+import { canonical, clone, readJson } from './util.mjs';
 
 const DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'schemas');
 const cache = new Map();
@@ -33,6 +33,8 @@ export function validate(schema, value, at = '') {
   }
   if (t === 'array') {
     if (schema.minItems && value.length < schema.minItems) errors.push(`${where}: needs at least ${schema.minItems} item(s)`);
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) errors.push(`${where}: has more than ${schema.maxItems} item(s)`);
+    if (schema.uniqueItems === true) { const seen = new Set(); const twice = new Set(); for (const v of value) { const k = canonical(v); if (seen.has(k)) twice.add(k); seen.add(k); } if (twice.size) errors.push(`${where}: has duplicate items (${[...twice].slice(0, 3).join(', ')})`); }
     if (schema.items) value.forEach((v, i) => errors.push(...validate(schema.items, v, `${at}[${i}]`)));
   }
   if (t === 'object') {

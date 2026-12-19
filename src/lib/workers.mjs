@@ -21,6 +21,7 @@ import { renewLease } from './context.mjs';
 import { inspectCapability, matchCapabilities, recordProcedures, recordUse, requestCapability } from './capabilities.mjs';
 import { refsOf } from './artifacts.mjs';
 import { visualProblems } from './testing.mjs';
+import { contractProblems } from './contract.mjs';
 
 const RESERVED_MINUTES = 10;
 export const ACTIVE = new Set(['reserved', 'running']);
@@ -493,6 +494,8 @@ export function recordTests(ctx, itemId, selection, results) {
     const bad = results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status) && !visual.covers.has(r.unit));
     const problems = [
       ...visual.problems,
+      // Routes the task serves against the approved API contract. Only checked for a supported framework.
+      ...contractProblems(ctx, d, item, selection),
       ...bad.map((r) => ({ key: `test:${r.unit}`, severity: 'high', title: `${r.unit}: ${r.note ?? 'the check fails'}`, expected: 'The check passes', actual: r.note ?? `The check ended with status ${r.status}`, evidence: `${r.evidence}: .devpilot/evidence/${r.evidence}.log`, tests: [r.unit] })),
       ...selection.missing.map((m) => ({ key: `missing:${m}`, severity: 'high', title: `Required test ${m} does not exist`, expected: `${m} exists and passes`, actual: 'No such test was found', evidence: 'Test discovery' })),
       ...(selection.outside?.own ?? []).map((f) => ({ key: `outside:${f}`, severity: 'high', title: `${f} is used by the change but is not part of it`, expected: 'Every new file the change needs is part of its commit', actual: 'It exists only in the working folder, so the commit would not work for anybody else', correction: 'Name it in the files of your result if it belongs to the task, or stop using it', evidence: 'Imports of the changed files' })),

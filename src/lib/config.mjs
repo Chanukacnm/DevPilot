@@ -46,7 +46,13 @@ export function loadConfig(root) {
   return normaliseConfig(raw);
 }
 
+/**
+ * Validates and saves the configuration. A policy section started without its format version, as the first
+ * "devpilot config set policy.<field> <value>" starts it, gets version 1, the only one; it is validated like the rest.
+ */
 export function saveConfig(root, raw) {
+  const p = raw?.policy;
+  if (p && typeof p === 'object' && !Array.isArray(p) && p.version === undefined) raw = { ...raw, policy: { version: 1, ...p } };
   const config = normaliseConfig(raw);
   writeJson(configFile(root), raw);
   return config;
@@ -81,8 +87,10 @@ export function policyFingerprint(c, d = null) {
 // A workflow is a name for a combination of existing settings. It never turns reviews, tests or approvals off: each one
 // only says which settings it needs, and the engine runs as it always does with them.
 
-const valueAt = (o, key) => key.split('.').reduce((x, k) => x?.[k], o);
-const putAt = (o, key, v) => { const parts = key.split('.'); let t = o; for (const p of parts.slice(0, -1)) t = t[p] && typeof t[p] === 'object' ? t[p] : (t[p] = {}); t[parts.at(-1)] = v; };
+/** The value of a dotted setting such as "review.cycles", or undefined. Only objects have settings inside. */
+export const valueAt = (o, key) => key.split('.').reduce((x, k) => (x && typeof x === 'object' ? x[k] : undefined), o);
+/** Sets a dotted setting, making the objects on the way. */
+export const putAt = (o, key, v) => { const parts = key.split('.'); let t = o; for (const p of parts.slice(0, -1)) t = t[p] && typeof t[p] === 'object' ? t[p] : (t[p] = {}); t[parts.at(-1)] = v; };
 const ALL_GATES = ['requirements', 'design', 'architecture'];
 const notAdvisory = { key: 'mode', ok: (v) => v !== 'advisory', value: 'autonomous', text: '"autonomous" or "strict"' };
 const designFirst = { key: 'design.firstEnabled', ok: (v) => v === true, value: true, text: 'on' };

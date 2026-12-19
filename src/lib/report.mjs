@@ -13,6 +13,8 @@ import { clip } from './util.mjs';
 import { hostId, processStart, sameStart } from './context.mjs';
 import { designOverview } from './artifacts.mjs';
 import { requestedModel } from './config.mjs';
+import { phaseProgress, phaseText, readinessRecord, readinessText } from './readiness.mjs';
+import { ciText, ciView } from './ci-failures.mjs';
 
 const pct = (a, b) => (b ? Math.floor((a / b) * 1000) / 10 : 0); // rounded down, so 100 % always means all of it
 const ago = (ctx, iso) => { const m = Math.max(0, Math.round((ctx.now() - Date.parse(iso)) / 60_000)); return m < 1 ? 'now' : m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`; };
@@ -181,6 +183,7 @@ export function overview(ctx, d = ctx.state) {
     delivery: { enabled: !!p.delivery, routes: ctx.config.delivery.routes.map((r) => ({ id: r.id, target: r.target, hold: d.routes[r.id]?.hold?.reason ?? null, error: d.routes[r.id]?.error ?? null, active: d.routes[r.id]?.active ?? null })), prs, queued: tasks.filter((t) => ['committed', 'queued'].includes(t.key)).map((t) => t.id) },
     capabilities: { enabled: ctx.config.capabilities.enabled, list: caps.map(({ id, name, type, version, status, uses, worked, failed, reason, at, versions, saved }) => ({ id, name, type, version, status, uses, worked, failed, reason, at, versions: (versions ?? []).map((v) => ({ version: v.version, status: v.status, hash: v.hash?.slice(0, 10) })), saved: saved ?? null })), patterns: Object.values(d.patterns ?? {}).map(({ id, name, count, capability, status }) => ({ id, name, count, capability, status })) },
     design: designOverview(ctx, d),
+    readiness: readinessRecord(ctx, d, { release: releaseReadiness(ctx, d, p, tests), rows: p.rows }), phases: phaseProgress(ctx, d, { rows: p.rows }), ci: ciView(d),
     metrics: metrics(ctx, d), recent: ctx.store.recent(25).map(({ seq, ts, type, item, summary }) => ({ seq, ts, type, item, summary: summary ?? type })).reverse(), lastProgress: d.meta.lastProgress ?? null, at: new Date(now).toISOString(),
   };
 }
@@ -259,6 +262,15 @@ ${L([...last.values()].map((e) => `${e.unit}: ${e.status.toLowerCase()}${e.count
 ## Still open
 
 ${L([...laterPhases(d), ...openBlockers(d).map((b) => blockerView(ctx, b)).map((b) => `${b.id}${b.stale ? ' (stale)' : ''}: ${b.title}. Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`), ...Object.values(d.findings).filter((f) => f.status === 'ACCEPTED_RISK').map((f) => `${f.id} (${f.item}) left open as accepted risk, approved in ${f.acceptedIn}: ${f.title}`), ...cov.rows.filter((r) => r.state === 'uncovered').map((r) => `${r.id} has no task: ${d.meta.notPlanned?.[r.id] ?? r.text.slice(0, 160)}`), ...p.gatedForProduction.map((x) => `${x} needs approval before it is used in production`), ...work.flatMap((i) => (i.gates ?? []).filter((g) => g.status !== 'cleared' && ['qa'].includes(g.kind)).map((g) => `${i.id}: ${g.title}`))])}
+
+## Deployment readiness
+
+${readinessText(readinessRecord(ctx, d, { release: r, rows: p.rows }))}
+
+${phaseText(phaseProgress(ctx, d, { rows: p.rows }))}
+
+CI failures of pull requests:
+${ciText(ciView(d))}
 
 ## How it ran
 

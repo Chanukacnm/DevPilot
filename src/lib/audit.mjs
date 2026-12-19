@@ -46,7 +46,7 @@ export function verifyText(r) {
 }
 
 // Event types that record a material action. Housekeeping (state.updated, patterns, checkpoints) is left out.
-const MATERIAL = /^(?:requirements|design|approval|plan|task|worker|finding|review|test|commit|pr|delivery|blocker|decision|gate|stage|config|activation|capability|source|team|coordinator|run|project|workspace)\.|^state\.(?:restored|repaired)$/;
+const MATERIAL = /^(?:requirements|design|approval|plan|task|worker|finding|review|test|commit|pr|delivery|blocker|decision|gate|stage|config|activation|capability|source|team|coordinator|run|project|workspace|security|policy)\.|^state\.(?:restored|repaired)$/;
 const SECURITY = /secur|auth|secret|credential|vulnerab|inject|xss|csrf|crypt|permission|tenant|privacy/i;
 const evidenceOf = (e) => (e ? { source: e.source ?? null, session: e.session ?? null, at: e.at ?? null, hash: e.hash ?? null } : null);
 /** Records whose changes are material, the fields whose changes are recorded, and what identifies a record. */

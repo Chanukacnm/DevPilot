@@ -7,6 +7,13 @@ import { isCapability, projectWork } from './spaces.mjs';
 
 const ID = 'A-\\d{1,6}';
 
+/**
+ * What only the user's own typed "approve A-n" answers, never a choice in a dialog. An agent puts a dialog together, so it
+ * cannot show which plan, design, deployment, weaker policy or accepted risk is meant. The hook and the policy use this too.
+ */
+export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance' });
+export const typedOnly = (kind) => Object.hasOwn(TYPED_ONLY, kind);
+
 export function requestApproval(ctx, d, emit, { kind, title, details = [], binding, items = null, decision = null, item = null }) {
   const same = Object.values(d.approvals).find((a) => a.status === 'pending' && a.kind === kind && a.item === item && a.decision === decision && (!['gate', 'plugin'].includes(kind) || a.title === title) && (kind !== 'design' || a.items?.gate === items?.gate));
   if (same && same.binding === binding) return same;
@@ -51,6 +58,9 @@ export function resolveApproval(ctx, d, emit, id, answer, { source, session = nu
   if (!['user-prompt', 'user-question'].includes(source)) fail('NOT_USER_INPUT', 'Only the user can answer an approval request. Type "approve <id>" in the chat.');
   // A design is shown as files, not in a dialog, so a choice in a dialog cannot show what is approved.
   if (a.kind === 'design' && source !== 'user-prompt') fail('NOT_USER_INPUT', `A design is approved only by typing "approve ${a.id}" or "reject ${a.id} <what to change>" in the chat.`);
+  // An agent puts a dialog together. Allowing a deployment needs the user's own words.
+  if (a.kind === 'deployment' && source !== 'user-prompt') fail('NOT_USER_INPUT', `A deployment is authorized only by typing "approve ${a.id}" in the chat.`);
+  if (typedOnly(a.kind) && source !== 'user-prompt') fail('NOT_USER_INPUT', `${TYPED_ONLY[a.kind][0].toUpperCase()}${TYPED_ONLY[a.kind].slice(1)} is approved only by typing "approve ${a.id}" in the chat.`);
   a.status = answer;
   a.closedAt = nowIso(ctx.now());
   a.note = clip(note, 1000); a.evidence = { source, session, text: clip(text, 300), hash: sha256(text) };

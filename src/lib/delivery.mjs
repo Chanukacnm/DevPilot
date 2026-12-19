@@ -18,6 +18,8 @@ import { findSecrets } from './util.mjs';
 import { scanText } from './identity.mjs';
 import { linkShared, unlinkShared } from './workspace.mjs';
 import { registerForeign } from './commit.mjs';
+import { acceptedRisks, deliveryGate } from './security.mjs';
+import { ciHeld, closeCiFailures, followChecks } from './ci-failures.mjs';
 
 export const deliveryEnabled = (ctx, d) => ctx.config.mode !== 'advisory' && ctx.config.delivery.authorized && ctx.config.delivery.provider !== 'none' && ctx.config.delivery.routes.length > 0 && scopeApproval(ctx, d).current.length > 0;
 const DELIVERABLE = new Set(['verified', 'accepted']);
@@ -28,8 +30,9 @@ const on = (c, route) => c.routes?.[route]?.status ?? 'waiting';
 /** A route whose source is another route's target passes merged work on. It never pushes. */
 const upstreamOf = (ctx, r) => (r.source ? ctx.config.delivery.routes.filter((x) => x.id !== r.id && x.target === r.source) : []);
 function queueOf(ctx, d, r) {
-  const up = upstreamOf(ctx, r);
-  return commitsInOrder(d).filter((c) => DELIVERABLE.has(c.status) && on(c, r.id) === 'waiting' && (!up.length || up.some((u) => on(c, u.id) === 'merged')));
+  const up = upstreamOf(ctx, r); const held = ciHeld(d);
+  // A change that a failing required CI check names waits; the other changes go on.
+  return commitsInOrder(d).filter((c) => DELIVERABLE.has(c.status) && on(c, r.id) === 'waiting' && !held.has(c.item) && (!up.length || up.some((u) => on(c, u.id) === 'merged')));
 }
 
 /** Which route has something to do. ignoreTime also counts work that is waiting for its next attempt or check. */
@@ -109,7 +112,10 @@ function describe(ctx, d, commits, checks) {
   const body = [`## What changes\n\n${items.map((i) => `- **${i.id}** ${i.title}${i.objective ? `. ${clip(i.objective, 200)}` : ''}`).join('\n') || '- See the commits'}`,
     other.length ? `## Included at your request\n\n${other.map((c) => `- ${c.sha.slice(0, 10)} ${c.subject}. Not reviewed by DevPilot`).join('\n')}` : '',
     `## Checks\n\n- Each task passed ${ctx.config.review.cycles === 1 ? 'one independent review' : `up to ${Math.max(0, ...items.map((i) => i.cycle))} independent review cycles`}, and all blocking findings are fixed\n- Combined result: ${checks ? `${checks.results.length} checks pass (${checks.executed} run for this pull request, ${checks.reused} with a result that is still valid)` : 'no checks are configured'}`,
-    items.some((i) => i.activation === 'gated') ? `## Before production\n\n${items.filter((i) => i.activation === 'gated').map((i) => `- ${i.id} needs approval before it is used in production`).join('\n')}` : ''].filter(Boolean).join('\n\n');
+    items.some((i) => i.activation === 'gated') ? `## Before production\n\n${items.filter((i) => i.activation === 'gated').map((i) => `- ${i.id} needs approval before it is used in production`).join('\n')}` : '',
+    // Risks the user accepted are named, so the reviewers of the pull request see them too. The gate may have applied an
+    // acceptance after `d` was read, so the saved state is read again.
+    ...[acceptedRisks(ctx.state, ctx.now())].map((risks) => (risks.length ? `## Accepted security risks\n\n${risks.map((r) => `- ${r.id} [${r.severity}] ${clip(r.title, 160)}. Accepted by the user in ${r.approval} until ${r.until.slice(0, 10)}: ${clip(r.reason, 200)}`).join('\n')}` : ''))].filter(Boolean).join('\n\n');
   return { title: clip(title, 200), body };
 }
 
@@ -216,7 +222,12 @@ async function open(ctx, provider, route) {
   const d = ctx.state; const s = d.routes[route.id] ?? {};
   // An earlier run may have stopped between saving its intention and creating the pull request.
   const unfinished = Object.values(d.prs).find((p) => p.route === route.id && p.state === 'creating');
-  if (unfinished) { if (unfinished.pushes) push(ctx, unfinished.head, unfinished.branch); const pr = await ensurePr(ctx, provider, unfinished); record(ctx, unfinished.key, pr); return { changed: true, what: `pull request ${pr.url || pr.id}` }; }
+  if (unfinished) {
+    // The security policy may have changed since the intention was saved, so the resumed delivery passes the same gate.
+    if (!deliveryGate(ctx, route).ok) return { changed: false, what: 'held by the security policy' };
+    if (unfinished.pushes) push(ctx, unfinished.head, unfinished.branch);
+    const pr = await ensurePr(ctx, provider, unfinished); record(ctx, unfinished.key, pr); return { changed: true, what: `pull request ${pr.url || pr.id}` };
+  }
   if (route.waitsFor.some((w) => d.routes[w]?.active)) return { changed: false, what: 'waiting for another route' };
   const queue = queueOf(ctx, d, route); if (!queue.length) return { changed: false, what: 'nothing to deliver' };
   if (!ctx.git.validBranch(route.target)) fail('BAD_BRANCH', `"${route.target}" is not a usable branch name.`);
@@ -230,6 +241,8 @@ async function open(ctx, provider, route) {
   if (plan.present.length) delivered(ctx, route, plan.present, 'already in the target branch');
   if (plan.held.some((h) => h.conflict)) ctx.store.transact((x, emit) => { for (const h of plan.held.filter((y) => y.conflict)) { const b = addBlocker(ctx, x, emit, { item: x.commits[h.sha].item, kind: 'technical', title: `${x.commits[h.sha].item ?? h.sha.slice(0, 10)} is not delivered yet: ${h.why}`, source: 'delivery', recommended: `Bring the newest ${route.target} into the working branch, then run: devpilot delivery retry ${route.id}` }); b.route = route.id; } });
   if (!plan.taken.length) { ctx.store.transact((x) => { routeState(x, route.id).stuck = plan.held.length ? queueMark(queueOf(ctx, x, route)) : null; }); return { changed: plan.present.length > 0, what: plan.held.length ? 'the waiting commits cannot be delivered yet' : 'already delivered' }; }
+  // The security policy: unresolved findings, required scans and policy violations hold delivery (see security.mjs).
+  if (!deliveryGate(ctx, route).ok) return { changed: false, what: 'held by the security policy' };
   // Safety checks on exactly what leaves this machine.
   if (!relay) safeToPush(ctx, target, plan);
   const tree = ctx.git.tree(plan.tip);
@@ -286,7 +299,9 @@ async function follow(ctx, provider, route, key) {
     if (pr.headSha && pr.headSha !== rec.head && pr.headSha !== rec.amending?.tip && rec.pushes) notes.push(['source', 'Someone pushed to the branch of the open pull request. DevPilot leaves it as it is and checks the content again after the merge']);
     if (pr.review === 'changes_requested') notes.push(['changes', 'A reviewer asked for changes. Add a task for them. When it is verified, run: devpilot delivery amend ' + key]);
     if (pr.mergeable === false) notes.push(['conflict', `The pull request conflicts with ${route.target}. A person has to decide how to combine them`]);
-    if (pr.checks === 'failed') notes.push(['checks', 'A required check of the pull request fails. Read its log, then add a task to correct it']);
+    // Each failed job is classified and followed up in ci-failures.mjs. Only reading: nothing is merged, approved or re-run.
+    const ci = await followChecks(ctx, provider, route, key, pr);
+    if (pr.checks === 'failed' && !ci.read) notes.push(['checks', 'A required check of the pull request fails. Read its log, then add a task to correct it']);
     if (notes.length) ctx.store.transact((d, emit) => { const r = d.prs[key]; for (const [k, text] of notes) if (!r.notified?.[k]) { (r.notified ??= {})[k] = nowIso(ctx.now()); const b = addBlocker(ctx, d, emit, { kind: 'external', title: `${rec.title}: ${text}`, source: 'delivery', evidence: pr.url, recommended: text }); b.route = route.id; b.pr = key; } });
     const amend = ctx.state.prs[key].amend; if (amend?.length) { await amendNow(ctx, key, amend); return { changed: true, what: 'the pull request was extended as approved' }; }
     return { changed, what: `review ${pr.review}, checks ${pr.checks}` };
@@ -296,6 +311,8 @@ async function follow(ctx, provider, route, key) {
       ctx.assertCoordinator(d); const r = d.prs[key]; Object.assign(r, { state: 'closed', review: pr.review, closedAt: nowIso(ctx.now()) }); const s = routeState(d, route.id); s.active = null;
       for (const c of r.commits) if (d.commits[c]) d.commits[c].routes[route.id].status = 'returned';
       for (const c of r.commits) { const it = d.items[d.commits[c]?.item]; if (it?.delivery === 'pr_open') move(it, 'delivery', 'held', 'the pull request was closed without a merge', ctx.now()); }
+      // Its CI failures end with it, unfixed: their holds and blockers are released, and the reason is recorded.
+      closeCiFailures(ctx, d, emit, key, 'the pull request was closed without a merge');
       if (emit('pr.closed', { key: `closed:${key}`, summary: `Pull request ${pr.id} was closed without a merge. Its commits were not delivered` })) { const b = addBlocker(ctx, d, emit, { kind: 'external', title: `Pull request ${pr.url || pr.id} was closed without a merge`, source: 'delivery', options: ['Send the same commits again', 'Leave them out'], recommended: `Find out why it was closed. To send the commits again: devpilot delivery retry ${route.id}` }); b.route = route.id; }
     });
     return { changed: true, what: 'closed without a merge' };
@@ -316,6 +333,7 @@ export function finishMerge(ctx, route, key, pr = {}, tip = null) {
   ctx.store.transact((d, emit) => {
     ctx.assertCoordinator(d); const r = d.prs[key]; Object.assign(r, { state: 'merged', review: pr.review ?? r.review, mergedAt: pr.mergedAt ?? r.mergedAt ?? nowIso(ctx.now()), mergeCommit: pr.mergeCommit ?? r.mergeCommit, confirmedIn: tip }); const s = routeState(d, route.id); Object.assign(s, { active: null, stuck: null, failedTree: null, nextTry: null, hold: null });
     for (const b of openBlockers(d)) if (b.source === 'delivery' && b.pr === key) Object.assign(b, { status: 'resolved', resolution: 'The pull request was merged', closedAt: nowIso(ctx.now()) });
+    closeCiFailures(ctx, d, emit, key, 'the pull request was merged before this job passed');
     emit('pr.merged', { key: `merged:${key}`, summary: `Pull request ${r.id} was merged into ${route.target}` });
   });
   delivered(ctx, route, rec.commits, `merged in ${rec.url || rec.id}`);
@@ -343,6 +361,8 @@ export async function amendNow(ctx, key, items) {
   const plan = compose(ctx, d, add, rec.head, rec.route); if (!plan.taken.length) stop('NOTHING_TO_ADD', 'Those tasks have no commit that can be added.');
   if (plan.held.length) stop('CONFLICT', `Cannot extend the pull request: ${plan.held[0].why}.`);
   try { safeToPush(ctx, rec.head, plan); } catch (e) { stop(e.code, e.message); }
+  const gate = deliveryGate(ctx, ctx.config.delivery.routes.find((r) => r.id === rec.route) ?? { id: rec.route, target: rec.target });
+  if (!gate.ok) stop('SECURITY_POLICY', `The pull request was not extended, because the security policy holds delivery: ${gate.reasons.slice(0, 3).map((r) => r.text).join('; ')}. See: devpilot security`);
   const checks = ctx.config.tests.units.length || ctx.config.tests.discover.length ? await checkCombined(ctx, { base: rec.base, head: plan.tip }) : null;
   if (checks?.failed.length) stop('CHECKS_FAILED', `The pull request was not extended, because these checks fail with the added tasks: ${checks.failed.map((f) => f.unit).slice(0, 5).join(', ')}. Correct them, then ask again.`);
   ctx.store.transact((x) => { x.prs[key].amending = { tip: plan.tip, taken: plan.taken }; });
