@@ -2,7 +2,18 @@
 
 ## Unreleased
 
+### Added (experimental: covered by unit and command-line tests, with hosts faked; not yet seen in a real session)
+
+- **Knowledge model** (`devpilot knowledge`, `devpilot knowledge refresh`): facts about the project, each with the files it came from and their SHA-256. A fact whose files changed is shown as stale. See `docs/dependency-graph.md`.
+- **Dependency graph and impact:** links between requirements, designs, plan tasks, files and tests, taken from the IDs written in documents and plans; shown in the dashboard.
+- **Policies** (`docs/policies.md`): an organization policy file, which DevPilot only reads, and a project policy section. A project setting weaker than the organization policy is refused. Changing the policy and accepting a security risk count only when typed.
+- **Security gate:** dependency, licence and secret scans checked against the policy before delivery, also when a delivery is resumed.
+- **CI/CD** (`devpilot ci generate`, `docs/ci-cd-and-readiness.md`): GitHub Actions and Azure Pipelines files with read-only permissions and no deployment step. An existing pipeline is never changed. A generated pipeline is a proposal until the project's own CI has run it. CI failures of a delivered pull request become blockers.
+- **Deployment readiness** (`devpilot readiness`, `devpilot contract`): a report of approvals, tests, CI results and open blockers, and a check of API routes against the approved contract. DevPilot never deploys; a deployment is authorized only by a typed approval.
+
 ### Fixed
+
+- Reading a JSON settings file with comments took seconds when the file had many blank lines; it now takes time in proportion to the file.
 
 - **Node.js 20:** the tests of every generated skill or agent failed in the sandbox, so no capability could become active. Node replaces `process.chdir` when `node:test` loads, and the sandbox guard had already closed it. The guard now loads that module first; `chdir` stays refused.
 - **CI:** the release workflow checks also pass on Windows checkouts with CRLF line ends; text files are checked out with LF on every system (`.gitattributes`).

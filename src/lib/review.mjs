@@ -21,6 +21,7 @@ import { approvalCheck, earlyExitApproved, requestApproval } from './approvals.m
 import { currentTree } from './workspace.mjs';
 import { latestResult, taskSelection } from './testing.mjs';
 import { VISUAL_CATEGORY } from './visual.mjs';
+import { relatedWork } from './graph.mjs';
 
 /** The five review responsibilities. Cycle n carries Rn when five or more cycles are configured. */
 export const RESPONSIBILITIES = {
@@ -159,10 +160,11 @@ export function reviewScope(ctx, d, item) {
   if (!last) return { cycle, mode: 'full', from: item.base, to: snap.commit, files: snap.files, pending, focus: null, ...lens };
   const prev = d.snapshots[last.snapshot];
   if (prev.tree === snap.tree) return { cycle, mode: 'confirm', from: prev.commit, to: snap.commit, files: [], pending, focus: r.lens, ...lens };
-  if (prev.base !== snap.base) return { cycle, mode: 'expanded', from: snap.base, to: snap.commit, files: snap.files, pending, sensitive: [], moved: true, focus: final, ...lens };
+  // related: other tasks the dependency graph says the change may affect. It adds to the scope and never replaces files.
+  if (prev.base !== snap.base) return { cycle, mode: 'expanded', from: snap.base, to: snap.commit, files: snap.files, pending, sensitive: [], moved: true, focus: final, ...lens, related: relatedWork(ctx, d, item, snap.files ?? []) };
   const files = ctx.git.changedBetween(prev.commit, snap.commit);
   const sensitive = sensitiveFiles(ctx, files);
-  return { cycle, mode: sensitive.length || item.risk === 'high' ? 'expanded' : 'delta', from: prev.commit, to: snap.commit, files, pending, sensitive, focus: final, ...lens, securitySensitive: securitySensitive || sensitive.length > 0 };
+  return { cycle, mode: sensitive.length || item.risk === 'high' ? 'expanded' : 'delta', from: prev.commit, to: snap.commit, files, pending, sensitive, focus: final, ...lens, securitySensitive: securitySensitive || sensitive.length > 0, related: relatedWork(ctx, d, item, files) };
 }
 
 /** Record a finished review. Incomplete or inconsistent results are refused, so the cycle has to be done properly. */

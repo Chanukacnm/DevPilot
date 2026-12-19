@@ -576,7 +576,7 @@ It listens only on this computer and has no controls. More: [dashboard](docs/das
 
 | Area | How it is handled |
 |---|---|
-| Approvals | Count only when you type them, or choose them in a dialog that shows the request. Bound to the exact scope shown. Agents cannot approve |
+| Approvals | Count only when you type them, or choose them in a dialog that shows the request. The scope, designs, deployments, weaker policies and accepted security risks count only when typed. Bound to the exact scope shown. Agents cannot approve |
 | Independent evidence | Changes are measured with Git, checks are run by the engine, and a review counts only when Claude Code reports that a separate agent finished |
 | Your repository | No force push, history rewrite, reset, stash or branch deletion. Uncommitted changes of yours are never included or removed |
 | Secrets | Every added line is checked before each commit and push; secrets are hidden in output and on the dashboard. Credentials come from the environment and are never stored. Detection knows common formats only |

@@ -51,6 +51,19 @@ test('an interruption between push and pull request is completed, not repeated',
   later(); await drive(ctx); assert.equal(people.list().length, 1); assert.equal(prs(ctx).length, 1); assert.equal(branches(), n);
 });
 
+test('an interrupted delivery that is completed later passes the security gate first', async (t) => {
+  const { ctx, people, host, later } = setup(t); start(ctx, [task('T1')]);
+  const down = { ...host, async findPullRequests() { throw Object.assign(new Error('no network'), { name: 'DevPilotError', code: 'PROVIDER', kind: 'network' }); } };
+  await drive(ctx, {}, { provider: down }); assert.equal(prs(ctx)[0].state, 'creating');
+  // A critical finding is recorded before the delivery is resumed. Critical findings always hold delivery.
+  ctx.store.transact((d) => { d.security['SEC-test'] = { id: 'SEC-test', kind: 'dependency', tool: 'test', severity: 'critical', status: 'open', title: 'A known critical vulnerability', remediation: 'Update the package', history: [] }; });
+  later(); await drive(ctx);
+  assert.equal(people.list().length, 0, 'no pull request is created while the security policy holds delivery'); assert.equal(prs(ctx)[0].state, 'creating');
+  const held = Object.values(ctx.state.blockers).find((b) => b.status === 'open' && b.securityGate); assert.ok(held, JSON.stringify(Object.values(ctx.state.blockers).map((b) => b.title))); assert.match(held.evidence, /SEC-test/);
+  ctx.store.transact((d) => { d.security['SEC-test'].status = 'fixed'; }); later(); await drive(ctx);
+  assert.equal(people.list().length, 1, 'completed once the policy is met'); assert.equal(prs(ctx)[0].state, 'open'); assert.equal(ctx.state.blockers[held.id].status, 'resolved');
+});
+
 test('repeated failures stop with a clear blocker after a limited number of attempts', async (t) => {
   const { ctx, host, later } = setup(t, { delivery: { retries: 2 } }); start(ctx, [task('T1')]); let n = 0; const down = { ...host, async findPullRequests() { n++; throw Object.assign(new Error('service unavailable'), { name: 'DevPilotError', code: 'PROVIDER', kind: 'server' }); } };
   await drive(ctx, {}, { provider: down }); for (let i = 0; i < 6; i++) { later(); await deliverOnce(ctx, { provider: down }); } assert.equal(n, 3); assert.ok(ctx.state.routes.main.hold);

@@ -60,6 +60,62 @@ const capabilityRequest = obj({
   kind: { type: 'string', enum: ['skill', 'agent', 'script', 'improvement'] }, name: text(80), purpose: text(1000), reason: text(1500), target: text(80), expectedUses: { type: 'array', items: text(200), description: 'Task IDs or situations where it will be used' }, technologies: { type: 'array', items: text(60) }, steps: { type: 'array', items: text(500) },
 }, { required: ['kind', 'name', 'purpose', 'reason'] });
 
+// A policy: the organization's file (DEVPILOT_ORG_POLICY) and the project's "policy" section have this form. Nothing has
+// a default, because a value that is not set must never weaken anything. The stricter of two values always applies.
+const policySet = (values, description) => ({ type: 'array', items: { type: 'string', enum: values }, uniqueItems: true, maxItems: values.length, ...note(description) });
+const policyFlag = (description) => ({ type: 'boolean', ...note(description) });
+const policyCount = (minimum, maximum, description) => ({ type: 'integer', minimum, maximum, ...note(description) });
+const policyIds = (description) => ({ type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9.+-]{0,79}$' }, uniqueItems: true, maxItems: 200, ...note(description) });
+const policyDef = obj({
+  version: { type: 'integer', const: 1, description: 'Version of the policy format. Required' },
+  revision: { type: 'string', minLength: 1, maxLength: 80, description: 'Your own label for this version of the policy, shown with every check' },
+  review: obj({
+    minCycles: policyCount(1, 10, 'review.cycles must be at least this'),
+    blocking: policySet(['critical', 'high', 'medium', 'low'], 'Severities that review.blocking must include'),
+    requireRuntimeEvidence: policyFlag('true: review.requireRuntimeEvidence must be on'),
+    allowEarlyExit: policyFlag('false: review.earlyExit must be off'),
+  }),
+  tests: obj({
+    required: policyFlag('true: at least one check must be configured (tests.units or tests.discover)'),
+    deliveryScope: { type: 'string', enum: ['affected', 'all'], description: 'all: tests.deliveryScope must be all' },
+    lint: policyFlag('true: a check of kind lint must be configured'),
+    types: policyFlag('true: a check of kind types must be configured'),
+  }),
+  security: obj({
+    scans: policySet(['dependencies', 'licences', 'secrets'], 'Scans that must be recorded, complete and up to date before delivery'),
+    maxAllowedSeverity: { type: 'string', enum: ['high', 'medium', 'low', 'none'], description: 'Unresolved findings above this severity block delivery. Critical findings, denied licences and secrets always block. medium when not set' },
+    allowRiskAcceptance: policyFlag('false: the user cannot accept the risk of a security finding'),
+    maxAcceptanceDays: policyCount(1, 365, 'The longest time an accepted risk counts before it blocks again. 90 when not set'),
+    licenses: obj({ deny: policyIds('Licence IDs that are added to security.licenses.deny'), review: policyIds('Licence IDs that are added to security.licenses.review') }),
+  }),
+  branches: obj({
+    noDirectPush: policyFlag('DevPilot never pushes to a target branch. true reinforces it; false is reported'),
+    noSelfApproval: policyFlag('DevPilot never approves its own pull requests. true reinforces it; false is reported'),
+    noAutoMerge: policyFlag('DevPilot never merges or completes pull requests. true reinforces it; false is reported'),
+  }),
+  commits: obj({ requireUserApproval: policyFlag('true: commits.auto must be off, so the user approves each commit') }),
+  approvals: obj({
+    everyTask: policyFlag('true: mode must be strict, so each task needs its own approval'),
+    highRiskSecurityApproval: policyFlag('true: the enterprise workflow, which gives each high-risk task a security approval gate'),
+    designGates: policySet(['requirements', 'design', 'architecture'], 'Design gates that must be on: design.firstEnabled and design.gates'),
+  }),
+  agents: obj({
+    maxWorkers: policyCount(1, 200, 'concurrency.maxWorkers must not be higher'),
+    maxReviewers: policyCount(1, 200, 'concurrency.reviewers must not be higher'),
+    modes: policySet(['advisory', 'autonomous', 'strict'], 'The modes the project may use'),
+    generatedCapabilities: policyFlag('false: capabilities.enabled must be off, so no skills, agents or scripts are generated'),
+  }),
+  delivery: obj({
+    allowed: policyFlag('false: delivery.authorized must be off'),
+    draft: policyFlag('true: pull requests are created as drafts (delivery.draft)'),
+    maxCommitsPerPr: policyCount(1, 200, 'delivery.maxCommitsPerPr must not be higher'),
+  }),
+  data: obj({
+    classification: { type: 'string', enum: ['public', 'internal', 'confidential', 'restricted'], description: 'confidential or restricted also requires the secrets scan' },
+    teamSharing: policyFlag('false: team.enabled must be off, so no task data is shared through a Git branch'),
+  }),
+}, { required: ['version'] });
+
 const schemas = {
   config: {
     title: 'DevPilot project configuration',
@@ -164,6 +220,17 @@ const schemas = {
         }),
       }),
       audit: obj({ retentionDays: int(0, 0, 36500, 'How many days back "devpilot audit export" goes. 0 exports everything. The journal itself is never shortened') }),
+      readiness: obj({
+        deployedCommand: list([], { type: 'string', minLength: 1 }, 'Command that reports what is deployed. "deployed" is recorded only when it exits 0 and its output names the merged commit (DEVPILOT_EXPECTED_COMMIT). Without it, "deployed" is never recorded'),
+        verifyCommand: list([], { type: 'string', minLength: 1 }, 'Command that checks the deployed system, such as smoke tests. "deployment verified" is recorded only when it passes after a recorded deployment of the same commit'),
+        timeoutSeconds: int(600, 1, 7200, 'Time limit for each of the two commands'),
+      }),
+      retention: obj({ visualRuns: int(20, 1, 10000, 'Visual check runs kept for each task in .devpilot/artifacts/visual-tests. Older runs are deleted; expected images, runs that a finding or the latest result names, and artifact files are always kept') }),
+      ci: obj({
+        infraRechecks: int(3, 0, 20, 'How many times a CI job that failed for an infrastructure reason is read again before it becomes a blocker. A permanent failure, or one that comes back on a later commit, is escalated at once'),
+        recheckMinutes: int(10, 1, 1440, 'Minutes between two re-checks of an infrastructure failure'),
+      }),
+      policy: { ...policyDef, description: 'The project policy. It can make the organization policy stricter, never weaker. See docs/policies.md' },
     }),
   },
   profile: {
@@ -261,6 +328,7 @@ const schemas = {
     }, { required: ['ticket', 'status', 'summary'] }),
   },
 };
+schemas.policy = { title: 'DevPilot policy: the organization policy file, and the "policy" section of the project configuration', ...policyDef };
 
 const short = text(1500);
 schemas['stage-result'] = {
@@ -308,6 +376,26 @@ schemas.models = {
     valueObjects: { type: 'array' },
     invariants: { type: 'array' },
   }, { required: ['entities', 'dtos'] }),
+};
+
+// The knowledge model in .devpilot/knowledge/model.json (src/lib/knowledge.mjs). A model that does not match is not used.
+// Each path is listed once, with its hash and (for a file unchanged for a while) its size and time; facts name entries by position.
+const evidence = obj({ path: text(700), sha256: { type: 'string', pattern: '^(?:[0-9a-f]{64}|missing|outside)$' }, stamp: { type: 'string', maxLength: 60, description: 'Modification time and size when hashed. A file that still has both is not hashed again' } }, { required: ['path', 'sha256'] });
+schemas.knowledge = {
+  title: 'DevPilot project knowledge model',
+  ...obj({
+    schema: { type: 'integer', const: 1 },
+    version: { type: 'integer', minimum: 0, description: 'Raised each time a fact is added, removed or changed' },
+    builtAt: { type: ['string', 'null'], maxLength: 40 },
+    extractors: { type: 'object', additionalProperties: obj({ key: { type: 'string', maxLength: 64 }, ranAt: text(40), facts: { type: 'integer', minimum: 0 }, error: { type: 'string', maxLength: 300 } }, { required: ['key', 'ranAt', 'facts'] }) },
+    evidence: { type: 'array', items: evidence, description: 'Every file or state record that a fact names, with its SHA-256 at that time' },
+    facts: { type: 'object', additionalProperties: obj({
+      id: text(800), kind: { type: 'string', enum: ['structure', 'stack', 'conventions', 'architecture', 'modules', 'components', 'models', 'schemas', 'contracts', 'tests', 'builds', 'decisions'] }, owner: text(40), subject: text(700),
+      value: { description: 'What was found. Its form depends on the kind' },
+      evidence: { type: 'array', items: { type: 'integer', minimum: 0 }, description: 'What the fact was derived from: positions in the evidence list. A test fact whose closure is "<evidence>" reads the files after its first two entries' },
+      since: { type: 'integer', minimum: 1, description: 'The model version in which this value first appeared' }, derivedAt: text(40),
+    }, { required: ['id', 'kind', 'owner', 'subject', 'value', 'evidence', 'since', 'derivedAt'] }) },
+  }, { required: ['schema', 'version', 'builtAt', 'extractors', 'evidence', 'facts'] }),
 };
 
 const check = process.argv.includes('--check');

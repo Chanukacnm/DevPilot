@@ -1,0 +1,281 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DevPilot policy: the organization policy file, and the \"policy\" section of the project configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Version of the policy format. Required"
+    },
+    "revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "description": "Your own label for this version of the policy, shown with every check"
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "minCycles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "description": "review.cycles must be at least this"
+        },
+        "blocking": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "uniqueItems": true,
+          "maxItems": 4,
+          "description": "Severities that review.blocking must include"
+        },
+        "requireRuntimeEvidence": {
+          "type": "boolean",
+          "description": "true: review.requireRuntimeEvidence must be on"
+        },
+        "allowEarlyExit": {
+          "type": "boolean",
+          "description": "false: review.earlyExit must be off"
+        }
+      }
+    },
+    "tests": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": {
+          "type": "boolean",
+          "description": "true: at least one check must be configured (tests.units or tests.discover)"
+        },
+        "deliveryScope": {
+          "type": "string",
+          "enum": [
+            "affected",
+            "all"
+          ],
+          "description": "all: tests.deliveryScope must be all"
+        },
+        "lint": {
+          "type": "boolean",
+          "description": "true: a check of kind lint must be configured"
+        },
+        "types": {
+          "type": "boolean",
+          "description": "true: a check of kind types must be configured"
+        }
+      }
+    },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "scans": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "dependencies",
+              "licences",
+              "secrets"
+            ]
+          },
+          "uniqueItems": true,
+          "maxItems": 3,
+          "description": "Scans that must be recorded, complete and up to date before delivery"
+        },
+        "maxAllowedSeverity": {
+          "type": "string",
+          "enum": [
+            "high",
+            "medium",
+            "low",
+            "none"
+          ],
+          "description": "Unresolved findings above this severity block delivery. Critical findings, denied licences and secrets always block. medium when not set"
+        },
+        "allowRiskAcceptance": {
+          "type": "boolean",
+          "description": "false: the user cannot accept the risk of a security finding"
+        },
+        "maxAcceptanceDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 365,
+          "description": "The longest time an accepted risk counts before it blocks again. 90 when not set"
+        },
+        "licenses": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "deny": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]{0,79}$"
+              },
+              "uniqueItems": true,
+              "maxItems": 200,
+              "description": "Licence IDs that are added to security.licenses.deny"
+            },
+            "review": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]{0,79}$"
+              },
+              "uniqueItems": true,
+              "maxItems": 200,
+              "description": "Licence IDs that are added to security.licenses.review"
+            }
+          }
+        }
+      }
+    },
+    "branches": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "noDirectPush": {
+          "type": "boolean",
+          "description": "DevPilot never pushes to a target branch. true reinforces it; false is reported"
+        },
+        "noSelfApproval": {
+          "type": "boolean",
+          "description": "DevPilot never approves its own pull requests. true reinforces it; false is reported"
+        },
+        "noAutoMerge": {
+          "type": "boolean",
+          "description": "DevPilot never merges or completes pull requests. true reinforces it; false is reported"
+        }
+      }
+    },
+    "commits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requireUserApproval": {
+          "type": "boolean",
+          "description": "true: commits.auto must be off, so the user approves each commit"
+        }
+      }
+    },
+    "approvals": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "everyTask": {
+          "type": "boolean",
+          "description": "true: mode must be strict, so each task needs its own approval"
+        },
+        "highRiskSecurityApproval": {
+          "type": "boolean",
+          "description": "true: the enterprise workflow, which gives each high-risk task a security approval gate"
+        },
+        "designGates": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "requirements",
+              "design",
+              "architecture"
+            ]
+          },
+          "uniqueItems": true,
+          "maxItems": 3,
+          "description": "Design gates that must be on: design.firstEnabled and design.gates"
+        }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxWorkers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "description": "concurrency.maxWorkers must not be higher"
+        },
+        "maxReviewers": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "description": "concurrency.reviewers must not be higher"
+        },
+        "modes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "advisory",
+              "autonomous",
+              "strict"
+            ]
+          },
+          "uniqueItems": true,
+          "maxItems": 3,
+          "description": "The modes the project may use"
+        },
+        "generatedCapabilities": {
+          "type": "boolean",
+          "description": "false: capabilities.enabled must be off, so no skills, agents or scripts are generated"
+        }
+      }
+    },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowed": {
+          "type": "boolean",
+          "description": "false: delivery.authorized must be off"
+        },
+        "draft": {
+          "type": "boolean",
+          "description": "true: pull requests are created as drafts (delivery.draft)"
+        },
+        "maxCommitsPerPr": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "description": "delivery.maxCommitsPerPr must not be higher"
+        }
+      }
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "classification": {
+          "type": "string",
+          "enum": [
+            "public",
+            "internal",
+            "confidential",
+            "restricted"
+          ],
+          "description": "confidential or restricted also requires the secrets scan"
+        },
+        "teamSharing": {
+          "type": "boolean",
+          "description": "false: team.enabled must be off, so no task data is shared through a Git branch"
+        }
+      }
+    }
+  },
+  "required": [
+    "version"
+  ]
+}

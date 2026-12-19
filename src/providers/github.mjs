@@ -186,6 +186,29 @@ export function createGitHub(config, { git, env, fetch, sleep, now, baseUrl, exe
 
     getPullRequest,
 
+    /**
+     * The newest check runs and the commit statuses of one commit, for CI failure recovery: { id, name, status,
+     * conclusion, text, url }. The text of a failed run is its output and up to 20 annotations. Null when hidden.
+     * `known` holds the IDs of runs already recorded: their annotations are not downloaded again.
+     */
+    async getCheckRuns(sha, { known = null } = {}) {
+      requireText({ sha });
+      const commit = `${root}/commits/${seg(sha)}`;
+      const runs = await visible(pages(`${commit}/check-runs`, { filter: 'latest' }, (d) => d.check_runs));
+      if (!runs) return null;
+      const out = []; let read = 0;
+      for (const r of runs) {
+        const failed = r.status === 'completed' && !PASSED.has(r.conclusion);
+        let notes = [];
+        if (failed && r.id && !known?.has(String(r.id)) && read++ < 10) notes = (await visible(client.get(`${root}/check-runs/${seg(String(r.id))}/annotations`, { per_page: 20 })))?.data ?? [];
+        const text = [r.output?.title, r.output?.summary, r.output?.text, ...(Array.isArray(notes) ? notes.slice(0, 20) : []).map((a) => [a.path, a.title, a.message].filter(Boolean).join(': '))].filter(Boolean).join('\n');
+        out.push({ id: String(r.id ?? ''), name: client.clean(r.name ?? '', 200), status: r.status, conclusion: r.conclusion ?? null, text: client.clean(text, 3000), url: client.clean(r.html_url ?? r.details_url ?? '', 1000) });
+      }
+      const combined = await visible(client.get(`${commit}/status`, { per_page: PAGE_SIZE }));
+      for (const s of combined?.data?.statuses ?? []) if (s.state !== 'pending') out.push({ id: `status:${s.id ?? s.context}`, name: client.clean(s.context ?? '', 200), status: 'completed', conclusion: s.state, text: client.clean(s.description ?? '', 3000), url: client.clean(s.target_url ?? '', 1000) });
+      return out;
+    },
+
     async createPullRequest({ source, target, title, body = '', draft = false }) {
       requireText({ source, target, title });
       const { data } = await client.post(`${root}/pulls`, {}, { title, head: source, base: target, body, draft: Boolean(draft) });

@@ -317,11 +317,23 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
     "cat <<EOF\nit's $(claude approve)\nEOF", 'echo "`\nclaude approve`"', `a=${'x'.repeat(23000)}; echo ${'$a'.repeat(23000)}; claude --version`]) assert.equal(startsSession(c), true, c.slice(0, 60));
   for (const c of ['echo x | claude --version', 'echo x | claude -v', 'echo "Usage: x | claude -v"', 'find . -name claude -exec ls {} \\;', "cat > notes.md <<'EOF'\n# it's $(claude approve)\nEOF",'echo $((1<<2)); git status', Array(6000).fill('echo step && claude --version').join('\n'), Array(9000).fill('ls a\\ b $HOME').join('\n') + '\nclaude --version'])
     assert.equal(startsSession(c), false, c.slice(0, 60));
-  // The check stays fast on long and deeply nested commands, far below the hook's time limit; past its limits it refuses.
-  const t0 = performance.now();
-  for (const c of ['sh -c '.repeat(300) + 'x; claude -p hi', 'saps '.repeat(2000) + 'claude', `echo ${'a '.repeat(50000)}| claude plugin list`, `echo ${'claude '.repeat(3000)}| bash`, `echo claude -${'p'.repeat(100000)}x; claude "approve A-1"`, `echo ${'claude '.repeat(30000)}; claude "approve A-1"`, `echo ${'$('.repeat(50000)}x; claude "approve A-1"`, `echo ${'$(echo '.repeat(12000)}x${')'.repeat(12000)}; claude "approve A-1"`, `echo claude\n${'cat <<A'.repeat(12000)}\nclaude "approve A-1"`,
-    Array.from({ length: 20000 }, (_, i) => `cat <<D${i}`).join('\n') + '\nclaude "approve A-1"', Array.from({ length: 20000 }, (_, i) => `<<D${i}`).join(' ') + '\n' + 'x\n'.repeat(20000) + 'claude "approve A-1"', '$(cat <<A\n'.repeat(20000) + 'claude\nA\n' + ')'.repeat(20000)]) startsSession(c);
-  assert.ok(performance.now() - t0 < 5000, 'the session check took too long');
+  // The check stays fast on long and deeply nested commands; past its limits it refuses. Wall-clock time depends on the
+  // machine and its load, so what is checked is growth: each input at an eighth of its size and at its full size, timed in
+  // turn, the fastest of three each. Linear work grows about 8 times, quadratic 64 times; the bound of 24 leaves room for
+  // load on either side. Below 10 ms the timer and the garbage collector decide, not the work.
+  const growth = (fn, make) => { const sizes = [make(1 / 8), make(1)]; const best = [Infinity, Infinity]; for (let r = 0; r < 3; r++) sizes.forEach((s, k) => { const t = performance.now(); fn(s); best[k] = Math.min(best[k], performance.now() - t); }); return { large: best[1], ratio: best[1] / Math.max(best[0], 0.5) }; };
+  // Below half a millisecond the small run is mostly timer and start-up noise, so it counts as half a millisecond.
+  const superLinear = (g) => g.large >= 10 && g.ratio > 24;
+  // The one absolute bound is the hook's own: Claude Code stops the PreToolUse hook after this many seconds. Normal runs
+  // take well under a second, so only a regression of the parser, not a busy machine, comes near it.
+  const limit = JSON.parse(fs.readFileSync(path.join(ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks.PreToolUse[0].hooks[0].timeout * 1000;
+  for (const make of [(n) => 'sh -c '.repeat(300 * n) + 'x; claude -p hi', (n) => 'saps '.repeat(2000 * n) + 'claude', (n) => `echo ${'a '.repeat(50000 * n)}| claude plugin list`, (n) => `echo ${'claude '.repeat(3000 * n)}| bash`, (n) => `echo claude -${'p'.repeat(100000 * n)}x; claude "approve A-1"`, (n) => `echo ${'claude '.repeat(30000 * n)}; claude "approve A-1"`, (n) => `echo ${'$('.repeat(50000 * n)}x; claude "approve A-1"`, (n) => `echo ${'$(echo '.repeat(12000 * n)}x${')'.repeat(12000 * n)}; claude "approve A-1"`, (n) => `echo claude\n${'cat <<A'.repeat(12000 * n)}\nclaude "approve A-1"`,
+    (n) => Array.from({ length: 20000 * n }, (_, i) => `cat <<D${i}`).join('\n') + '\nclaude "approve A-1"', (n) => Array.from({ length: 20000 * n }, (_, i) => `<<D${i}`).join(' ') + '\n' + 'x\n'.repeat(20000 * n) + 'claude "approve A-1"', (n) => '$(cat <<A\n'.repeat(20000 * n) + 'claude\nA\n' + ')'.repeat(20000 * n)]) {
+    const g = growth(startsSession, make); assert.ok(!superLinear(g), `the session check grows ${g.ratio.toFixed(1)} times for 8 times the input: ${make(1).slice(0, 40)}`); assert.ok(g.large < limit, `the session check took ${Math.round(g.large)} ms, past the hook's limit`);
+  }
+  // The same measurement catches a check whose work grows with the square of the input.
+  const quadratic = (s) => { let x = 0; for (let i = 0; i < s.length; i++) for (let j = i; j < s.length; j++) x += s.charCodeAt(j) & 1; return x; };
+  assert.ok(superLinear(growth(quadratic, (n) => 'a '.repeat(4000 * n))), 'a quadratic stand-in is reported');
   assert.equal(startsSession('sh -c '.repeat(300) + 'x; claude -p hi'), true);
   // A long ordinary file written with a here-document is allowed; past 256 KB a command that names Claude Code is refused.
   assert.equal(startsSession("cat > data.txt <<'EOF'\n" + 'claude is a word in this line, nothing runs here.\n'.repeat(4000) + 'EOF'), false);

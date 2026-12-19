@@ -1,0 +1,97 @@
+# Policies and the security gate
+
+> **New in the next release; being verified.** Tested with sample policies, recorded scan output and a simulated pull request service. Not yet checked against real organization policies.
+
+A policy states rules that the project's settings and its deliveries must follow. There are two:
+
+| Policy | Where | Who changes it |
+|---|---|---|
+| Organization | A JSON file named by the environment variable `DEVPILOT_ORG_POLICY` | Its owner. DevPilot only reads it |
+| Project | The `policy` section of `.devpilot/config.json` | The project, with `devpilot config set policy.<field> <value>` |
+
+Both have the form of [`schemas/policy.schema.json`](../schemas/policy.schema.json), need `"version": 1`, and are validated. The first `devpilot config set policy.<field> <value>` of a project starts the section with `"version": 1`. A field DevPilot does not know is an error, and a value that is not valid changes nothing. `revision` is a free label, shown with every check.
+
+```json
+{
+  "version": 1,
+  "revision": "2026-06",
+  "review": { "minCycles": 5, "blocking": ["critical", "high"] },
+  "security": { "scans": ["dependencies", "licences", "secrets"], "maxAllowedSeverity": "medium", "maxAcceptanceDays": 30, "licenses": { "deny": ["AGPL-3.0"] } },
+  "agents": { "maxWorkers": 6, "modes": ["autonomous", "strict"] },
+  "branches": { "noAutoMerge": true }
+}
+```
+
+## The stricter value applies
+
+For every field the stricter of the two values applies. A project can raise a minimum, lower a maximum or add to a list; it can never weaken an organization value. A weaker project value has no effect and is reported as a violation that names the field and both values. A field that is not set never weakens anything.
+
+The policy does not duplicate the settings. Most fields say what the settings must be, and `devpilot policy check` names the setting to change:
+
+| Field | Stricter is | Requires |
+|---|---|---|
+| `review.minCycles` | higher | `review.cycles` at least this |
+| `review.blocking` | more severities | `review.blocking` includes them |
+| `review.requireRuntimeEvidence`, `review.allowEarlyExit` | true, false | the setting of the same name |
+| `tests.required`, `tests.lint`, `tests.types` | true | a configured check (of kind `lint` or `types`) |
+| `tests.deliveryScope` | `all` | `tests.deliveryScope` is `all` |
+| `security.scans` | more scans | the scans recorded, complete and current before delivery |
+| `security.maxAllowedSeverity` | lower (`high`, `medium`, `low`, `none`) | unresolved findings above it block delivery. `medium` when not set |
+| `security.allowRiskAcceptance`, `security.maxAcceptanceDays` | false, fewer days | limits on accepted risks. 90 days when not set |
+| `security.licenses.deny`, `.review` | more IDs | added to `security.licenses.deny` and `.review` |
+| `branches.noDirectPush`, `noSelfApproval`, `noAutoMerge` | true | DevPilot never does these. The policy can only reinforce it; `false` is reported |
+| `commits.requireUserApproval` | true | `commits.auto` off |
+| `approvals.everyTask` | true | `mode` strict |
+| `approvals.highRiskSecurityApproval` | true | the `enterprise` workflow, which gives high-risk tasks a security approval gate |
+| `approvals.designGates` | more gates | design first on, with these gates |
+| `agents.maxWorkers`, `agents.maxReviewers` | lower | `concurrency.maxWorkers`, `concurrency.reviewers` |
+| `agents.modes` | fewer modes | `mode` is one of them |
+| `agents.generatedCapabilities` | false | `capabilities.enabled` off |
+| `delivery.allowed`, `delivery.draft`, `delivery.maxCommitsPerPr` | false, true, lower | the delivery settings |
+| `data.classification` | higher | `confidential` or `restricted` also requires the secrets scan |
+| `data.teamSharing` | false | `team.enabled` off |
+
+## Commands
+
+```
+devpilot policy [show] [--json]   the files, the merged policy and the gate's limits
+devpilot policy check             violations with a remedy each; exit 1 when there is one
+devpilot policy accept            asks the user to approve a weaker policy (see below)
+```
+
+`devpilot policy check` also records the policy in the project's journal. When the policy later becomes stricter, the change is recorded. When it becomes weaker, or the organization file is no longer named, that is a violation until the user approves exactly that change: `devpilot policy accept` asks, and only the user's own `approve A-n`, typed in the chat, answers. A choice in a dialog does not count, because an agent puts the dialog together. The first policy recorded is compared with DevPilot's built-in limits of the security gate (`maxAllowedSeverity` `medium`, `maxAcceptanceDays` 90) the same way, and so is a later policy where the recorded one left a limit unset: a weaker value is not taken until the user approves it. DevPilot never edits a policy to make a check pass.
+
+## The security gate
+
+Delivery checks the policy before anything is pushed, next to the existing checks. It holds delivery, with one blocker per target branch that lists each reason and its remedy (routes that deliver to the same branch share that blocker), while:
+
+- a policy violation exists;
+- a scan the policy requires was never recorded, was incomplete, or the lockfiles changed after it;
+- a security finding is unresolved and above `maxAllowedSeverity`. Critical findings, denied licences and secrets always count as critical, so they always block. A severity the tool does not give (pip-audit gives none) counts as critical too.
+
+```
+devpilot security [status]                      findings, scans and the gate; exit 1 while it holds delivery
+devpilot security scan [--only dependencies,licences,secrets] [--allow-build-tools]
+devpilot security accept <ID> --reason "..." [--days n]
+devpilot show <ID>                              one finding with its history
+```
+
+Every finding has a stable ID, a hash of the tool, the package or rule, and the location, so a later scan finds the same record. It carries its severity, evidence and remedy. A secret's value is never recorded, only its kind, file and line. Its ID also covers an HMAC-SHA-256 of the value under a key of the project, kept in `.devpilot/secret-key` and never committed: the same secret on another line keeps its finding, and another value in the same place is a new finding that blocks again, whatever was accepted for the old one. If the key is deleted, or on the first scan after upgrading from a version without it, every secret gets a new ID: earlier secret findings show as fixed, the new ones are open, and earlier acceptances of secrets have to be given again. The key file is made readable by its owner only where the file system supports that (not on Windows, where the folder's permissions apply).
+
+A finding is resolved in two ways only:
+
+- **Fixed:** a later scan that covered it no longer reports it. A scan that could not run, such as an audit without a network, covers nothing and fixes nothing.
+- **Accepted:** the user accepted its risk for a number of days, at most `maxAcceptanceDays`. `devpilot security accept` only asks; the acceptance counts once the user types `approve A-n` in the chat. A choice in a dialog does not count, and an approval that did not come from the user is refused and recorded. A question that is not answered yet is not a fix.
+
+An acceptance ends at its expiry, when the policy shortens the limit or forbids acceptance, or when the finding's severity rises. The finding then blocks again. Every scan, fix, acceptance, refusal and expiry is a journal entry; nothing is deleted. Pull requests list the accepted risks that still apply, so their reviewers see them.
+
+These acceptances are for findings of scans, shown as `accepted` by `devpilot security`. Findings of reviews are a separate record: a reviewer's finding on a task that the user accepts becomes `ACCEPTED_RISK` in that task's review, has no expiry and does not change the security gate.
+
+## Limits
+
+- The organization file is only as protected as the machine: anyone who can change the environment or the file can change the policy. DevPilot records the policy it saw and reports a weaker one; it cannot prevent the change. The journal is tamper-evident, not tamper-proof (see [the audit trail](audit-trail.md)).
+- Scans run when `devpilot security scan` is run, not by themselves. The gate checks that required dependency and licence scans match the current lockfiles. The secrets scan reads the files Git tracks in the working folder; separately, every push is still checked for secrets in what it adds.
+- Dependency findings are located by ecosystem, not by folder: the same advisory in two folders of one ecosystem is one finding.
+- Coding standards and architecture boundaries are covered only as far as settings exist for them: required lint and type checks and the architecture design gate. Rules about imports between modules are not checked by the policy.
+
+See also [dependency scanning](security-scanning.md) and [settings](configuration.md).

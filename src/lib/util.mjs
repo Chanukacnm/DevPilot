@@ -144,13 +144,16 @@ const PLACEHOLDER = /^(?:<.*>|\$\{?.*|%.*%|\{\{.*\}\}|process\.env.*|.*(?:\.env|
 
 /** A made-up token in a test or an example: a plain run of characters, not a random value. */
 const STAND_IN = /012345|123456|234567|345678|456789|abcdef|bcdefg|cdefgh|qwerty|(.)\1{5}/i;
-/** Secrets found in text, by kind only. The value itself is never returned. */
-export function findSecrets(text) {
+/**
+ * Secrets found in text, by kind only. The value itself is never returned. `mark`, when given, turns a value into a
+ * one-way fingerprint (a keyed hash) that is returned instead, so that a finding can tell one secret from another.
+ */
+export function findSecrets(text, { mark = null } = {}) {
   const hits = [];
   for (const [kind, re] of SECRET_PATTERNS) {
     for (const m of String(text).matchAll(re)) {
       if (m.groups?.value !== undefined && (PLACEHOLDER.test(m.groups.value) || (kind !== 'assigned secret' && STAND_IN.test(m.groups.value)))) continue;
-      hits.push({ kind, line: String(text).slice(0, m.index).split('\n').length });
+      hits.push({ kind, line: String(text).slice(0, m.index).split('\n').length, ...(mark ? { mark: mark(kind, m.groups?.value ?? m[0]) } : {}) });
     }
   }
   return hits;

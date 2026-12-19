@@ -15,6 +15,8 @@ import { sensitiveFiles } from './review.mjs';
 import { leaves } from './plan.mjs';
 import { ARTIFACT_DIR, approvedVersion, artifactFile, readManifest, refsOf } from './artifacts.mjs';
 import { VISUAL_CATEGORY, comparePng, encodePng, percent, visualSettings, visualVerdict } from './visual.mjs';
+import { pruneVisualRuns } from './retention.mjs';
+import { relatedTests } from './graph.mjs';
 
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
 
@@ -70,7 +72,7 @@ export function validEvidence(state, unit, print, tree = null) {
 export const latestResult = (state, unit, print) => Object.values(state.evidence).filter((e) => e.unit === unit.id && e.fingerprint === print).sort((a, b) => b.n - a.n)[0] ?? null;
 
 /** Decide what must hold for a change, what can be reused and what has to run. */
-export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected', state = ctx.state, tree = null, screens = null }) {
+export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected', state = ctx.state, tree = null, screens = null, related = [] }) {
   const started = performance.now();
   const { graph, units } = buildGraph(ctx, dir);
   const touched = new Set(changed);
@@ -101,6 +103,8 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
     else if (c.uncertain && changed.length) reason = `impact uncertain: ${c.uncertain}`;
     else if (gone.length) reason = `file removed: ${gone[0]}`;
     else { const hit = [...c.files].find((f) => touched.has(f)); if (hit) reason = hit === u.file ? 'the test changed' : `uses ${hit}`; }
+    // The dependency graph can only add a check (tests of verified tasks the change may affect), never drop one.
+    if (!reason) reason = related.find((r) => r.pattern === u.id || (u.file && matchesAny(u.file, r.pattern)))?.reason ?? null;
     if (!reason) continue;
     const print = fingerprint(ctx, graph, u);
     const prior = validEvidence(state, u, print, whole);
@@ -303,7 +307,7 @@ function outsideImports(ctx, item, graph, files) {
 export function taskSelection(ctx, item, { complete = false } = {}) {
   const snap = ctx.state.snapshots[item.snapshot];
   // Only a separate working copy holds exactly the snapshot. In the shared folder other uncommitted files are present too.
-  const selection = selectChecks(ctx, { dir: taskDir(ctx, item), changed: snap?.files ?? [], named: item.tests, tree: item.workspace ? snap?.tree ?? null : null, screens: refsOf(ctx.state.items, item).screens });
+  const selection = selectChecks(ctx, { dir: taskDir(ctx, item), changed: snap?.files ?? [], named: item.tests, tree: item.workspace ? snap?.tree ?? null : null, screens: refsOf(ctx.state.items, item).screens, related: relatedTests(ctx, item, snap?.files ?? []) });
   if (complete) { selection.ignored = leftOut(ctx, item, selection.graph.notTracked(snap?.files ?? [])); selection.outside = outsideImports(ctx, item, selection.graph, snap?.files ?? []); }
   return selection;
 }
@@ -426,6 +430,8 @@ async function runVisual(ctx, s, dir, { item, purpose }) {
   }
   const visual = { out: rel, design: v.design, screens: v.screens, viewports: v.viewports, threshold: v.threshold, commandOk, expected: { dir: expected.rel, reused: expected.reused, exitCode: expected.exitCode, durationMs: expected.durationMs, note: expected.note, hashes: expected.hashes, ...(expected.changed.length ? { changed: uniq(expected.changed) } : {}) }, screenshots: { exitCode: r.exitCode, durationMs: r.durationMs }, results };
   fs.writeFileSync(path.join(out, 'result.json'), `${JSON.stringify({ unit: s.unit.id, task: item?.id ?? null, command: s.unit.command.join(' '), ...visual }, null, 2)}\n`);
+  // Older runs of this task beyond the configured number go. Baselines and runs that something names are never deleted.
+  try { let state = null; try { state = ctx.state; } catch { /* without a state only the newest runs are kept */ } pruneVisualRuns(root, { keep: ctx.config?.retention?.visualRuns, state, current: rel }); } catch { /* retention never fails a check */ }
   const errors = results.filter((x) => x.error); const must = results.filter((x) => x.verdict === 'must-fix'); const above = results.filter((x) => x.verdict === 'difference');
   let status = 'PASSED'; let note = null;
   if (!commandOk) { status = 'FAILED'; note = `The screenshot command failed: ${r.note ?? `exit code ${r.exitCode}`}`; }

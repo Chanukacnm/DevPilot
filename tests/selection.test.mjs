@@ -155,3 +155,12 @@ test('Python: the configured path is followed, project packages elsewhere are a 
   uses(t, { 'tests/test_a.py': 'from calc import add\n', 'lib/calc.py': '', 'pytest.ini': '[pytest]\npythonpath =\n    backend\n    lib\ntestpaths = tests\n' }, 'lib/calc.py', py);
   for (const [imp, folder] of [['import json', 'tests/json/a.json'], ['from email.mime.text import MIMEText', 'email/welcome.html'], ['import docker', 'docker/Dockerfile']]) assert.equal(closure(t, { 'tests/test_a.py': `${imp}\n`, [folder]: 'x' }, { command: ['python', '-m', 'pytest'] }).uncertain, null, imp);
 });
+
+// Regression: the comment strip of JSON settings files read whitespace across lines, which took seconds on files
+// with many blank lines. It now reads one line at a time.
+test('settings files with many blank lines are read in linear time', (t) => {
+  const dir = tempDir(t); const body = `{\n// note\n${'\n'.repeat(40000)}"compilerOptions": { "baseUrl": "." }\n}\n`;
+  fs.writeFileSync(path.join(dir, 'tsconfig.json'), body);
+  const g = new ImpactGraph(dir, ['tsconfig.json'], {}); const t0 = performance.now(); const o = g.json('tsconfig.json');
+  assert.equal(o?.compilerOptions?.baseUrl, '.'); assert.ok(performance.now() - t0 < 2000, `took ${Math.round(performance.now() - t0)} ms`);
+});

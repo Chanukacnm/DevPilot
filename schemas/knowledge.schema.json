@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DevPilot project knowledge model",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "type": "integer",
+      "const": 1
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Raised each time a fact is added, removed or changed"
+    },
+    "builtAt": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 40
+    },
+    "extractors": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "ranAt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "facts": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "error": {
+            "type": "string",
+            "maxLength": 300
+          }
+        },
+        "required": [
+          "key",
+          "ranAt",
+          "facts"
+        ]
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 700
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^(?:[0-9a-f]{64}|missing|outside)$"
+          },
+          "stamp": {
+            "type": "string",
+            "maxLength": 60,
+            "description": "Modification time and size when hashed. A file that still has both is not hashed again"
+          }
+        },
+        "required": [
+          "path",
+          "sha256"
+        ]
+      },
+      "description": "Every file or state record that a fact names, with its SHA-256 at that time"
+    },
+    "facts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 800
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "structure",
+              "stack",
+              "conventions",
+              "architecture",
+              "modules",
+              "components",
+              "models",
+              "schemas",
+              "contracts",
+              "tests",
+              "builds",
+              "decisions"
+            ]
+          },
+          "owner": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          },
+          "subject": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 700
+          },
+          "value": {
+            "description": "What was found. Its form depends on the kind"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "description": "What the fact was derived from: positions in the evidence list. A test fact whose closure is \"<evidence>\" reads the files after its first two entries"
+          },
+          "since": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The model version in which this value first appeared"
+          },
+          "derivedAt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "owner",
+          "subject",
+          "value",
+          "evidence",
+          "since",
+          "derivedAt"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "version",
+    "builtAt",
+    "extractors",
+    "evidence",
+    "facts"
+  ]
+}

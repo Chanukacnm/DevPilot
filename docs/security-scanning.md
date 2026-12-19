@@ -4,6 +4,8 @@
 
 These commands look at the dependencies of the project in the current folder: the project DevPilot Flow works on, not DevPilot Flow itself. The folder does not have to be set up for DevPilot Flow. When it is, its settings are used.
 
+To make these results part of review and delivery, with stable finding IDs, a delivery gate and risk acceptance that only the user can give and that expires, use `devpilot security scan`. See [policies and the security gate](policies.md).
+
 ## What is read
 
 | File | Ecosystem | What DevPilot takes from it |
@@ -46,7 +48,7 @@ Sorts every package into **denied**, **needs review**, **licence unknown** or al
 
 An ID covers its `-only`, `-or-later` and `+` forms: `GPL-3.0` also matches `GPL-3.0-only`, but not `AGPL-3.0`. When a package offers a choice (`MIT OR GPL-3.0`), it is denied only when every choice is denied; otherwise it needs review, so you can record which licence the project uses. A nested expression with parentheses is read strictly.
 
-The deny and review lists are meant to come from the settings `security.licenses.deny` and `security.licenses.review`. Until the configuration accepts a `security` section, use `--deny`.
+The deny and review lists come from the settings `security.licenses.deny` and `security.licenses.review`, together with the lists of the [policies](policies.md) and `--deny`.
 
 ## devpilot audit-deps
 

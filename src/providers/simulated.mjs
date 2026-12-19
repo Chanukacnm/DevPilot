@@ -22,7 +22,9 @@ export function createSimulated(config, { git, root = git.cwd } = {}) {
         return (v.prs[id] = { id, url: `simulated://pull-request/${id}`, title, body, source, target, headSha: head.sha, baseSha: git.remoteHead(config.remote, target).sha, draft: !!draft, state: 'open', review: 'pending', checks: 'none', mergeable: true, mergeCommit: null, mergedAt: null, updatedAt: nowIso() });
       });
     },
-    async getPolicies() { return { known: true, requiresReview: true, requiredReviewers: 1, requiredChecks: [], notes: ['Simulated'] }; },
+    async getPolicies() { return { known: true, requiresReview: true, requiredReviewers: 1, requiredChecks: readJson(file, {}).requiredChecks ?? [], notes: ['Simulated'] }; },
+    /** The check runs people reported for a commit with simulatedPeople.checkRuns. Null when none were reported. */
+    async getCheckRuns(sha) { return readJson(file, {}).runs?.[sha] ?? null; },
   };
 }
 
@@ -32,6 +34,9 @@ export const simulatedPeople = (config, { git, root = git.cwd }) => {
   return {
     list: () => Object.values(readJson(file, { prs: {} }).prs),
     review: (id, review) => edit(id, (p) => { p.review = review; }), checks: (id, checks) => edit(id, (p) => { p.checks = checks; }), close: (id) => edit(id, (p) => { p.state = 'closed'; }),
+    // A CI run on the host: its check runs for one commit replace the ones reported before. requireChecks names the required ones.
+    checkRuns: (sha, runs) => change(file, (v) => { (v.runs ??= {})[sha] = runs.map((r, i) => ({ id: String(r.id ?? `${sha.slice(0, 7)}-${i + 1}`), status: 'completed', text: '', url: null, ...r })); return v.runs[sha]; }),
+    requireChecks: (names) => change(file, (v) => { v.requiredChecks = [...names]; return v.requiredChecks; }),
     merge(id, how = 'merge') {
       return edit(id, (p) => {
         if (p.state !== 'open') fail('PROVIDER', 'The pull request is not open.');

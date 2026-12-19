@@ -19,6 +19,7 @@ import { resultBlock } from './packets.mjs';
 import { writeDocuments } from './documents.mjs';
 import { projectWork } from './spaces.mjs';
 import { profileDocuments } from './profiles.mjs';
+import { noteDesignRevision } from './graph.mjs';
 
 export const DOCS = '.devpilot/docs';
 const MAX_ATTEMPTS = 3;
@@ -391,6 +392,8 @@ export function designGates(ctx, d, emit) {
       // The manifest is written outside the state transaction. After a change of state that was rolled back it can be ahead
       // of the state, so the request is compared with the manifest as it is now, not only with what this pass recorded.
       const stale = !!a && ids.length > 0 && (a.kind !== 'design' || a.items?.gate !== s.gate || a.binding !== gateBinding(m, ids));
+      // A version newer than the approved one: list the old version's approvals and the tasks the change reaches (it only lists).
+      noteDesignRevision(ctx, d, emit, s.gate);
       // A current version with changed files is never put to the user, and an earlier approval is never taken over for it.
       if (altered.some((f) => currentVersion(m, f.id)?.v === f.v)) continue;
       if (changed || stale) emit('design.changed', { summary: `The ${what} changed after ${a?.status === 'approved' ? `it was approved in ${a.id}` : 'its review'}. It is asked again` });
