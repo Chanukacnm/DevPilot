@@ -85,3 +85,9 @@ Each developer needs the same plan and a different name. Task claims and worker 
 `skills` lists the workstreams of the plan that a developer takes. A task of a workstream that another active developer names, and you do not, is left to them; your own workstreams come first. An empty list takes any task. `sharedLimit` caps the workers of everybody together.
 
 `devpilot team handoff T7 ben` offers a task that has not started here to ben. Only ben takes it, before his other work, and the offer ends once he holds it. A task that needs another developer's finished task waits until that commit is part of your branch.
+
+`"share": ["blockers", "approvals", "delivery"]` (experimental) also shares your open blockers, your approvals and your pull requests in the same file, with the same atomic update. Blocker and approval titles are redacted and shortened, at most 50 of each are shared, and an approval is shared with your developer name, never an e-mail address. Without `share`, only claims are shared, as before. `devpilot team` shows what the others share. How a shared approval counts is described in [policies](policies.md#approval-roles).
+
+## Format version and migration
+
+`schema` is the version of the file's format, now 2. A file of an older format is read as the current one, step by step, without changing it. `devpilot config migrate` shows what would change; `devpilot config migrate --write` saves it and records the migration in the journal. A file of a newer format is refused with a message to update DevPilot. Every change is validated before it is used or saved: a configuration with a problem is refused and names the setting. A setting that is not in the file gets its default, and the defaults are the safe values (delivery, team sharing and early exit off, five review cycles). Version 1 files are valid version 2 files; the new number only keeps an older DevPilot from reading a file with settings it does not know.

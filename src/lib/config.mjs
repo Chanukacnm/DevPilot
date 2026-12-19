@@ -2,10 +2,12 @@
 import path from 'node:path';
 import { clone, fail, hashOf, readJson, writeJson } from './util.mjs';
 import { loadSchema, validate, withDefaults } from './schema.mjs';
+import { migrateConfig } from './migrate.mjs';
 
 export const configFile = (root) => path.join(root, '.devpilot', 'config.json');
 
 export function normaliseConfig(raw = {}) {
+  raw = migrateConfig(raw).raw; // an older format is read as the current one; the file changes only with config migrate --write
   const schema = loadSchema('config');
   const errors = validate(schema, raw);
   const config = errors.length ? null : withDefaults(schema, workflowDefaults(raw));

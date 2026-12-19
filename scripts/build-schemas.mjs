@@ -66,6 +66,14 @@ const policySet = (values, description) => ({ type: 'array', items: { type: 'str
 const policyFlag = (description) => ({ type: 'boolean', ...note(description) });
 const policyCount = (minimum, maximum, description) => ({ type: 'integer', minimum, maximum, ...note(description) });
 const policyIds = (description) => ({ type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9.+-]{0,79}$' }, uniqueItems: true, maxItems: 200, ...note(description) });
+// Approval roles, the decisions they approve, worker roles and the tools a policy can allow them.
+const ROLES = ['product-owner', 'architecture', 'ui', 'security', 'migration', 'compliance', 'code-review', 'release', 'deployment'];
+const DECISIONS = ['scope', 'task', 'requirements', 'ui-design', 'architecture', 'security', 'migration', 'policy-change', 'commit', 'release', 'deployment', 'extension'];
+const AGENT_ROLES = ['builder', 'reviewer', 'fixer', 'analyst', 'stage'];
+const AGENT_TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'WebFetch', 'WebSearch'];
+const person = { type: 'string', minLength: 1, maxLength: 120 };
+const folder = { type: 'string', minLength: 1, maxLength: 200, pattern: '^[^:*?"<>|]+$' };
+const patterns = (description) => ({ type: 'array', items: { type: 'string', minLength: 1, maxLength: 200 }, uniqueItems: true, maxItems: 20, ...note(description) });
 const policyDef = obj({
   version: { type: 'integer', const: 1, description: 'Version of the policy format. Required' },
   revision: { type: 'string', minLength: 1, maxLength: 80, description: 'Your own label for this version of the policy, shown with every check' },
@@ -99,12 +107,16 @@ const policyDef = obj({
     everyTask: policyFlag('true: mode must be strict, so each task needs its own approval'),
     highRiskSecurityApproval: policyFlag('true: the enterprise workflow, which gives each high-risk task a security approval gate'),
     designGates: policySet(['requirements', 'design', 'architecture'], 'Design gates that must be on: design.firstEnabled and design.gates'),
+    roles: obj(Object.fromEntries(DECISIONS.map((k) => [k, policySet(ROLES)])), { description: 'Approval roles each kind of decision needs. Without roles a decision needs the user\'s answer alone, as before' }),
+    people: obj(Object.fromEntries(ROLES.map((r) => [r, { type: 'array', items: person, uniqueItems: true, maxItems: 50 }])), { description: 'Who holds each role: local Git e-mail addresses or names, or team.developer names. This is not authentication' }),
+    separationOfDuties: policyFlag('true: whoever requested a decision, or wrote the change it is about, cannot approve it'),
   }),
   agents: obj({
     maxWorkers: policyCount(1, 200, 'concurrency.maxWorkers must not be higher'),
     maxReviewers: policyCount(1, 200, 'concurrency.reviewers must not be higher'),
     modes: policySet(['advisory', 'autonomous', 'strict'], 'The modes the project may use'),
     generatedCapabilities: policyFlag('false: capabilities.enabled must be off, so no skills, agents or scripts are generated'),
+    tools: obj(Object.fromEntries(AGENT_ROLES.map((r) => [r, policySet(AGENT_TOOLS)])), { description: 'The tools each kind of worker may use. Edits and shell commands outside the list are refused; the list is written into each packet' }),
   }),
   delivery: obj({
     allowed: policyFlag('false: delivery.authorized must be off'),
@@ -114,6 +126,16 @@ const policyDef = obj({
   data: obj({
     classification: { type: 'string', enum: ['public', 'internal', 'confidential', 'restricted'], description: 'confidential or restricted also requires the secrets scan' },
     teamSharing: policyFlag('false: team.enabled must be off, so no task data is shared through a Git branch'),
+    fixtureNames: { type: 'array', items: { type: 'string', minLength: 2, maxLength: 120 }, uniqueItems: true, maxItems: 500, description: 'Names that must not appear in test fixtures, such as names of real people. Keep them in the organization file, outside the repository' },
+    fixturePaths: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 200 }, uniqueItems: true, maxItems: 50, description: 'Where fixtures are, as patterns. Added to the usual places (fixtures, __fixtures__, testdata, seeds)' },
+  }),
+  standards: obj({ tools: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9@][A-Za-z0-9@/._+-]{0,79}$' }, uniqueItems: true, maxItems: 50, description: 'Linters and formatters (such as eslint, prettier, ruff) that a configured check in tests.units must run' } }),
+  architecture: obj({ forbiddenImports: { type: 'array', uniqueItems: true, maxItems: 100, items: obj({ from: folder, to: folder, reason: { type: 'string', maxLength: 300 } }, { required: ['from', 'to'] }), description: 'Code in "from" must not import code in "to". Folders relative to the project' } }),
+  naming: obj({ branch: patterns('Regular expressions every branch DevPilot delivers from must match'), commit: patterns('Regular expressions the subject of every commit DevPilot delivers must match') }),
+  deployment: obj({
+    environments: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9][\\w.-]{0,39}$' }, uniqueItems: true, maxItems: 20, description: 'The environments a deployment may be authorized for. A deployment must then name one of them' },
+    requiredApprovals: policyCount(1, 10, 'Different people who must approve a deployment'),
+    roles: policySet(ROLES, 'Roles that must approve a deployment, besides approvals.roles.deployment'),
   }),
 }, { required: ['version'] });
 
@@ -121,7 +143,7 @@ const schemas = {
   config: {
     title: 'DevPilot project configuration',
     ...obj({
-      schema: { type: 'integer', const: 1, default: 1 },
+      schema: { type: 'integer', const: 2, default: 2, description: 'Version of the configuration format. Older versions are migrated when read; "devpilot config migrate --write" saves the result' },
       project: obj({ name: str('', undefined, { maxLength: 120 }), type: oneOf('existing', ['new', 'existing', 'hybrid']), description: str('') }),
       mode: oneOf('autonomous', ['advisory', 'autonomous', 'strict'], 'advisory: analysis and planning only. autonomous: implement the approved scope. strict: every task needs its own approval'),
       workflow: oneOf('auto', ['auto', 'quick-fix', 'feature', 'full', 'enterprise', 'team', 'audit', 'recovery'], 'How the work is run, mapped onto the settings below. auto: as before. Change it with "devpilot mode set <name>"'),
@@ -198,6 +220,7 @@ const schemas = {
         sharedLimit: int(0, 0, 500, 'Combined worker limit across developers. 0 turns it off'),
         leaseMinutes: int(60, 5, 1440),
         skills: list([], { type: 'string', pattern: '^[A-Za-z0-9][\\w.-]{0,39}$' }, 'Workstreams this developer takes. A task of a workstream that another active developer names, and this one does not, is left to them. Empty takes any'),
+        share: list([], { type: 'string', enum: ['blockers', 'approvals', 'delivery'] }, 'Also share open blockers, approvals and pull requests with the team, besides claims. Empty shares claims only'),
       }),
       capabilities: obj({
         enabled: bool(true, 'Create and improve skills, agents and helper scripts for repeated work'),
@@ -428,6 +451,57 @@ schemas.knowledge = {
       since: { type: 'integer', minimum: 1, description: 'The model version in which this value first appeared' }, derivedAt: text(40),
     }, { required: ['id', 'kind', 'owner', 'subject', 'value', 'evidence', 'since', 'derivedAt'] }) },
   }, { required: ['schema', 'version', 'builtAt', 'extractors', 'evidence', 'facts'] }),
+};
+
+// Workflow templates (src/lib/templates.mjs). The built-in ones are the fixed workflows; a project's own are in
+// .devpilot/templates. A template names settings only through its fields: it cannot turn on delivery, team sharing or
+// anything else that needs the user's authorization.
+const enumList = (values, extra = {}) => ({ type: 'array', items: { type: 'string', enum: values }, uniqueItems: true, maxItems: values.length, ...extra });
+schemas['workflow-template'] = {
+  title: 'DevPilot workflow template',
+  ...obj({
+    version: { type: 'integer', const: 1, description: 'Version of the template format' },
+    name: { type: 'string', pattern: '^[a-z][a-z0-9-]{0,39}$' },
+    revision: { type: 'string', minLength: 1, maxLength: 80, description: 'Your own label for this version of the template' },
+    summary: text(500),
+    extends: { type: 'string', enum: ['auto', 'quick-fix', 'feature', 'full', 'enterprise', 'team', 'audit'], description: 'The built-in workflow whose settings it starts from' },
+    stages: enumList(['requirements', 'design', 'stack', 'architecture', 'data-model', 'plan', 'build', 'review', 'test', 'delivery'], { minItems: 1 }),
+    artifacts: enumList(['requirements', 'ui-design', 'architecture', 'data-model', 'api-contract', 'plan', 'tests', 'report']),
+    taskTypes: enumList(['builder', 'backend', 'frontend', 'database', 'integration', 'documentation']),
+    roles: enumList(ROLES, { description: 'Approval roles this template expects the policy to name people for' }),
+    reviews: obj({ cycles: { type: 'integer', minimum: 1, maximum: 10 } }),
+    tests: obj({ deliveryScope: { type: 'string', enum: ['affected', 'all'] } }),
+    gates: enumList(['requirements', 'design', 'architecture', 'scope', 'task', 'security', 'release', 'deployment'], { minItems: 1, description: 'Approvals the template asks for. scope is always one of them' }),
+    delivery: obj({ draft: { type: 'boolean' } }),
+    completion: enumList(['implemented', 'verified', 'committed', 'delivered', 'merged', 'deployed'], { minItems: 1, description: 'The states a task must reach to count as complete' }),
+  }, { required: ['version', 'name', 'summary', 'extends', 'stages', 'gates', 'completion'] }),
+};
+
+// Extension manifests (src/lib/extensions.mjs) in .devpilot/extensions/<id>/extension.json. No network and no credentials.
+schemas.extension = {
+  title: 'DevPilot extension manifest',
+  ...obj({
+    manifest: { type: 'integer', const: 1, description: 'Version of the manifest format' },
+    id: { type: 'string', pattern: '^[a-z][a-z0-9-]{1,39}$' },
+    name: text(120),
+    version: { type: 'string', pattern: '^\\d{1,4}\\.\\d{1,4}\\.\\d{1,6}$' },
+    description: { type: 'string', maxLength: 1000 },
+    kind: { type: 'string', enum: ['generator', 'review-tool', 'test-tool', 'security-tool', 'git-provider', 'deployment-adapter', 'skill', 'agent', 'template'] },
+    devpilot: { type: 'string', pattern: '^>=\\d{1,3}\\.\\d{1,3}(?:\\.\\d{1,4})?$', description: 'The oldest DevPilot version it works with, such as ">=0.3"' },
+    capabilities: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: text(120) },
+    permissions: obj({
+      read: { type: 'array', maxItems: 50, items: text(200), description: 'Patterns of project files it reads' },
+      write: { type: 'array', maxItems: 50, items: text(200), description: 'Patterns of project files it may change. A change elsewhere disables it' },
+      network: { type: 'boolean', const: false, description: 'Always false: extensions get no network access from DevPilot' },
+      credentials: { type: 'boolean', const: false, description: 'Always false: no tokens or secrets are passed to an extension' },
+      state: { type: 'string', enum: ['none', 'read'], description: 'read: it may read DevPilot\'s summary from "devpilot status --json". It never writes the state' },
+    }, { required: ['write', 'network', 'credentials', 'state'] }),
+    inputs: { type: 'array', maxItems: 30, items: obj({ name: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,39}$' }, description: { type: 'string', maxLength: 300 }, required: { type: 'boolean' } }, { required: ['name'] }) },
+    outputs: { type: 'array', maxItems: 30, items: obj({ name: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,39}$' }, description: { type: 'string', maxLength: 300 }, path: text(200) }, { required: ['name'] }) },
+    entry: obj({ command, file: text(300) }, { description: 'command: what "devpilot extension run" starts. file: a skill, agent or template file of the extension' }),
+    lifecycle: obj({ install: command, enable: command, disable: command, remove: command }, { description: 'Commands run at these steps, only while the manifest is approved, with the same permissions' }),
+    config: { type: 'object', description: 'A JSON Schema of its own settings' },
+  }, { required: ['manifest', 'id', 'name', 'version', 'kind', 'capabilities', 'permissions', 'inputs', 'outputs'] }),
 };
 
 const check = process.argv.includes('--check');

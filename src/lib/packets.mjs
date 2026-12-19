@@ -44,7 +44,7 @@ export function writePacket(ctx, d, w, { item, scope, fit = null }) {
   const rel = `.devpilot/packets/${w.id}.md`;
   const body = item ? taskPacket(ctx, d, w, item, scope, dir, fit) : scope?.body ?? '';
   fs.writeFileSync(path.join(ctx.root, rel), body);
-  const prompt = `DEVPILOT-TICKET: ${w.id}\n\nYour assignment is in ${path.join(ctx.root, rel)}. Read that file first and follow it.${item ? `\nWork in: ${taskDir(ctx, item)}` : ''}\nFinish with the JSON result block it describes.`;
+  const prompt = `DEVPILOT-TICKET: ${w.id}\n\nYour assignment is in ${path.join(ctx.root, rel)}. Read that file first and follow it.${item ? `\nWork in: ${taskDir(ctx, item)}` : ''}${w.policyTools ? `\nTools the policy allows you: ${w.tools.join(', ') || 'none'}. Do not use others.` : ''}\nFinish with the JSON result block it describes.`;
   return { packet: rel, packetBytes: Buffer.byteLength(body) + (w.diffBytes ?? 0), prompt };
 }
 

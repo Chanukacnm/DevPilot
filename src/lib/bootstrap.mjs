@@ -17,6 +17,7 @@ import { activeWorkers, capacity, reserve } from './workers.mjs';
 import { FOREIGN, foreignState, markOwnState } from './context.mjs';
 import { resultBlock } from './packets.mjs';
 import { writeDocuments } from './documents.mjs';
+import { CONFIG_VERSION } from './migrate.mjs';
 import { projectWork } from './spaces.mjs';
 import { profileDocuments } from './profiles.mjs';
 import { noteDesignRevision } from './graph.mjs';
@@ -56,7 +57,7 @@ export function initProject(root, { name = '', idea = '', type = null, requireme
     if (profile) { const own = { ...profile.settings }; if (found.tests.discover.length || found.tests.units.length) delete own.tests; settings = { ...own, ...(profile.deferred?.length ? { deferred: profile.deferred } : {}), ...settings }; }
     for (const [name, text] of Object.entries(docs)) { const p = path.join(root, DOCS, name); if (name === 'TECH_STACK.md' && found.codeFiles) continue; fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); }
     if (docs['PROFILE.md']) instructions = [...instructions, file('PROFILE.md')];
-    const raw = { schema: 1, project: { name: name || path.basename(root), type: type ?? found.type, description: clip(idea, 2000) }, sources: { requirements, instructions: uniq([...found.instructions.filter((f) => !/architecture/i.test(f)), ...instructions]) }, tests: { discover: found.tests.discover, units: found.tests.units }, ...settings };
+    const raw = { schema: CONFIG_VERSION, project: { name: name || path.basename(root), type: type ?? found.type, description: clip(idea, 2000) }, sources: { requirements, instructions: uniq([...found.instructions.filter((f) => !/architecture/i.test(f)), ...instructions]) }, tests: { discover: found.tests.discover, units: found.tests.units }, ...settings };
     if (mode) raw.mode = mode;
     // A new setup designs first. A configuration without this setting keeps the earlier stages, so running projects stay as they are.
     if (design && !raw.design) raw.design = { firstEnabled: true };

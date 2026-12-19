@@ -62,6 +62,9 @@ devpilot blocker analyse B-2 --risk "..." --owner user --recommended "..."   rec
 devpilot decisions              questions with what each option leads to, risks, who may decide and the state of each task
 devpilot decision add --question "..." --option A --option B --consequence "..." --consequence "..." --recommended A --risk "..." --authority "external:finance team"
 devpilot config set <key> <value>
+devpilot config migrate [--write]   move the settings file to the current format; a dry run without --write
+devpilot template [list|check|show <name>|apply <name>]   workflow templates (experimental, see policies)
+devpilot extension [list|enable|disable|remove|run] <id>  local extensions (experimental, see extensions)
 devpilot plan apply plan.json   use a plan you wrote yourself
 devpilot migrations check       changed migrations, what each needs, and whether delivery is held (experimental, see migrations.md)
 devpilot env [--write]          propose a local development environment; --write creates only missing files (experimental, see dev-environment.md)

@@ -14,7 +14,8 @@ import { draftsDir, leftBehind, openWorkspace, takeSnapshot, taskDir } from './w
 import { gitLock } from './commit.mjs';
 import { writePacket } from './packets.mjs';
 import { PERMANENT, addBlocker, classifyFailure } from './blockers.mjs';
-import { modelRequest } from './config.mjs';
+import { modelRequest, valueAt } from './config.mjs';
+import { loadPolicies } from './policy.mjs';
 import { isCapability, scoped } from './spaces.mjs';
 import { restricted } from './activation.mjs';
 import { renewLease } from './context.mjs';
@@ -113,6 +114,9 @@ export function reserve(ctx, d, emit, { role, item = null, stage = null, agent, 
   d.workers[w.id] = w;
   const fit = matchCapabilities(ctx, d, emit, item, role); w.capabilities = fit.skills.map((s) => s.id);
   if (fit.agent) Object.assign(w, { profile: fit.agent.id, agent: 'specialist', capabilities: [...w.capabilities, fit.agent.id], tools: fit.agent.tools });
+  // Agent permissions of the policy: only the tools it allows for this kind of worker, also within a specialization.
+  const allowed = ['builder', 'reviewer', 'fixer', 'analyst', 'stage'].includes(role) ? valueAt(loadPolicies({ config: ctx.config }).effective, `agents.tools.${role}`) : undefined;
+  if (allowed) Object.assign(w, { tools: w.tools?.length ? w.tools.filter((t) => allowed.includes(t)) : [...allowed], policyTools: [...allowed] });
   Object.assign(w, writePacket(scoped({ ...ctx, state: d }, item), d, w, { item, scope, fit }));
   emit('worker.reserved', { item: item?.id, summary: `${w.id}: ${agent} for ${item?.id ?? stage}${cycle ? `, review ${cycle}` : ''}` });
   return w;

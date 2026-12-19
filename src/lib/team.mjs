@@ -1,7 +1,12 @@
 // Team coordination through one Git branch. Each developer owns one small file with the tasks they hold and how many
 // workers they run. Updates are compare-and-swap: Git refuses a push that is not based on the newest version, so two
 // developers cannot hold the same task. Only IDs, names chosen in the settings, counts and times are shared.
-import { clip, fail, nowIso } from './util.mjs';
+// With team.share a developer also shares open blockers, approvals (with who approved them) and pull requests, in the
+// same file and by the same compare-and-swap. Titles are redacted and everything is bounded. An approval is shared with
+// the developer name of the machine where it was typed, never an e-mail address.
+import { clip, fail, nowIso, redact } from './util.mjs';
+import { openBlockers } from './blockers.mjs';
+import { adoptSignatures } from './roles.mjs';
 import { leaves } from './plan.mjs';
 import { isVerified } from './lifecycle.mjs';
 import { activeWorkers, candidates } from './workers.mjs';
@@ -10,6 +15,27 @@ import { gitLock } from './commit.mjs';
 
 const ID = { GIT_AUTHOR_NAME: 'DevPilot', GIT_AUTHOR_EMAIL: 'team@devpilot.invalid', GIT_COMMITTER_NAME: 'DevPilot', GIT_COMMITTER_EMAIL: 'team@devpilot.invalid' };
 const NAME = /^[A-Za-z0-9][\w.-]{0,39}$/;
+const SHARED = 50;
+const list = (x, n = SHARED) => (Array.isArray(x) ? x.slice(0, n).filter((o) => o && typeof o === 'object' && !Array.isArray(o)) : []);
+const txt = (v, n) => (typeof v === 'string' && v ? clip(v, n) : null);
+const person = (b) => ({ email: null, name: null, developer: NAME.test(String(b?.developer ?? '')) ? b.developer : null }); // only the developer name counts
+/** What another developer shared, read defensively: unknown fields are dropped, lengths and counts are bounded. */
+export function readShared(v) {
+  return {
+    blockers: list(v.blockers).map((b) => ({ id: txt(b.id, 40), title: txt(b.title, 160), item: txt(b.item, 80), kind: txt(b.kind, 40), at: txt(b.at, 40) })).filter((b) => b.id),
+    approvals: list(v.approvals).filter((a) => typeof a.kind === 'string' && typeof a.binding === 'string').map((a) => ({ kind: clip(a.kind, 40), binding: clip(a.binding, 200), status: a.status === 'approved' ? 'approved' : 'pending', title: txt(a.title, 160), item: txt(a.item, 80), signatures: list(a.signatures, 20).map((x) => ({ by: person(x.by), roles: Array.isArray(x.roles) ? x.roles.filter((r) => typeof r === 'string').slice(0, 10).map((r) => clip(r, 40)) : [], at: txt(x.at, 40) })) })),
+    delivery: list(v.delivery).map((p) => ({ id: txt(p.id, 80), route: txt(p.route, 60), target: txt(p.target, 200), state: txt(p.state, 40), url: /^https?:\/\//.test(String(p.url ?? '')) ? clip(p.url, 300) : null, items: Array.isArray(p.items) ? p.items.filter((i) => typeof i === 'string').slice(0, SHARED).map((i) => clip(i, 80)) : [] })).filter((p) => p.id),
+  };
+}
+/** What this developer shares besides claims: only the kinds named in team.share. */
+export function sharedOf(ctx, d) {
+  const share = new Set(ctx.config.team.share ?? []);
+  return {
+    blockers: share.has('blockers') ? openBlockers(d).slice(-SHARED).map((b) => ({ id: b.id, title: clip(redact(b.title), 160), item: b.item ?? null, kind: b.kind ?? null, at: b.createdAt ?? b.at ?? null })) : [],
+    approvals: share.has('approvals') ? Object.values(d.approvals).filter((a) => ['pending', 'approved'].includes(a.status)).slice(-SHARED).map((a) => ({ kind: a.kind, binding: clip(String(a.binding ?? ''), 200), status: a.status, title: clip(redact(a.title), 160), item: a.item ?? null, signatures: (a.signatures ?? []).filter((x) => x.binding === a.binding && !x.shared && x.by?.developer).slice(-20).map((x) => ({ by: { developer: x.by.developer }, roles: x.roles, at: x.at })) })) : [],
+    delivery: share.has('delivery') ? Object.values(d.prs ?? {}).slice(-SHARED).map((p) => ({ id: p.key ?? p.id, route: p.route ?? null, target: p.target ?? null, state: p.state ?? null, url: p.url ?? null, items: (p.items ?? []).slice(0, SHARED) })) : [],
+  };
+}
 
 function readBoard(ctx) {
   const { remote, branch } = ctx.config.team; const head = ctx.git.remoteHead(remote, branch);
@@ -21,7 +47,7 @@ function readBoard(ctx) {
     let v; try { v = JSON.parse(ctx.git.fileAt(head.sha, f)); } catch { continue; } // one broken file must not stop everyone
     if (!NAME.test(v?.developer ?? '') || f !== `members/${v.developer}.json` || typeof v.items !== 'object' || Number.isNaN(Date.parse(v.expires))) continue;
     const handoffs = Object.fromEntries(Object.entries(v.handoffs && typeof v.handoffs === 'object' ? v.handoffs : {}).filter(([k, to]) => k.length < 80 && NAME.test(String(to))));
-    people.push({ developer: v.developer, at: v.at, expires: v.expires, workers: Math.max(0, Math.min(500, Number(v.workers) || 0)), items: Object.keys(v.items).filter((k) => typeof k === 'string' && k.length < 80), done: v.done && typeof v.done === 'object' ? v.done : {}, skills: Array.isArray(v.skills) ? v.skills.filter((s) => NAME.test(String(s))).slice(0, 50) : [], handoffs });
+    people.push({ developer: v.developer, at: v.at, expires: v.expires, workers: Math.max(0, Math.min(500, Number(v.workers) || 0)), items: Object.keys(v.items).filter((k) => typeof k === 'string' && k.length < 80), done: v.done && typeof v.done === 'object' ? v.done : {}, skills: Array.isArray(v.skills) ? v.skills.filter((s) => NAME.test(String(s))).slice(0, 50) : [], handoffs, ...readShared(v) });
   }
   return { tip: head.sha, people };
 }
@@ -59,12 +85,17 @@ export async function syncTeam(ctx, { release = false } = {}) {
     const done = Object.fromEntries(projectWork(leaves(d.items)).filter((x) => isVerified(x) && x.commit).map((x) => [x.id, x.commit]));
     // A handoff ends once the other developer holds the task or has finished it.
     const handoffs = Object.fromEntries(Object.entries(mineToGive).filter(([id, to]) => !(claims[id]?.developer === to) && !elsewhere.has(id)));
-    const mine = { developer: me, at: nowIso(now), expires, workers: activeWorkers(d).length, items, done, skills, handoffs }; const old = people.find((p) => p.developer === me);
-    const same = old && old.workers === mine.workers && JSON.stringify(old.items) === JSON.stringify(Object.keys(items)) && JSON.stringify(old.done) === JSON.stringify(done) && JSON.stringify(old.skills) === JSON.stringify(skills) && JSON.stringify(old.handoffs) === JSON.stringify(handoffs) && Date.parse(old.expires) - now > lease / 2;
+    const extra = sharedOf(ctx, d); const share = ctx.config.team.share ?? [];
+    const mine = { developer: me, at: nowIso(now), expires, workers: activeWorkers(d).length, items, done, skills, handoffs, ...Object.fromEntries(Object.entries(extra).filter(([k]) => share.includes(k))) }; const old = people.find((p) => p.developer === me);
+    const same = old && JSON.stringify(readShared(mine)) === JSON.stringify({ blockers: old.blockers, approvals: old.approvals, delivery: old.delivery }) && old.workers === mine.workers && JSON.stringify(old.items) === JSON.stringify(Object.keys(items)) && JSON.stringify(old.done) === JSON.stringify(done) && JSON.stringify(old.skills) === JSON.stringify(skills) && JSON.stringify(old.handoffs) === JSON.stringify(handoffs) && Date.parse(old.expires) - now > lease / 2;
     if (!same && !publish(ctx, tip, mine)) { await new Promise((r) => setTimeout(r, 50 + Math.random() * 250)); continue; }
     for (const id of Object.keys(items)) claims[id] = { developer: me, expires };
-    return ctx.store.transact((x) => {
-      x.meta.team = { at: nowIso(now), developer: me, claims, handoffs, handedToMe: Object.keys(handed).filter((id) => handed[id].to === me), others: used, sharedRemaining: shared ? Math.max(0, shared - used - activeWorkers(x).length) : null, members: people.map((p) => ({ developer: p.developer, workers: p.workers, items: p.items, skills: p.skills, active: Date.parse(p.expires) > now })), doneElsewhere: Object.assign({}, ...people.filter((p) => p.developer !== me).map((p) => Object.fromEntries(Object.keys(p.done).map((k) => [k, p.developer])))), conflicts: lost, error: null };
+    return ctx.store.transact((x, emit) => {
+      // What the others share. Approvals they gave for the same decision count here only as described in roles.mjs.
+      const from = people.filter((p) => p.developer !== me);
+      const fromOthers = { blockers: from.flatMap((p) => p.blockers.map((b) => ({ developer: p.developer, ...b }))).slice(0, 200), approvals: from.flatMap((p) => p.approvals.map((a) => ({ developer: p.developer, ...a }))).slice(0, 200), delivery: from.flatMap((p) => p.delivery.map((r) => ({ developer: p.developer, ...r }))).slice(0, 200) };
+      if (share.includes('approvals')) adoptSignatures(ctx, x, emit, fromOthers.approvals.flatMap((a) => a.signatures.map((sg) => ({ kind: a.kind, binding: a.binding, by: sg.by, at: sg.at, developer: a.developer }))));
+      x.meta.team = { at: nowIso(now), developer: me, shared: fromOthers, claims, handoffs, handedToMe: Object.keys(handed).filter((id) => handed[id].to === me), others: used, sharedRemaining: shared ? Math.max(0, shared - used - activeWorkers(x).length) : null, members: people.map((p) => ({ developer: p.developer, workers: p.workers, items: p.items, skills: p.skills, active: Date.parse(p.expires) > now })), doneElsewhere: Object.assign({}, ...people.filter((p) => p.developer !== me).map((p) => Object.fromEntries(Object.keys(p.done).map((k) => [k, p.developer])))), conflicts: lost, error: null };
       return x.meta.team;
     });
   }

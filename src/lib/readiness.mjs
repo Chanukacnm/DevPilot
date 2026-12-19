@@ -14,6 +14,9 @@ import { ancestors } from './plan.mjs';
 import { execute } from './testing.mjs';
 import { openCiFailures } from './ci-failures.mjs';
 import { clip, fail, hashOf, nowIso, redact, sha256 } from './util.mjs';
+import { valueAt } from './config.mjs';
+import { loadPolicies } from './policy.mjs';
+import { authorsOf } from './roles.mjs';
 
 export const READINESS_STATES = [
   ['locally-implemented', 'Locally implemented'], ['locally-verified', 'Locally verified'], ['integration-verified', 'Integration verified'], ['ci-verified', 'CI verified'],
@@ -177,13 +180,17 @@ export function readinessRecord(ctx, d = ctx.state, { release = null, rows: give
 // ---- actions ---------------------------------------------------------------------------------------------------------
 
 /** Ask the user to authorize deploying the commit the record names. Only when every earlier state is reached. */
-export function requestDeploymentApproval(ctx, d, emit, record) {
+export function requestDeploymentApproval(ctx, d, emit, record, { environment = null, env = process.env } = {}) {
   const ready = record.states.find((s) => s.id === 'deployment-ready');
   if (ready.status !== 'reached' || !record.target) fail('NOT_READY', `Deployment is not ready: ${ready.reason || 'an earlier state is not reached'}.`);
   const t = record.target;
+  // The deployment policy: the environments a deployment may be authorized for. A named environment is part of what is approved.
+  const allowed = valueAt(loadPolicies({ config: ctx.config, env }).effective, 'deployment.environments');
+  if (allowed && !allowed.includes(environment)) fail('ENVIRONMENT', environment ? `The policy allows deployments only to ${allowed.join(', ') || 'no environment'}, not to "${environment}".` : `The policy requires the environment of a deployment. Name one of ${allowed.join(', ') || 'none'}: devpilot readiness authorize --environment <name>`);
+  const authors = authorsOf(ctx, record.scope.ids.map((id) => d.items[id]?.commit).filter(Boolean));
   return requestApproval(ctx, d, emit, {
-    kind: 'deployment', title: `Authorize deployment of ${t.branch} at ${t.commit.slice(0, 12)}`, binding: hashOf({ commit: t.commit, tasks: record.scope.ids }), items: { commit: t.commit, branch: t.branch, pr: t.pr, tasks: record.scope.ids },
-    details: [`Commit ${t.commit} on ${t.branch}, from ${t.pr}`, `${record.scope.tasks} approved task(s): ${record.scope.ids.slice(0, 12).join(', ')}${record.scope.ids.length > 12 ? ', …' : ''}`, 'DevPilot does not deploy. This records that you allow the deployment of exactly this commit', 'Only a typed answer counts: approve <ID> in the chat'],
+    kind: 'deployment', title: `Authorize deployment of ${t.branch} at ${t.commit.slice(0, 12)}${environment ? ` to ${environment}` : ''}`, binding: hashOf({ commit: t.commit, tasks: record.scope.ids, ...(environment ? { environment } : {}) }), items: { commit: t.commit, branch: t.branch, pr: t.pr, tasks: record.scope.ids, ...(environment ? { environment } : {}) }, authors,
+    details: [`Commit ${t.commit} on ${t.branch}, from ${t.pr}`, ...(environment ? [`Environment: ${environment}`] : []), `${record.scope.tasks} approved task(s): ${record.scope.ids.slice(0, 12).join(', ')}${record.scope.ids.length > 12 ? ', …' : ''}`, 'DevPilot does not deploy. This records that you allow the deployment of exactly this commit', 'Only a typed answer counts: approve <ID> in the chat'],
   });
 }
 

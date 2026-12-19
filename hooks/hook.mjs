@@ -45,7 +45,8 @@ function lateStart(ctx, e) {
   if (e.agent_id && active(ctx) && /^devpilot:/.test(String(e.agent_type ?? '')) && !Object.values(ctx.state.workers).some((x) => x.agentId === e.agent_id) && isCoordinator(ctx)) agentStarted(ctx, { agentId: e.agent_id, agentType: e.agent_type });
 }
 /** A generated agent declares its tools. MultiEdit and NotebookEdit count as Edit, PowerShell as Bash. Read, Grep and Glob are not checked here. */
-const outsideTools = (w, tool) => Array.isArray(w.tools) && w.tools.length > 0 && !w.tools.includes({ MultiEdit: 'Edit', NotebookEdit: 'Edit', PowerShell: 'Bash' }[tool] ?? tool);
+const outsideTools = (w, tool) => Array.isArray(w.tools) && (w.tools.length > 0 || !!w.policyTools) && !w.tools.includes({ MultiEdit: 'Edit', NotebookEdit: 'Edit', PowerShell: 'Bash' }[tool] ?? tool);
+const toolsText = (w, tool) => (w.policyTools ? `The policy allows a ${w.role} only these tools: ${w.policyTools.join(', ') || 'none'}. ${tool} is not one of them, so say in your result what is missing.` : `Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
 const last = (ctx, agent) => Object.values(ctx.state.workers).filter((x) => x.agentId === agent).at(-1) ?? null;
 const WITHDRAWN = (w) => `Your assignment ${w.id} is over (${w.status}${w.note ? `: ${clip(w.note, 200)}` : ''}). Its work may have been handed to another agent, so change nothing more. Stop and say so in one sentence.`;
 
@@ -105,7 +106,7 @@ const handlers = {
     if (a && leaseHeld(ctx, ctx.state) && !isCoordinator(ctx) && !continueSession(ctx)) return context('UserPromptSubmit', `Not recorded: another session coordinates this project, so ${a.ids.join(', ')} can only be answered there.`);
     if (a) {
       const done = []; const bad = [];
-      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
+      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})${r.waiting ? `, which still needs ${r.waiting} before it counts` : ''}` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
       if (a.answer === 'approved' && a.ids.some((id) => ctx.state.approvals[id]?.kind === 'plugin' && ctx.state.approvals[id].status === 'approved')) activate(ctx);
       return context('UserPromptSubmit', `${done.length ? `The user ${a.answer} ${done.join(', ')}. This is recorded. Now run "devpilot next" and continue.` : ''}${bad.length ? ` Not recorded: ${bad.join('; ')}` : ''}`.trim());
     }
@@ -124,7 +125,7 @@ const handlers = {
       if (!w || w.untracked) return;
       if (w.status !== 'running') return deny(WITHDRAWN(w));
       if (w.role === 'reviewer') return deny('A reviewer does not change files. Report a finding instead.');
-      if (outsideTools(w, tool)) return deny(`Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
+      if (outsideTools(w, tool)) return deny(toolsText(w, tool));
       const item = ctx.state.items[w.item];
       // An agent that has not yet shown which ticket it holds may hold another of the same type, so no folder is named.
       const twin = !w.bound && Object.values(ctx.state.workers).some((x) => x.id !== w.id && x.agent === w.agent && x.toolUseId && ['reserved', 'running'].includes(x.status));
@@ -149,7 +150,7 @@ const handlers = {
       const c = String(input.command ?? ''); let w = e.cwd ? settleAgent(ctx, agent, path.resolve(e.cwd)) : null; if (!w?.bound) w = settleAgent(ctx, agent, c, { packetOnly: true }) ?? w; w = w ?? last(ctx, agent); const ours = /^devpilot:/.test(String(e.agent_type ?? ''));
       if ((!w || w.untracked) && !(ours && active(ctx))) return;
       if (w && !w.untracked && w.status !== 'running') return deny(WITHDRAWN(w));
-      if (w && !w.untracked && outsideTools(w, tool)) return deny(`Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
+      if (w && !w.untracked && outsideTools(w, tool)) return deny(toolsText(w, tool));
       if (GIT_CHANGE.test(c)) return deny('DevPilot makes commits and pushes itself after verification. Leave your changes in the working folder.');
       if (/\bdevpilot\b(?!\s+(capability\s+run|status|show|help))/.test(c.replace(/\.devpilot|devpilot-/g, ''))) return deny('Only the coordinator runs this command. Report your result in your final message.');
       if (w && !w.untracked && sharedItem(ctx, w)) { try { shellBefore(ctx, `${agent}-${e.tool_use_id ?? ''}`); } catch { /* without a note the command's files count as the user's */ } }

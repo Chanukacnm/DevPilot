@@ -8,8 +8,9 @@
 // change; DevPilot never changes a policy to pass.
 import fs from 'node:fs';
 import path from 'node:path';
-import { clip, hashOf, nowIso, uniq } from './util.mjs';
+import { canonical, clip, hashOf, nowIso, uniq } from './util.mjs';
 import { loadSchema, validate } from './schema.mjs';
+import { boundaryViolations, fixtureViolations, namingViolations, projectFiles, runsTool } from './policy-rules.mjs';
 import { activeWorkflow, putAt, valueAt } from './config.mjs';
 import { requestApproval, typedOnly } from './approvals.mjs';
 
@@ -34,12 +35,18 @@ const RULES = {
   atMost: { stricter: (a, b) => Math.min(a, b), weaker: (a, b) => a > b },
   onWins: { stricter: (a, b) => a || b, weaker: (a, b) => b === true && a === false },
   offWins: { stricter: (a, b) => a && b, weaker: (a, b) => b === false && a === true },
-  // A list of requirements: both lists apply. Leaving an item out of one list removes nothing from the other.
-  union: { stricter: (a, b) => uniq([...b, ...a]), weaker: (a, b) => b.some((x) => !a.includes(x)), additive: true },
+  // A list of requirements: both lists apply. Leaving an item out of one list removes nothing from the other. Items may
+  // be objects (architecture rules), so they are compared by their content.
+  union: { stricter: (a, b) => { const seen = new Set(); return [...b, ...a].filter((x) => { const k = canonical(x); return !seen.has(k) && seen.add(k); }); }, weaker: (a, b) => { const has = new Set(a.map(canonical)); return b.some((x) => !has.has(canonical(x))); }, additive: true },
   // A list of what is allowed: only what both allow.
   allowed: { stricter: (a, b) => b.filter((x) => a.includes(x)), weaker: (a, b) => a.some((x) => !b.includes(x)) },
 };
 const SEVERITY_LIMITS = ['high', 'medium', 'low', 'none']; // later is stricter
+const SCHEMA = loadSchema('policy').properties;
+/** The kinds of decision a policy can give approval roles, the roles, and the kinds of worker whose tools it can limit. */
+export const DECISIONS = Object.keys(SCHEMA.approvals.properties.roles.properties);
+export const ROLES = Object.keys(SCHEMA.approvals.properties.people.properties);
+export const AGENT_ROLES = Object.keys(SCHEMA.agents.properties.tools.properties);
 const CLASSES = ['public', 'internal', 'confidential', 'restricted'];
 
 /** Every policy field: how it merges and what it asks of the project configuration `c`. */
@@ -73,6 +80,20 @@ const FIELDS = [
   { key: 'delivery.maxCommitsPerPr', rule: 'atMost', check: (c, v) => c.delivery.maxCommitsPerPr > v && { actual: c.delivery.maxCommitsPerPr, fix: set('delivery.maxCommitsPerPr', v) } },
   { key: 'data.classification', rule: 'rank', order: CLASSES },
   { key: 'data.teamSharing', rule: 'offWins', check: (c, v) => !v && c.team.enabled && { actual: 'team.enabled is on', fix: set('team.enabled', false) } },
+  // Approval roles: the roles each decision needs are added up; who holds a role is only what both policies allow.
+  ...DECISIONS.map((k) => ({ key: `approvals.roles.${k}`, rule: 'union' })),
+  ...ROLES.map((r) => ({ key: `approvals.people.${r}`, rule: 'allowed' })),
+  { key: 'approvals.separationOfDuties', rule: 'onWins' },
+  ...AGENT_ROLES.map((r) => ({ key: `agents.tools.${r}`, rule: 'allowed' })),
+  { key: 'data.fixtureNames', rule: 'union' },
+  { key: 'data.fixturePaths', rule: 'union' },
+  { key: 'standards.tools', rule: 'union', check: (c, v) => { const missing = v.filter((t) => !c.tests.units.some((u) => runsTool(u, t))); return missing.length > 0 && { actual: `no check in tests.units runs ${missing.join(', ')}`, fix: `Add a check to tests.units whose command runs ${missing.join(', ')}, such as {"id": "lint", "kind": "lint", "command": ["npx", "${missing[0]}", "."]}` }; } },
+  { key: 'architecture.forbiddenImports', rule: 'union' },
+  { key: 'naming.branch', rule: 'union' },
+  { key: 'naming.commit', rule: 'union' },
+  { key: 'deployment.environments', rule: 'allowed' },
+  { key: 'deployment.requiredApprovals', rule: 'atLeast' },
+  { key: 'deployment.roles', rule: 'union' },
 ];
 const ruleOf = (f) => (f.rule === 'rank' ? rank(f.order) : RULES[f.rule]);
 export const POLICY_FIELDS = FIELDS.map((f) => f.key);
@@ -138,6 +159,22 @@ export function weakerFields(now, before) {
   return out;
 }
 
+/** Roles a decision needs that nobody holds: such a decision could never be approved, so it is a violation of its own. */
+export function roleViolations(effective) {
+  const out = []; const people = (r) => valueAt(effective, `approvals.people.${r}`) ?? [];
+  const needed = uniq([...DECISIONS.flatMap((k) => valueAt(effective, `approvals.roles.${k}`) ?? []), ...(valueAt(effective, 'deployment.roles') ?? [])]);
+  for (const r of needed) if (!people(r).length) out.push({ code: 'ROLE_WITHOUT_PEOPLE', field: `policy.approvals.people.${r}`, message: `The policy needs the approval role ${r}, and nobody holds it, so no decision that needs it can be approved`, remediation: `Name the people who hold ${r} in approvals.people.${r} (their Git e-mail address or name). Where both policies name people, only those both name hold it` });
+  return out;
+}
+
+/** Rules checked against the project's files and records: architecture boundaries, fixture names, branch and commit names. */
+export function projectRuleViolations(ctx, d, effective) {
+  const forbidden = valueAt(effective, 'architecture.forbiddenImports') ?? []; const names = valueAt(effective, 'data.fixtureNames') ?? [];
+  const naming = valueAt(effective, 'naming'); if (!ctx?.root || (!forbidden.length && !names.length && !naming?.branch?.length && !naming?.commit?.length)) return [];
+  const files = forbidden.length || names.length ? projectFiles(ctx) : [];
+  return [...boundaryViolations(ctx.root, forbidden, files), ...fixtureViolations(ctx.root, names, valueAt(effective, 'data.fixturePaths'), files), ...(ctx.config ? namingViolations(ctx, d, naming) : [])];
+}
+
 /** Scans the policy requires. Confidential or restricted data also needs the secrets scan. */
 export function requiredScans(effective) {
   const list = [...(valueAt(effective, 'security.scans') ?? [])];
@@ -160,7 +197,7 @@ export function loadPolicies({ config = null, env = process.env } = {}) {
   const violations = [];
   if (org?.errors.length) violations.push({ code: 'ORGANIZATION_POLICY_UNREADABLE', field: ORG_POLICY_ENV, message: `The organization policy ${org.file} cannot be used: ${org.errors.slice(0, 5).join('; ')}`, remediation: `Correct the file or ask its owner to. ${ORG_POLICY_ENV} names it. Until it can be read, delivery is held` });
   const merged = mergePolicies(org?.policy ?? {}, project?.policy ?? {});
-  violations.push(...merged.violations);
+  violations.push(...merged.violations, ...roleViolations(merged.effective));
   if (config) violations.push(...complianceOf(config, merged.effective));
   const effective = merged.effective;
   return { org, project, effective, hash: hashOf({ effective, org: org ? { hash: org.hash, errors: org.errors } : null }), settings: gateSettings(effective), violations, any: !!(org || project) };
@@ -205,7 +242,7 @@ export function askToAcceptPolicy(ctx, d, emit, loaded) {
 /** The policy check: violations of the merged policy and, with a saved state, against the recorded policy. */
 export function checkPolicy(ctx, d = null, emit = null, { env = process.env } = {}) {
   const loaded = loadPolicies({ config: ctx?.config ?? null, env });
-  const violations = [...loaded.violations, ...(d && emit ? recordPolicy(ctx, d, emit, loaded) : [])];
+  const violations = [...loaded.violations, ...projectRuleViolations(ctx, d ?? (ctx?.store?.exists ? ctx.state : null), loaded.effective), ...(d && emit ? recordPolicy(ctx, d, emit, loaded) : [])];
   return { ...loaded, violations, ok: violations.length === 0 };
 }
 
