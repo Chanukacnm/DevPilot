@@ -13,8 +13,8 @@
 
 ### Fixed
 
+- **Coordinator lease:** the dashboard, which runs for a long time, kept a process's start time for as long as it ran. When that process ended and its number went to a new program, the new program could be taken for it. A start time read for another process is now read again after 5 seconds; the process's own start time is kept.
 - Reading a JSON settings file with comments took seconds when the file had many blank lines; it now takes time in proportion to the file.
-
 - **Node.js 20:** the tests of every generated skill or agent failed in the sandbox, so no capability could become active. Node replaces `process.chdir` when `node:test` loads, and the sandbox guard had already closed it. The guard now loads that module first; `chdir` stays refused.
 - **CI:** the release workflow checks also pass on Windows checkouts with CRLF line ends; text files are checked out with LF on every system (`.gitattributes`).
 - **Release workflow:** a release is made only for a commit whose Test workflow passed on main, and the built, tested and tagged commit must be the same. An already published release is never changed; the package contents are checked against the manifests.
