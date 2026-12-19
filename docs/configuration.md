@@ -36,6 +36,12 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `blockers.staleHours` | 24 | An open blocker nobody touched for this long is shown as stale |
 | `dashboard.port` | 4680 | Another free port is used when it is taken |
 | `identity.termsFile` | | A file outside the repository with names that must never be committed |
+| `policy` | | The project policy, with `"version": 1`. It can make the organization policy (`DEVPILOT_ORG_POLICY`) stricter, never weaker. See [Policies and the security gate](policies.md). New, being verified |
+| `readiness.deployedCommand`, `readiness.verifyCommand` | | Commands, as lists of words, that show which commit is deployed and whether the deployment works. Without them, "deployed" and "deployment verified" are never reached. See [CI/CD and deployment readiness](ci-cd-and-readiness.md) |
+| `readiness.timeoutSeconds` | 600 | Time limit of those two commands |
+| `retention.visualRuns` | 20 | Visual check runs kept for each task. Expected images, runs a finding or the latest result names, and artifact files are never deleted |
+| `ci.infraRechecks` | 3 | How often a CI job that failed for an infrastructure reason is read again before it becomes a blocker |
+| `ci.recheckMinutes` | 10 | Minutes between two such re-checks |
 
 ## Pull requests
 
