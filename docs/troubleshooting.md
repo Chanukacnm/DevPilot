@@ -71,6 +71,16 @@ DevPilot never force-pushes, rewrites history, resets, stashes or deletes branch
 
 The GitHub and Azure DevOps connections were tested against local copies of their interfaces, not live services. Check yours with `/devpilot:delivery check` before relying on them.
 
+### Require passing checks before merge
+
+DevPilot never approves or merges pull requests, so it cannot stop a person from merging one whose checks failed. The hosting service can. We recommend that the repository owner turn this on for the default branch of the project:
+
+- **GitHub:** in the repository settings, add a branch protection rule or a ruleset for the default branch that requires a pull request and requires status checks to pass before merging. Select every job of the project's test workflow by its name (a matrix gives one check per combination, such as `test (ubuntu-latest, 22)`) and require branches to be up to date.
+- **Azure DevOps:** add a build validation policy to the default branch, with the pipeline set to required.
+- **Workflow changes:** a pull request runs the workflow as it is in that pull request, and a job skipped by its `if:` condition counts as passed. Require a review from code owners for `.github/` (GitHub) or for the pipeline files (Azure DevOps), so a change to the checks themselves is seen by a person.
+
+DevPilot does not change these settings itself: they belong to the repository owner.
+
 ## The dashboard does not open
 
 - Run `/devpilot:board` again and use the address it gives you. If port 4680 is taken, another port is chosen.
