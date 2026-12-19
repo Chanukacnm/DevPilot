@@ -10,6 +10,7 @@ import { snapshotArtifact } from '../src/lib/artifacts.mjs';
 import { ARTIFACT_CSP, startDashboard } from '../src/dashboard/server.mjs';
 import { extraViews, graphSummary, policyView, securityView, teamView, testsView } from '../src/dashboard/views.mjs';
 import { jsonIds, versionChanges, designReviews } from '../src/lib/design-versions.mjs';
+import { SCAN_KINDS } from '../src/lib/security.mjs';
 import { TYPED_ONLY } from '../src/lib/approvals.mjs';
 
 function raw(port, p, { method = 'GET', headers = {} } = {}) {
@@ -24,7 +25,7 @@ test('/api/views is empty-safe: a project without findings, team, policies or re
   const { ctx } = makeProject(t); start(ctx, [task('T1')]); const dash = await startDashboard(ctx, { port: 0 }); t.after(() => dash.close());
   const before = journalSize(ctx); const r = await raw(dash.port, '/api/views'); assert.equal(r.status, 200); assert.match(r.headers['content-type'], /^application\/json/); assert.match(r.headers['content-security-policy'], /frame-ancestors 'none'/);
   const v = JSON.parse(r.body);
-  assert.deepEqual(v.typedOnly, Object.keys(TYPED_ONLY)); assert.deepEqual(v.security.counts, { open: 0, accepted: 0, fixed: 0 }); assert.deepEqual(v.security.findings, []); assert.deepEqual(v.security.scans.map((x) => [x.kind, x.at]), [['dependencies', null], ['licences', null], ['secrets', null]]);
+  assert.deepEqual(v.typedOnly, Object.keys(TYPED_ONLY)); assert.deepEqual(v.security.counts, { open: 0, accepted: 0, fixed: 0 }); assert.deepEqual(v.security.findings, []); assert.deepEqual(v.security.scans.map((x) => [x.kind, x.at]), SCAN_KINDS.map((k) => [k, null]), 'every scan kind the security module knows, none run yet');
   assert.equal(v.team, null, 'team coordination is off'); assert.equal(v.policies.any, false); assert.equal(v.policies.organization, null); assert.deepEqual(v.policies.violations, []); assert.equal(v.policies.settings.maxAllowedSeverity, 'medium');
   assert.equal(v.audit.ok, true); assert.ok(v.audit.entries > 0); assert.match(v.audit.head, /^[0-9a-f]{16}$/); assert.deepEqual(v.tests, []);
   assert.ok(v.graph === null || typeof v.graph.summary === 'object'); assert.ok(!('nodes' in (v.graph ?? {})), 'the graph comes without its nodes and edges');
