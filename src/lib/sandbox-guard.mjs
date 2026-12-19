@@ -4,6 +4,10 @@ import net from 'node:net';
 import dgram from 'node:dgram';
 import dns from 'node:dns';
 import { syncBuiltinESMExports } from 'node:module';
+// Node replaces process.chdir when its worker module first loads (node:test loads it). On Node 22 and 24 a step below
+// happened to load it first; on Node 20 nothing did, and every generated test file failed. Loaded here on purpose, before
+// chdir is closed, so generated tests run on every supported version and chdir stays refused.
+import 'node:worker_threads';
 
 const no = (what) => function refused() { throw new Error(`Generated scripts cannot use ${what}.`); };
 const close = (target, names, what) => { for (const n of names) { try { Object.defineProperty(target, n, { value: no(what), writable: false, configurable: false, enumerable: true }); } catch { /* not present or already closed */ } } };

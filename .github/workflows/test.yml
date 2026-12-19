@@ -1,9 +1,17 @@
 name: Test
+# Pull requests are tested from every branch; pushes only on main, so a branch with an open pull request is not tested
+# twice for the same commit. Main is verified on every push, and the workflow can be started by hand.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
+# A newer push to the same pull request replaces its older, outdated run. Runs on main are never cancelled.
+concurrency:
+  group: test-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   test:
     strategy:

@@ -131,10 +131,68 @@ test('the extension names its repository and licence, and the release workflow n
   assert.ok(pkg.contributes.viewsContainers.activitybar.some((c) => c.id === 'devpilot'), 'the Activity Bar entry is declared, so it shows without a project');
   assert.ok(!pkg.activationEvents.includes('*'));
   const flow = fs.readFileSync(path.join(root, '.github', 'workflows', 'release.yml'), 'utf8');
-  assert.doesNotMatch(flow.replace(/^\s*#.*$/gm, ''), /vsce|ovsx|marketplace\.visualstudio|open-vsx/i);
-  assert.match(flow, /package\.mjs/); assert.match(flow, /build-package\.mjs/); assert.match(flow, /sha256sum/);
-  assert.match(flow, /release:\n(?:.*\n)*?\s+permissions:\n\s+contents: write/); assert.doesNotMatch(flow.split(/\n {2}release:/)[0], /contents: write/, 'only the release job may write');
+  // The same checks hold whatever line ends the checkout has: Windows runners check out with CRLF (regression, CI run 4).
+  const lf = flow.replace(/\r\n/g, '\n'); releaseRules(lf); releaseRules(lf.replace(/\n/g, '\r\n'));
   assert.ok(fs.existsSync(path.join(ext, 'PUBLISHING.md')));
+});
+
+/** What the release workflow must guarantee. Throws on the first broken rule; reads LF or CRLF text alike. */
+function releaseRules(text) {
+  const flow = text.replace(/\r\n/g, '\n'); const code = flow.replace(/^\s*#.*$/gm, '');
+  const job = (name) => (code.split(new RegExp(`\\n {2}${name}:\\n`))[1] ?? '').split(/\n {2}[a-z][\w-]*:\n/)[0];
+  assert.doesNotMatch(code, /vsce|ovsx|marketplace\.visualstudio|open-vsx/i, 'nothing is published to a marketplace');
+  assert.match(code, /package\.mjs/); assert.match(code, /build-package\.mjs/); assert.match(code, /sha256sum -c/, 'checksums are verified');
+  assert.match(code, /^permissions:\n {2}contents: read$/m, 'read-only by default');
+  assert.match(job('release'), /permissions:\n\s+contents: write/, 'the release job writes'); assert.doesNotMatch(code.replace(job('release'), ''), /contents: write/, 'only the release job may write');
+  assert.match(job('release'), /gh release create [^\n]*--draft/, 'a new release is a draft');
+  assert.match(job('release'), /--json isDraft[\s\S]*?!= "true"[\s\S]*?exit 1[\s\S]*?gh release upload/, 'an existing release is changed only while it is a draft');
+  assert.match(job('release'), /needs: \[[^\]]*\bchecks\b[^\]]*\]/, 'the release waits for the CI check');
+  assert.match(job('checks'), /actions: read/); assert.match(job('checks'), /gh run list [^\n]*--workflow test\.yml[^\n]*--commit "\$sha"[^\n]*--status success/, 'the tagged commit passed the Test workflow');
+  assert.match(job('build'), /unzip -p "\$zip" \.claude-plugin\/plugin\.json/, 'the package contents are checked against the manifest');
+  // Ways around the rules above.
+  assert.deepEqual(code.match(/\b[\w-]+: write\b|write-all/g), ['contents: write'], 'one write permission, contents, and only in the release job');
+  assert.doesNotMatch(code, /continue-on-error|always\(\)|cancelled\(\)|failure\(\)/, 'no step or job goes on after a failure');
+  assert.doesNotMatch(code, /--draft[= ]false|gh release edit/, 'nothing publishes the draft');
+  assert.match(job('checks'), /--branch main --event push/, 'only a run on main counts, with the workflow as it is on main');
+  assert.match(job('checks'), /passed="\$\(gh run list [^\n]*--jq length\)"\n\s+if \[ "\$\{passed:-0\}" -lt 1 \]; then [^\n]*exit 1; fi/, 'no successful run stops the release');
+  assert.match(job('release'), /\[ "\$BUILT" != "\$TESTED" \][^\n]*\[ "\$now" != "\$TESTED" \][^\n]*exit 1; fi/, 'the built, tested and tagged commit is one');
+  // ... and each of the three is read from where it comes from.
+  assert.match(job('release'), /needs: \[build, checks\]\n/); assert.match(job('release'), /BUILT: \$\{\{ needs\.build\.outputs\.sha \}\}\n/); assert.match(job('release'), /TESTED: \$\{\{ needs\.checks\.outputs\.sha \}\}\n/);
+  assert.match(job('release'), /\n\s+now="\$\(gh api "repos\/\$GITHUB_REPOSITORY\/commits\/refs\/tags\/\$TAG" --jq \.sha\)"\n/, 'the tag is looked up again just before the release');
+  assert.match(job('build'), /echo "sha=\$\(git rev-parse HEAD\)" >> "\$GITHUB_OUTPUT"/, 'the built commit is the one checked out');
+  assert.match(job('checks'), /\n\s+sha="\$\(gh api "repos\/\$GITHUB_REPOSITORY\/commits\/refs\/tags\/\$TAG" --jq \.sha\)"\n/);
+}
+
+test('the release rules bite: each guarantee taken out of the workflow is noticed, with LF and with CRLF', () => {
+  const flow = fs.readFileSync(path.join(root, '.github', 'workflows', 'release.yml'), 'utf8').replace(/\r\n/g, '\n');
+  const broken = {
+    'no draft': flow.replace(/ --draft/, ''),
+    'published release changed': flow.replace(/ != "true"/, ' = "never"'),
+    'no CI check': flow.replace(/needs: \[build, checks\]/, 'needs: build'),
+    'any run counts': flow.replace(/ --status success/, ''),
+    'writes by default': flow.replace(/^permissions:\n {2}contents: read$/m, 'permissions:\n  contents: write'),
+    'marketplace': flow.replace('node extensions/vscode/scripts/package.mjs dist', 'node extensions/vscode/scripts/package.mjs dist && npx vsce publish'),
+    'no checksum check': flow.replace(/sha256sum -c/g, 'sha256sum'),
+    'contents unchecked': flow.replace(/unzip -p "\$zip" \.claude-plugin\/plugin\.json/, 'cat package.json'),
+    'check does not stop': flow.replace(/(-lt 1 \]; then [^\n]*?); exit 1; fi/, '$1; fi'),
+    'check may fail': flow.replace(/(\n {2}checks:\n)/, '$1    continue-on-error: true\n'),
+    'release always runs': flow.replace(/(\n {2}release:\n {4}needs: \[build, checks\]\n {4}if: )/, '$1always() && '),
+    'release unless cancelled': flow.replace(/(\n {2}release:\n {4}needs: \[build, checks\]\n {4}if: )/, '$1(!cancelled()) && '),
+    'build writes everything': flow.replace(/(\n {2}build:\n[\s\S]*?permissions:\n) {6}contents: read/, '$1      write-all: true'),
+    'workflow may write actions': flow.replace(/^permissions:\n {2}contents: read$/m, 'permissions:\n  contents: read\n  actions: write'),
+    'draft published': flow.replace(/(gh release upload [^\n]*)/, '$1\n            gh release edit "$TAG" --draft=false'),
+    'empty count passes': flow.replace(/--jq length\)"/, '--jq length || echo 1)"'),
+    'any branch counts': flow.replace(/ --branch main --event push/, ''),
+    'other commit built': flow.replace(/\[ "\$BUILT" != "\$TESTED" \] \|\| /, ''),
+    'built compared with itself': flow.replace('BUILT: ${{ needs.build.outputs.sha }}', 'BUILT: ${{ needs.checks.outputs.sha }}'),
+    'tag not looked up again': flow.replace(/now="\$\(gh api [^\n]*\)"/, 'now="$TESTED"'),
+    'built commit not read': flow.replace('echo "sha=$(git rev-parse HEAD)"', 'echo "sha=${{ github.sha }}"'),
+    'another job counts as the check': flow.replace('needs: [build, checks]', 'needs: [build, checks-old]'),
+  };
+  for (const [what, text] of Object.entries(broken)) {
+    assert.notEqual(text, flow, `the mutation "${what}" changed the workflow`);
+    for (const t of [text, text.replace(/\n/g, '\r\n')]) assert.throws(() => releaseRules(t), assert.AssertionError, what);
+  }
 });
 
 // ---- Design Studio ----

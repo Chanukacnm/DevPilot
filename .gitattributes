@@ -1,0 +1,14 @@
+# Text files are kept with LF line ends in the repository and checked out with LF on every system, so Windows, Linux and
+# macOS checkouts hold the same bytes. Windows command scripts are kept byte for byte as committed (CRLF), so the packaged
+# bin/devpilot.cmd does not change. Images and packages are never converted.
+* text=auto eol=lf
+*.cmd -text
+*.bat -text
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.zip binary
+*.vsix binary

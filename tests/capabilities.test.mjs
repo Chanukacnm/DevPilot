@@ -100,3 +100,16 @@ test('requests at the same time lead to one capability, and turned off means off
   const { ctx } = makeProject(t, { settings: settings() }); start(ctx, ['T1', 'T2', 'T3', 'T4'].map((x) => task(x))); const ask = { kind: 'skill', name: 'Unit converter', purpose: 'Convert measurement units between systems with rounding rules', reason: 'needed', expectedUses: ['T1', 'T2'] }; await drive(ctx, { builder: (a) => (a.item.space ? makeSkill(a.dir, a.d.capabilities[a.item.capability].slug) : { ...defaults.builder(a), capabilities: [ask] }) }); assert.equal(Object.keys(ctx.state.capabilities).length, 1);
   const off = makeProject(t); start(off.ctx, [route('T1', 'orders'), route('T2', 'users')]); await drive(off.ctx, { builder: (a) => ({ ...defaults.builder(a), procedures: [endpoint('orders')] }) }); assert.equal(Object.keys(off.ctx.state.patterns).length, 0);
 });
+
+// Regression (CI on Node 20): node:test inside the sandbox failed because the guard had closed process.chdir before
+// Node's worker module, loaded by node:test, replaced it. A generated test file must run, and chdir must stay refused.
+test('a generated test file runs in the sandbox on every supported Node version, and chdir stays refused', async (t) => {
+  const { sandboxed } = await import('../src/lib/sandbox.mjs');
+  const dir = tempDir(t);
+  fs.writeFileSync(path.join(dir, 'ok.test.mjs'), "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('runs', () => assert.equal(1 + 1, 2));\n");
+  fs.writeFileSync(path.join(dir, 'move.mjs'), "try { process.chdir('..'); console.log('moved'); } catch (e) { console.log(e.message); }\n");
+  const r = sandboxed(path.join(dir, 'ok.test.mjs'), [], { cwd: dir, read: [dir], write: [] });
+  assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`); assert.match(r.stdout, /^(?:#|ℹ) pass 1$/m, 'one test passed, in the TAP or the spec report of the Node version');
+  const m = sandboxed(path.join(dir, 'move.mjs'), [], { cwd: dir, read: [dir], write: [] });
+  assert.match(m.stdout, /Generated scripts cannot use other processes/); assert.doesNotMatch(m.stdout, /moved/);
+});

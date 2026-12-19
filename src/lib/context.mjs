@@ -31,13 +31,20 @@ export function createContext(root, { session = process.env.CLAUDE_CODE_SESSION_
       if (!cached || mark !== stamp) { const raw = readJson(configFile(root), null); if (!raw) fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet. Run /devpilot:start or /devpilot:init.'); cached = normaliseConfig(raw); stamp = mark; }
       return cached;
     },
-    assertCoordinator(d) {
+    /**
+     * Renews the lease of this session. Only claimCoordinator, run by the session's own commands, passes identity: other
+     * processes of the session, such as a background process that outlived the Claude Code process it was started from,
+     * renew the lease without writing their process into it.
+     */
+    assertCoordinator(d, { identity = false } = {}) {
       const c = d.meta.coordinator;
       if (!c || !holds(c, session)) fail('NOT_COORDINATOR', c ? `Another session coordinates this project (last active ${c.renewedAt}).` : 'No session coordinates this project yet. Run "devpilot next".');
       if (c.released) fail('NOT_COORDINATOR', 'The session that coordinated this project has stepped back. Run "devpilot next".');
       if (ctx.fence !== null && c.fence !== ctx.fence) fail('FENCED', 'This process belongs to an earlier coordinator, so its changes are not accepted.');
-      // A resumed session may run in a new process: its start time goes with its number.
-      const me = claudeProcess(); if (me.pid && me.pid !== c.pid) me.start = processStart(me.pid); Object.assign(c, me); c.renewedAt = nowIso(now()); c.expires = nowIso(now() + ctx.config.continuation.leaseMinutes * 60_000);
+      // A resumed session may run in a new process: its start time goes with its number. The new process can also have the
+      // number of the crashed one, so the start time is compared too (read once for each process, before the state is
+      // locked), and a lease saved before start times were kept gets one.
+      if (identity) { const me = claudeProcess(); if (me.pid) { const start = processStart(me.pid); if (me.pid !== c.pid || (start !== null && (!Number.isFinite(c.start) || !sameStart(start, c.start)))) me.start = start; } Object.assign(c, me); } c.renewedAt = nowIso(now()); c.expires = nowIso(now() + ctx.config.continuation.leaseMinutes * 60_000);
     },
   };
   return ctx;
@@ -69,7 +76,10 @@ export function processStart(pid) {
       const ticks = Number(fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').pop().split(' ')[19]);
       const boot = Number(/^btime (\d+)/m.exec(fs.readFileSync('/proc/stat', 'utf8'))?.[1]);
       v = boot * 1000 + ticks * 10; // the kernel counts 100 ticks a second on the usual builds
-    } else if (process.platform !== 'win32') v = Date.parse(run('ps', ['-o', 'lstart=', '-p', String(pid)]).trim());
+    } else if (process.platform !== 'win32') {
+      // The date is written in the language of the system; in the C locale it is one that Date.parse reads.
+      v = Date.parse(execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }).trim());
+    }
     else {
       // Local time with its offset in minutes, such as 20261218113745.286188+330.
       try { const m = /CreationDate=(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)\.(\d{3})\d*([+-]\d+)/.exec(run('wmic', ['process', 'where', `processid=${pid}`, 'get', 'CreationDate', '/value']));
@@ -104,9 +114,13 @@ export function renewLease(ctx, d, session) {
 
 const holds = (c, session) => c.session === session || (c.earlier ?? []).includes(session);
 export const isCoordinator = (ctx, d = ctx.state) => { const c = d.meta.coordinator; return !!c && c.session === ctx.session && !c.released; };
-/** After "/clear" the same Claude Code process goes on under a new session ID. It keeps its lease, its agents and its runner. */
+/**
+ * After "/clear" the same Claude Code process goes on under a new session ID. It keeps its lease, its agents and its runner.
+ * The same process means the same number and start time: a new program that got the number of a crashed coordinator is
+ * another session. Where the start time cannot be read, the number decides, as before start times were kept.
+ */
 export function continueSession(ctx) {
-  const me = claudeProcess(); const same = (c) => c && !c.released && c.session !== ctx.session && c.pid && c.pid === me.pid && c.host === me.host;
+  const me = claudeProcess(); const same = (c) => c && !c.released && c.session !== ctx.session && c.pid && c.pid === me.pid && c.host === me.host && sameStart(processStart(me.pid), c.start);
   if (!same(ctx.state.meta.coordinator)) return false;
   return ctx.store.transact((d, emit) => {
     const c = d.meta.coordinator; if (!same(c)) return false;
@@ -121,7 +135,7 @@ export function claimCoordinator(ctx, { takeover = false } = {}) {
   const me = claudeProcess(); if (me.pid) me.start = processStart(me.pid);
   return ctx.store.transact((d, emit) => {
     const c = d.meta.coordinator;
-    if (c && c.session === ctx.session && !c.released) { ctx.fence ??= c.fence; ctx.assertCoordinator(d); return c; }
+    if (c && c.session === ctx.session && !c.released) { ctx.fence ??= c.fence; ctx.assertCoordinator(d, { identity: true }); return c; }
     if (leaseHeld(ctx, d) && !takeover) fail('COORDINATED_ELSEWHERE', `Another Claude Code session is coordinating this project (last active ${c.renewedAt}). Use that session, or take over with /devpilot:resume takeover.`);
     const next = { ...me, session: ctx.session, fence: (c?.fence ?? 0) + 1, since: nowIso(ctx.now()), renewedAt: nowIso(ctx.now()), expires: nowIso(ctx.now() + ctx.config.continuation.leaseMinutes * 60_000), previous: c?.session ?? null };
     d.meta.coordinator = next; ctx.fence = next.fence;

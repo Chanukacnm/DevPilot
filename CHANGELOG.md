@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Node.js 20:** the tests of every generated skill or agent failed in the sandbox, so no capability could become active. Node replaces `process.chdir` when `node:test` loads, and the sandbox guard had already closed it. The guard now loads that module first; `chdir` stays refused.
+- **CI:** the release workflow checks also pass on Windows checkouts with CRLF line ends; text files are checked out with LF on every system (`.gitattributes`).
+- **Release workflow:** a release is made only for a commit whose Test workflow passed on main, and the built, tested and tagged commit must be the same. An already published release is never changed; the package contents are checked against the manifests.
+- **Coordinator lease:** a session that goes on in a new process with the number of its crashed one keeps the project, and a new session whose process got a crashed coordinator's number no longer continues that session. Background processes renew the lease without writing back the process they were started from. macOS start times are read in every system language. The test that failed on macOS no longer depends on start times finer than whole seconds.
+- **Test workflow:** pull requests are tested once (no second run for the push to their branch); runs on main are never cancelled.
+
+### Changed
+
 - Public name **DevPilot**, described as AI-Powered Full-Stack Software Engineering Orchestration. The plugin listing shows DevPilot; the plugin ID `devpilot`, the marketplace name and all commands are unchanged. Some of the plugin's own messages still say DevPilot Flow.
 - New README, `ROADMAP.md` and brand guide, with the status of every capability: available, experimental, in development or planned.
 - `docs/configuration.md`: `concurrency.maxWorkers` goes up to 200, as the settings schema says.

@@ -644,10 +644,10 @@ Each line with its evidence: [verification status](docs/verification-status.md).
 | | |
 |---|---|
 | Release | 0.2.3 |
-| Automated tests | 225 of 225 passed in a full local run on Windows 10, Node.js 22.21.1 |
+| Automated tests | 320 of 320 passed in a full local run on Windows 10, Node.js 22.21.1, and in Linux containers with Node.js 20 and 22 |
 | Demonstrations | Six scripted end-to-end demonstrations passed: `node examples/demo/run-demo.mjs` |
 | Independent review | Acceptance audits of security, core engine, Git and delivery, and requirements; seven review rounds of the session guard |
-| GitHub Actions | The first run on GitHub, on Windows, Ubuntu and macOS with Node.js 20, 22 and 24, failed in the test step on every platform. The cause is being investigated; until it is fixed, only the local Windows results above apply |
+| GitHub Actions | The runs on Windows, Ubuntu and macOS with Node.js 20, 22 and 24 have failed so far. Three causes were found: the capability sandbox on Node.js 20, line ends on Windows checkouts, and a start-time comparison in one test on macOS and Linux. Until all nine jobs pass on main, only the local results above apply |
 | Suitable for | Local and private use |
 | Not yet | A public release: a licence, a decision on publication, and live tests with real GitHub and Azure DevOps pull requests need the owner |
 
