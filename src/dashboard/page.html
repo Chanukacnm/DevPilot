@@ -190,7 +190,8 @@ async function drawDesign() {
     // Only next to the versions a pending design request asks about: the ID in the manifest may belong to another request.
     const asks = arr(data?.approvals).some((x) => x?.id === v.approval && x.kind === 'design' && x.items?.artifacts && typeof x.items.artifacts === 'object' && Object.hasOwn(x.items.artifacts, id) && x.items.artifacts[id] === v.v);
     const approval = v.status === 'awaiting-approval' && v.approval && asks ? el('span', {},'Answer in Claude Code: ', el('code', {}, `approve ${v.approval}`), ' or ', el('code', {}, `reject ${v.approval} …`)) : v.approval ? `${v.approval}` : '';
-    return [a.title, pickV, badge(v.status), approval, el('span', {}, v.files.flatMap((f, i) => [i ? ', ' : '', openLink(id, v.v, f.path)]))];
+    const stale = v.stale && typeof v.stale === 'object' ? el('div', { class: 'soft' }, `Built on an older ${str(v.stale.id, 40)}: v${Number(v.stale.v) || '?'} is newer`) : '';
+    return [a.title, pickV, el('span', {}, badge(v.status), stale), approval, el('span', {}, v.files.flatMap((f, i) => [i ? ', ' : '', openLink(id, v.v, f.path)]))];
   });
   const head = ['Artifact', 'Version', 'Status', 'Approval', 'Files (open as text or sandboxed)'];
 
@@ -216,8 +217,8 @@ async function drawDesign() {
     el('p', { class: 'soft' }, tokens.length ? `Tokens: ${tokens.slice(0, 20).map(([k, v]) => `${str(k, 40)} (${leafCount(v)})`).join(', ')}` : 'tokens.json lists no tokens')] : '');
 
   // Architecture Studio
-  fill(P.aList, table(head, rows(['architecture', 'data', 'api']), 'No architecture, data model or API stored yet'));
-  fill(P.aChanges, versionsBlock(by, ver, ['architecture', 'data', 'api']));
+  fill(P.aList, table(head, rows(['architecture', 'data', 'api', 'deployment']), 'No architecture, data model, API or deployment design stored yet'));
+  fill(P.aChanges, versionsBlock(by, ver, ['architecture', 'data', 'api', 'deployment']));
   const svgs = new Set(diagramFiles.filter(([, , f]) => f.type === 'svg').map(([id, , f]) => `${id}/${f.path.replace(/\.svg$/i, '')}`));
   fill(P.diagrams, el('h3', {}, 'Diagrams'), ...(diagramFiles.length ? diagramFiles.map(([id, v, f]) => {
     const name = `${id}/${f.path.replace(/\.(svg|mmd)$/i, '')}`;

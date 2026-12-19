@@ -14,7 +14,7 @@ import { addBlocker, applyDecision, askAboutGates, clearGate, openBlockers, open
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator, hostId, processStart } from './context.mjs';
-import { afterPlanning, applyRejected, applyStage, designGates, dispatchStage, importConfigured, nextStage } from './bootstrap.mjs';
+import { afterPlanning, applyRejected, applyStage, designGates, dispatchStages, importConfigured, readyStages } from './bootstrap.mjs';
 import { restricted } from './activation.mjs';
 import { isCapability, scoped } from './spaces.mjs';
 import { checkCombined, deliveryDue, deliveryEnabled, deliverOnce } from './delivery.mjs';
@@ -25,7 +25,7 @@ import { progress, runnerAlive } from './report.mjs';
 import { desktopNotices } from './notify.mjs';
 import { autoRefreshKnowledge } from './knowledge.mjs';
 
-const PLANNING = new Set(['discovery', 'stack', 'architecture', 'data-model', 'plan']);
+const PLANNING = new Set(['discovery', 'stack', 'architecture', 'data-model', 'database', 'domain-model', 'api-design', 'deployment', 'plan']);
 export const running = (d) => (d.meta.run?.state ?? 'running') === 'running';
 /** A project that was set up but not started waits for /devpilot:start or /devpilot:execute, which run "devpilot next". */
 const STARTS = 'the user starts the work with /devpilot:start or /devpilot:execute';
@@ -332,10 +332,12 @@ export async function advance(ctx, { takeover = false } = {}) {
   const d0 = ctx.state; let started = []; let skipped = [];
   if (running(d0)) {
     // Before a stage that studies the project or plans, the knowledge is brought up to date (bounded, never failing).
-    const upcoming = !restricted(d0, 'agents') ? nextStage(d0) : null;
-    if (upcoming && PLANNING.has(upcoming.id) && capacity(ctx, d0).free > 0) autoRefreshKnowledge(ctx, { trigger: `before ${upcoming.id}` });
-    const stage = nextStage(d0) && !restricted(d0, 'agents') ? ctx.store.transact((d, emit) => { ctx.assertCoordinator(d); return dispatchStage(ctx, d, emit); }) : null;
-    if (stage) started.push(stage);
+    // Then every stage that is ready starts, within the worker limit: one at a time in the sequential lifecycle.
+    const ready = !restricted(d0, 'agents') ? readyStages(d0) : [];
+    const studies = ready.find((x) => PLANNING.has(x.id));
+    if (studies && capacity(ctx, d0).free > 0) autoRefreshKnowledge(ctx, { trigger: `before ${studies.id}` });
+    const stages = ready.length ? ctx.store.transact((d, emit) => { ctx.assertCoordinator(d); return dispatchStages(ctx, d, emit); }) : [];
+    started.push(...stages);
     ctx.store.transact((d, emit) => { afterPlanning(ctx, d, emit); });
     if (ctx.config.mode !== 'advisory') { const r = dispatch(ctx); started = [...started, ...r.started]; skipped = r.skipped; }
     // Tickets handed out earlier but never used are repeated, so an interrupted turn loses nothing.
@@ -425,7 +427,7 @@ export function startable(ctx, d = ctx.state) {
   if (!running(d) || restricted(d, 'agents')) return [];
   const free = capacity(ctx, d).free; const reserved = Object.values(d.workers).filter((w) => w.status === 'reserved' && !w.toolUseId).map((w) => ({ id: w.item ?? w.stage, role: w.role }));
   if (free <= 0) return reserved;
-  const out = [...reserved]; const s = nextStage(d); if (s && s.attempts < 3) out.push({ id: s.id, role: 'stage' });
+  const out = [...reserved]; for (const s of readyStages(d)) if (s.attempts < 3) out.push({ id: s.id, role: 'stage' });
   if (ctx.config.mode !== 'advisory') {
     // Uses the same rules as dispatch, on a copy, so "ready" always means it would really start.
     const reviewers = capacity(ctx, d).reviewers; let r = reviewers;

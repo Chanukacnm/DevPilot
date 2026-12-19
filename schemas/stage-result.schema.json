@@ -16,7 +16,7 @@
         "blocked",
         "skipped"
       ],
-      "description": "skipped: only the UI/UX design and data model stages, with the reason in summary"
+      "description": "skipped: only the UI/UX design and data model (database) stages, with the reason in summary"
     },
     "summary": {
       "type": "string",

@@ -32,6 +32,32 @@ flowchart TD
 - In an existing project, discovery comes first. The design covers only the screens that are new or change, and reuses the existing design system and components. An unrequested redesign is a high finding in the review.
 - Projects that were already in progress when you update keep the stages they had.
 
+### Stages by their dependencies
+
+> **Experimental.** This lifecycle is covered by automated tests only. It has not been seen working with real agents in a Claude Code session yet. It is off unless you turn it on. [How each capability was verified](verification-status.md) will list it once there is evidence.
+
+With `design.lifecycle` set to `dependencies` (`devpilot config set design.lifecycle dependencies` before planning starts), the design stages run by what each one builds on instead of one after the other:
+
+```mermaid
+flowchart TD
+    RR["requirements-review<br/>(gate: requirements)"] --> UX["ux-design"] --> UR["ux-review<br/>(gate: design)"]
+    RR --> ST["stack"] --> AR["architecture"]
+    AR --> DB["database"] --> DM["domain-model"] --> API["api-design"]
+    AR --> DEP["deployment"]
+    UR --> AV["architecture-review<br/>(gate: architecture)"]
+    API --> AV
+    DEP --> AV
+    AV --> P["plan"]
+```
+
+- The database, the domain and models, the API and integrations and the deployment each get a stage. `database` and `domain-model` are run by `data-architect`; `api-design` and `deployment` by `architect`.
+- A stage starts when every stage it depends on is done (or skipped by the skip rules) and that stage's gate is approved. Stages that do not depend on each other start together, as far as `concurrency.maxWorkers` allows. After the requirements are approved, for example, the UI design runs beside the stack and the architecture.
+- The architecture review waits for the approved UI design, so the contracts are checked against the screens before the plan.
+- No stage is passed over. Only the existing skip rules skip one: the UI stages without a graphical interface, and the database (as the data model) when nothing is stored.
+- A rejected design opens again only the stage and what depends on it. Architecture work that does not depend on the UI design stays.
+- A stage whose agent was lost starts again: the session's agents are taken back as before, and a stage still marked running without a live agent is put back on the next pass.
+- Without the setting, or with `sequential`, nothing changes.
+
 ## Artifacts
 
 | Artifact | Made by | Files | IDs |
@@ -41,8 +67,29 @@ flowchart TD
 | Architecture | `architect` | `ARCHITECTURE.md`, `diagrams/*.mmd` (and `.svg`), `adr/ADR-n.md` | ADR-n |
 | Data | `data-architect` | `DATABASE_DESIGN.md`, `models.json`, `er.mmd` | E-n entities, D-n DTOs |
 | API | `architect` | `api/openapi.json` or `API_CONTRACTS.md` | API-n endpoints |
+| Deployment (experimental) | `architect` | `deployment/deployment.json`, `deployment/DEPLOYMENT.md` | none |
 
 The agents write working copies under `.devpilot/docs/`. When a stage is finished, the engine stores a numbered version under `.devpilot/artifacts/`, with a hash of every file and a `manifest.json` that lists versions and approvals. `.devpilot/` is excluded from Git, so designs are not pushed unless you export them with `/devpilot:design export`.
+
+The deployment design names the environments, the topology (each part, where it runs and what it connects to), the configuration by name only, and the rollout and rollback steps. Its check refuses a setting with a value, default or example, an assignment such as `NAME=value` in the notes, a part in an unknown environment and a missing rollout or rollback. It is approved with the architecture. Nothing is deployed in design. In the sequential lifecycle the architect may write it; in the dependency lifecycle it has its own stage.
+
+### What each version is built on
+
+> **Experimental.** Covered by automated tests only.
+
+Each new version in `manifest.json` records in `dependsOn` the current version of each artifact it is built on, for example a UI design version 2 built on requirements version 3. When one of those gets a newer version, the current versions built on the older one, and what is built on them, get a `stale` note naming the newer version. The note changes no status or approval. The review stage of the gate lists stale versions, and the dashboard shows the note beside the status. Versions recorded before this have no `dependsOn` and are read as before.
+
+### Static content checks
+
+> **Experimental.** Covered by automated tests only. The checks read files; they do not render the prototype or run anything.
+
+| Checked | What it looks for |
+|---|---|
+| PRD | The sections Objectives, Users and roles, Functional and Non-functional requirements, User stories, Business rules, Acceptance criteria, Security and privacy, Data, Integrations, Constraints, Assumptions, Open decisions and Exclusions, recognised by their headings. A section may say "Not applicable: <reason>". An existing project may write an amendment instead (a first heading with "Amendment"; Objective of the change, Changes, Impact on what exists, Acceptance criteria, Security and privacy, Open decisions, Exclusions) |
+| Design system | Colour (light and dark), type, spacing, icon, layout and interaction tokens, declared breakpoints, and states for each component |
+| Prototype | Each screen after the first is referenced outside its own `data-screen` marker; each declared state has a `data-state` element; `prefers-color-scheme` and the `#theme=`/`#screen=` fragment on `hashchange`; a viewport meta tag and a width media query; `<html lang>`; with forms, the five `data-form-state` values and `aria-invalid`; a label for each field and alt text for each image; the made-up-data banner |
+
+Each report also says what it did not check: click paths in a browser, states inside each screen, contrast, focus order, keyboard use and the layout at each width. By default (`design.checks` not set, or `report`) the problems go to the review stage under "Static checks by DevPilot" and are stored with the version. With `design.checks` set to `enforce`, they send the work back to its agent, as the other design checks do.
 
 The prototype is one HTML file with made-up data. It loads nothing over the network and shows "Prototype with made-up data. Nothing here is saved." on every screen. It has desktop, tablet and mobile layouts, light and dark themes, the loading, empty, error, success and permission states, and a switch between roles.
 
@@ -163,6 +210,7 @@ A feature is finished only when every layer it needs is finished and verified: i
 | Agent definitions (`ux-designer`, `design-reviewer`, `data-architect`, `architecture-reviewer`, `visual-qa`, `accessibility-reviewer`) and the extended builder and reviewer rules | Written. Checked only for structure by the repository check. No real run yet |
 | `/devpilot:design` skill | Written. No real run yet |
 | Stages, gates, interface detection, artifact versions and plan traceability in the engine | Being built, with automated tests |
+| Stages by their dependencies (`design.lifecycle`), version dependencies and stale notes, static content checks (`design.checks`) and the deployment design | Experimental: automated tests only. No real run with agents yet |
 | Design views in the dashboard (Design Studio, Architecture Studio) and the artifact server | Built, with automated tests of the server's rules; the page was rendered in headless Edge with a project made by the engine |
 | Design Studio view and preview panel in VS Code | Built, with automated tests of the tree, the panel's policy and its messages. Not yet run in a real VS Code window |
 | Mermaid drawn by the built-in renderer, version change summaries and review findings in both views | Experimental: unit and server tests only, including labels that try to inject markup. Not yet seen in a real browser or VS Code window |

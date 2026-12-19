@@ -213,6 +213,9 @@ const schemas = {
         firstEnabled: bool(false, 'Design first: requirements, UI/UX design, architecture and data model are reviewed and approved before the plan. New setups turn it on. Without this setting, projects keep their earlier stages'),
         gates: list(['requirements', 'design', 'architecture'], { type: 'string', enum: ['requirements', 'design', 'architecture'] }, 'Documents the user approves before the next stage starts. The plan is always approved with the scope'),
         interface: oneOf('auto', ['auto', 'ui', 'none'], 'auto: the requirements stage says whether the product has screens. ui or none decides it here'),
+        // No defaults for these two: a default would be added to every configuration and change what existing projects show.
+        lifecycle: { type: 'string', enum: ['sequential', 'dependencies'], description: 'Experimental. sequential (when not set): one design stage at a time. dependencies: database, domain and models, API and deployment get their own stages, and stages that do not depend on each other run at the same time. Read when the stages are set up' },
+        checks: { type: 'string', enum: ['report', 'enforce'], description: 'Experimental. report (when not set): missing PRD sections, design-system and prototype content go to the review stage. enforce: they send the work back to its agent' },
       }),
       security: obj({
         licenses: obj({
@@ -352,7 +355,7 @@ schemas['stage-result'] = {
   title: 'Result of a preparation stage',
   ...obj({
     ticket: text(60),
-    status: { type: 'string', enum: ['completed', 'blocked', 'skipped'], description: 'skipped: only the UI/UX design and data model stages, with the reason in summary' },
+    status: { type: 'string', enum: ['completed', 'blocked', 'skipped'], description: 'skipped: only the UI/UX design and data model (database) stages, with the reason in summary' },
     summary: text(4000),
     interface: obj({ kind: { type: 'string', enum: ['ui', 'none'] }, reason: text(600) }, { required: ['kind'], description: 'Requirements stage: does the product have a user interface' }),
     documents: { type: 'array', items: text(300), description: 'Files that were written' },
@@ -381,6 +384,18 @@ schemas['ui-design'] = {
     components: { type: 'array', items: loose({ id: { type: 'string', pattern: '^C-\\d{1,5}$' }, name: text(120), variants: strings(80) }, ['id', 'name']) },
     tokens: { type: 'object' },
   }, { required: ['screens', 'components', 'tokens'] }),
+};
+// The deployment design: deployment/deployment.json. Configuration is named only: the check refuses values.
+const names = { type: 'array', items: text(120) };
+schemas.deployment = {
+  title: 'Deployment design: deployment/deployment.json',
+  ...obj({
+    environments: { type: 'array', minItems: 1, maxItems: 40, items: loose({ name: text(120), purpose: text(600) }, ['name']) },
+    topology: { type: 'array', minItems: 1, maxItems: 200, items: loose({ name: text(120), kind: text(80), environments: names, connectsTo: names }, ['name', 'kind']), description: 'The parts that run and what each connects to. Outside systems are named "external:<name>"' },
+    configuration: { type: 'array', maxItems: 500, items: loose({ name: text(120), secret: { type: 'boolean' }, environments: names, purpose: text(600) }, ['name']), description: 'Settings by name only, never with values' },
+    rollout: loose({ strategy: text(300), steps: { type: 'array', minItems: 1, items: text(600) } }, ['steps']),
+    rollback: loose({ when: text(600), steps: { type: 'array', minItems: 1, items: text(600) } }, ['steps']),
+  }, { required: ['environments', 'topology', 'configuration', 'rollout', 'rollback'] }),
 };
 const field = loose({ name: text(120), type: text(120), key: { type: 'string', maxLength: 40 }, required: { type: 'boolean' }, references: { type: 'string', pattern: '^E-\\d{1,5}$' } }, ['name', 'type']);
 schemas.models = {

@@ -962,6 +962,22 @@
           ],
           "default": "auto",
           "description": "auto: the requirements stage says whether the product has screens. ui or none decides it here"
+        },
+        "lifecycle": {
+          "type": "string",
+          "enum": [
+            "sequential",
+            "dependencies"
+          ],
+          "description": "Experimental. sequential (when not set): one design stage at a time. dependencies: database, domain and models, API and deployment get their own stages, and stages that do not depend on each other run at the same time. Read when the stages are set up"
+        },
+        "checks": {
+          "type": "string",
+          "enum": [
+            "report",
+            "enforce"
+          ],
+          "description": "Experimental. report (when not set): missing PRD sections, design-system and prototype content go to the review stage. enforce: they send the work back to its agent"
         }
       }
     },

@@ -14,4 +14,8 @@ Besides the documents the assignment names, write these where they apply. Paths 
 - `adr/ADR-n.md` for each choice where another one was reasonable: context, decision, alternatives and consequences.
 - `api/openapi.json` for HTTP APIs. Give each endpoint an ID API-n, its authentication and permission, its request and response DTOs, errors in one shape, pagination and filtering for lists, idempotency for writes that may be repeated, and the versioning rule. Name the screen, requirement or system that each endpoint serves.
 
+- `deployment/deployment.json` and `deployment/DEPLOYMENT.md` for the deployment design: the environments, the topology (each part, where it runs and what it connects to, outside systems as `external:<name>`), the configuration by name only, and the rollout and rollback steps. Never write a value, a default or an example value for a setting, and never a secret. Nothing is deployed in design. Write both files or neither.
+
+In a project that runs the design stages by their dependencies, the API and integrations ("api-design", `API_CONTRACTS.md` and `api/openapi.json`) and the deployment ("deployment") are stages of their own after "architecture". Write in each stage only what its assignment names.
+
 When a data model stage owns `DATABASE_DESIGN.md` and `models.json`, leave the data design to it: say which component owns which data, and use the E-n and D-n IDs where they exist. Do not define the same data twice. Keep existing APIs compatible with their current consumers: a breaking change needs a new version or a decision of the user. Keep complexity in proportion: no separate services, queues or layers that no requirement needs.

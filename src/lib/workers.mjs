@@ -338,6 +338,8 @@ export function reapWorkers(ctx, d, emit) {
     else if (w.status === 'reserved' && quiet > RESERVED_MINUTES) { finish(ctx, w, 'expired'); release(ctx, d, emit, w, 'the agent was never started'); n++; }
     else if (w.status === 'running' && quiet > ctx.config.concurrency.timeoutMinutes) { finish(ctx, w, 'interrupted'); w.failed = true; release(ctx, d, emit, w, `no sign of life for ${Math.round(quiet)} minutes`); n++; }
   }
+  // A stage marked running without a live agent (its record ended, or a crash lost it) is put back like a lost agent's stage.
+  for (const s of Object.values(d.stages ?? {})) if (s.status === 'running' && !activeWorkers(d).some((w) => w.id === s.worker && w.stage === s.id)) { Object.assign(s, { status: 'pending', attempts: (s.attempts ?? 0) + 1, worker: null }); emit('stage.recovered', { summary: `${s.title ?? s.id} had no live agent and starts again` }); n++; }
   return n;
 }
 
