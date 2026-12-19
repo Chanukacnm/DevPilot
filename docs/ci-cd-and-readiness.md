@@ -1,6 +1,6 @@
 # CI/CD, CI failures and deployment readiness
 
-> **Experimental.** Everything on this page is covered by unit and command-line tests only, with GitHub and Azure DevOps answers faked. None of it has been seen working against a real host or in a real Claude Code session yet. [How each capability was verified](verification-status.md) will list it once there is evidence.
+> **In development.** Everything on this page is covered by unit and command-line tests only, with GitHub and Azure DevOps answers faked. None of it has been seen working against a real host or in a real Claude Code session yet. [How each capability was verified](verification-status.md) says what was verified and how.
 
 ## Generated pipelines are proposals
 

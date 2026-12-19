@@ -1,6 +1,6 @@
 # Knowledge and the dependency graph
 
-> **Experimental.** The knowledge model, the dependency graph and the impact answers are covered by unit and command-line tests only. None of it has been seen working in a real Claude Code session yet. The links between elements come from IDs written in documents and plans, so a link nobody wrote down is not in the graph. [How each capability was verified](verification-status.md) will list it once there is evidence.
+> **In development.** The knowledge model, the dependency graph and the impact answers are covered by unit and command-line tests only. None of it has been seen working in a real Claude Code session yet. The links between elements come from IDs written in documents and plans, so a link nobody wrote down is not in the graph. [How each capability was verified](verification-status.md) says what was verified and how.
 
 ## What DevPilot knows about the project
 

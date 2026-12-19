@@ -1,6 +1,6 @@
 # Design first, then full stack
 
-> **New in the next release; being verified.** This page describes how the design-first workflow is meant to work. None of it has been seen working in a real Claude Code session yet, and parts are still being built. [How each capability was verified](verification-status.md) will list each part once there is evidence for it.
+> **New in the next release; being verified.** This page describes how the design-first workflow is meant to work. None of it has been seen working in a real Claude Code session yet, and parts are still being built. [How each capability was verified](verification-status.md) says what was verified and how.
 
 Before anything is built, DevPilot can design what the user will see, the data behind it and the contracts between the parts, and ask you to approve each of them. Builders then work against the approved versions, and reviewers check the code against them.
 
