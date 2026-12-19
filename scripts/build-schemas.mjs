@@ -239,6 +239,13 @@ const schemas = {
         flakyThreshold: int(1, 1, 20, 'Changes of result between separate runs on the same content before a check is flaky. A pass on a retry alone never counts'),
         metrics: bool(true, 'Show performance metrics measured from the recorded state. They stay on this computer. Off hides them'),
       }),
+      migrations: obj({
+        verifyCommand: list([], { type: 'string', minLength: 1 }, 'Command that applies the migrations to a disposable development database and checks the result. DevPilot never connects to a database itself; without this command nothing is verified, and with it delivery waits for a passing run'),
+        environment: oneOf('development', ['development', 'test', 'shared', 'staging', 'production'], 'The database verifyCommand runs against. Any other than development or test needs the user\'s typed approval for each run'),
+        paths: list([], undefined, 'More files or folders (globs) that hold migrations, besides the places of the supported tools'),
+        baseBranch: str('', 'The branch whose migrations count as history. Empty: the first delivery target, then main or master'),
+        timeoutSeconds: int(600, 1, 7200, 'Time limit of verifyCommand'),
+      }),
       policy: { ...policyDef, description: 'The project policy. It can make the organization policy stricter, never weaker. See docs/policies.md' },
     }),
   },

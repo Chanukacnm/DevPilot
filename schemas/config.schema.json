@@ -1132,6 +1132,53 @@
         }
       }
     },
+    "migrations": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "verifyCommand": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Command that applies the migrations to a disposable development database and checks the result. DevPilot never connects to a database itself; without this command nothing is verified, and with it delivery waits for a passing run"
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "development",
+            "test",
+            "shared",
+            "staging",
+            "production"
+          ],
+          "default": "development",
+          "description": "The database verifyCommand runs against. Any other than development or test needs the user's typed approval for each run"
+        },
+        "paths": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "description": "More files or folders (globs) that hold migrations, besides the places of the supported tools"
+        },
+        "baseBranch": {
+          "type": "string",
+          "default": "",
+          "description": "The branch whose migrations count as history. Empty: the first delivery target, then main or master"
+        },
+        "timeoutSeconds": {
+          "type": "integer",
+          "default": 600,
+          "minimum": 1,
+          "maximum": 7200,
+          "description": "Time limit of verifyCommand"
+        }
+      }
+    },
     "policy": {
       "type": "object",
       "additionalProperties": false,

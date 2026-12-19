@@ -63,6 +63,8 @@ devpilot decisions              questions with what each option leads to, risks,
 devpilot decision add --question "..." --option A --option B --consequence "..." --consequence "..." --recommended A --risk "..." --authority "external:finance team"
 devpilot config set <key> <value>
 devpilot plan apply plan.json   use a plan you wrote yourself
+devpilot migrations check       changed migrations, what each needs, and whether delivery is held (experimental, see migrations.md)
+devpilot env [--write]          propose a local development environment; --write creates only missing files (experimental, see dev-environment.md)
 ```
 
 Add `--json` for output that programs can read. How each figure is counted is in [progress](progress.md).

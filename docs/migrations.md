@@ -1,0 +1,90 @@
+# Database migrations
+
+> **Experimental.** Migration governance is covered by unit and command-line tests only, with migration files written by the tests. It has not been seen working on a real project, against a real database or in a real Claude Code session yet. The reading of migrations is a heuristic: it is described below with what it misses. [How each capability was verified](verification-status.md) will list it once there is evidence.
+
+DevPilot reads the migration files of a project and decides what a change needs before it is delivered. It never connects to a database, never reads `.env` files or secret values, never takes a backup and never writes a down migration.
+
+```text
+devpilot migrations [show]                    every migration file, its tool, what it does and its way back
+devpilot migrations check [--base <ref>]      the migrations changed against the base branch, and what each one needs (exit 1 while delivery is held)
+devpilot migrations authorize <file>          ask you to allow a destructive migration or a change to migration history
+devpilot migrations authorize --run           ask you to allow one run of the verification command outside development
+devpilot migrations verify [--base <ref>]     run migrations.verifyCommand and record it as evidence
+```
+
+## Which files are migrations
+
+| Tool | Files |
+| --- | --- |
+| Prisma | `prisma/migrations/*/migration.sql` |
+| Knex, Sequelize, TypeORM | `.js` and `.ts` files in a `migrations` or `migration` folder (named after the library the file uses) |
+| Django | `migrations/0001_*.py` |
+| Alembic | `alembic/versions/*.py`, `migrations/versions/*.py` |
+| Rails | `db/migrate/*.rb` |
+| Flyway | `V1__*.sql`, undo files `U1__*.sql`, repeatable `R__*.sql` |
+| Liquibase | `changelog*.xml`, `.yaml`, `.json` or `.sql`, and files in `changelog` or `changesets` folders |
+| EF Core | `Migrations/*.cs`, without `.Designer.cs` and the model snapshot |
+| golang-migrate | `*.up.sql` and `*.down.sql` |
+| SQL folders | `.sql` files in `migrations`, `migrate`, `db/migrations`, `schema/migrations` or `sql/migrations` |
+
+Add other places with `migrations.paths`, a list of globs. Files under `node_modules`, `vendor`, `dist`, `build` and `.devpilot` are never read.
+
+## What counts as destructive
+
+Each SQL statement is read on its own, in one pass over the file: comments are left out and the contents of strings are ignored. Code migrations are read for the calls of their libraries, and SQL inside their strings (raw queries, Rails heredocs, Django `RunSQL`) is read statement by statement.
+
+| Operation | Needs your typed approval | Needs a backup |
+| --- | --- | --- |
+| `DROP TABLE`, dropping a model or collection | yes | yes |
+| `DROP SCHEMA`, `DROP DATABASE` | yes | yes |
+| Dropping a column | yes | yes |
+| `TRUNCATE` | yes | yes |
+| `DELETE` or `UPDATE` without `WHERE` | yes | yes |
+| A column type change. The current type is not read, so every type change counts as narrowing | yes | yes |
+| Renaming a table or column | yes | no |
+| A column made `NOT NULL` without a default | yes | no |
+| Dropping an index, constraint, view or other object | no, it is reported | no |
+
+The down part of a migration (Knex and Sequelize `down`, Alembic `downgrade`, Rails `down`, EF Core `Down`, goose and dbmate down sections, Liquibase rollback blocks, `.down.sql` and Flyway undo files) is its way back, not a change, and is not counted.
+
+**An edit to migration history is a finding of its own.** A migration that exists on the base branch and is changed or removed needs your typed approval too, even when nothing in it is destructive: a database that ran the old version will not run it again. Only a change of content counts; line endings do not.
+
+What the reading misses: SQL built at run time, statements in stored procedures that are only defined, multi-line calls in some libraries, and the previous type of a column. When it is unsure it counts an operation as destructive rather than safe.
+
+## Approval
+
+A destructive migration or a change to migration history is held until you approve it by typing `approve A-n` in the chat. A choice in a dialog, an answer from an agent or the dashboard never counts. The approval is bound to the content hash of that file: any later edit needs a new approval, and `devpilot migrations check` says that the earlier approval was for an older version.
+
+When a backup is needed, the request says so, and approving it also records your confirmation that a current backup exists, or that losing the data is acceptable. DevPilot takes no backup itself.
+
+## Delivery
+
+Before a pull request is created or extended, DevPilot reads the migrations that the delivered commits change, from Git, and holds delivery with one blocker while any of them needs an approval that is missing, or, when `migrations.verifyCommand` is set, has no passing run with its current content. The blocker names each file and its remedy, and is resolved once the gate passes. This gate is in addition to the security gate; neither weakens the other.
+
+## Verification against a development database
+
+DevPilot verifies migrations only by running the command you configure:
+
+```json
+{ "migrations": { "verifyCommand": ["npm", "run", "migrate:test"], "environment": "development" } }
+```
+
+The command should apply the migrations to a disposable development database, check the result and exit 0. `devpilot migrations verify` runs it in the project folder with `DEVPILOT_MIGRATIONS_ENVIRONMENT` set, and records the command, the exit code, the duration and the output with secrets removed, together with the content hash of each changed migration. Delivery then needs a passing run for the current content of every changed migration. Without a command, nothing is verified and DevPilot says so.
+
+A run against anything but a `development` or `test` database needs your typed approval of that exact run (`devpilot migrations authorize --run`), and the approval counts for one run. A command whose words name production, staging, live, UAT or a shared database counts as such a run even when `environment` says `development`.
+
+## Way back
+
+`show` and `check` report for each migration whether a way back exists, and where: a down part in the file, a separate down or undo file, a framework that reverses the operations by itself (Django, Rails `change`, some Liquibase changes), or none. A down part that only raises an error is reported as irreversible, and an empty one as none. Prisma Migrate writes no down migrations. DevPilot never writes one for you.
+
+## Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `migrations.verifyCommand` | none | The verification command, as a list of words |
+| `migrations.environment` | `development` | The database that command runs against: `development`, `test`, `shared`, `staging` or `production` |
+| `migrations.paths` | none | More places with migrations (globs) |
+| `migrations.baseBranch` | first delivery target, then `main` or `master` | The branch whose migrations count as history |
+| `migrations.timeoutSeconds` | 600 | Time limit of the command |
+
+The local development environment, with a local database for this command, is described in [development environment](dev-environment.md).

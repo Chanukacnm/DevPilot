@@ -39,6 +39,8 @@ import { checkDeployment, phaseText, readinessText, requestDeploymentApproval } 
 import { contractDrift, contractText } from '../src/lib/contract.mjs';
 import { dependencyGraph, graphData, graphText, impactOf, impactText, traceOf, traceText } from '../src/lib/graph.mjs';
 import { knowledgeText, readKnowledge, refreshKnowledge } from '../src/lib/knowledge.mjs';
+import { authorizeMigration, checkMigrations, checkText, listMigrations, migrationsListText, verifyMigrations, migrationRunText } from '../src/lib/migrations.mjs';
+import { devEnvText, planDevEnv, writeDevEnv } from '../src/lib/devenv.mjs';
 
 const [, , command = 'help', ...rest] = process.argv;
 const flags = {}; const words = [];
@@ -107,7 +109,7 @@ const commands = {
   report() { const ctx = project(); const text = finalReport(ctx); writeDocuments(ctx); const f = path.join(ctx.root, '.devpilot', 'docs', 'REPORT.md'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, redact(text)); print(`${text}\nSaved as ${f}`); },
   metrics() { const ctx = project(); json(metrics(ctx)); },
   show() {
-    const ctx = project(); const d = ctx.state; const id = need(words[0], 'An ID'); const hit = ['items', 'findings', 'reviews', 'workers', 'evidence', 'decisions', 'blockers', 'approvals', 'prs', 'commits', 'instructions', 'sources', 'capabilities', 'patterns', 'stages', 'snapshots', 'wakeups', 'security', 'ciFailures'].map((c) => d[c]?.[id]).find(Boolean);
+    const ctx = project(); const d = ctx.state; const id = need(words[0], 'An ID'); const hit = ['items', 'findings', 'reviews', 'workers', 'evidence', 'decisions', 'blockers', 'approvals', 'prs', 'commits', 'instructions', 'sources', 'capabilities', 'patterns', 'stages', 'snapshots', 'wakeups', 'security', 'ciFailures', 'migrations'].map((c) => d[c]?.[id]).find(Boolean);
     if (!hit) fail('UNKNOWN_ID', `Nothing has the ID ${id}.`); json(d.items[id] ? { ...hit, phases: phases(hit), reviews: reviewsOf(d, hit), findings: findingsOf(d, hit) } : hit);
   },
   tasks() { const ctx = project(); const o = overview(ctx); const list = o.tasks.filter((t) => !words[0] || t.group === words[0] || t.workstream === words[0]); show(list, list.map((t) => `${t.id.padEnd(10)} ${t.status.padEnd(26)} ${t.title}${t.cycle ? `  [${t.cycle}/${t.cycles} reviews${t.findings.open ? `, ${t.findings.open} open` : ''}]` : ''}${t.detail ? `\n           ${t.detail}` : ''}`).join('\n') || 'No tasks'); },
@@ -271,6 +273,21 @@ const commands = {
     if (words[0] === 'trace') { const t = traceOf(g, need(words[1], 'A requirement ID')); show(t, traceText(t)); if (!t.known || t.gaps.length) process.exitCode = 1; return; }
     show(graphData(g, { knowledge: k, recheck }), graphText(g, { knowledge: k, recheck }));
   },
+  // Migration governance. Reads files and Git only, never a database: "verify" runs the configured command, nothing else.
+  async migrations() {
+    const ctx = project(); const sub = words[0] ?? 'show'; const base = str(flags.base) || null;
+    if (sub === 'show' || sub === 'list') { const r = listMigrations(ctx); return show(r, migrationsListText(r)); }
+    if (sub === 'check') { const r = checkMigrations(ctx, { base }); show(r, checkText(r, ctx.state)); if (!r.gate.ok) process.exitCode = 1; return undefined; }
+    if (sub === 'authorize') { const a = authorizeMigration(ctx, { file: words[1] ?? null, run: flags.run === true, base }); return print(`Waiting for the user: ${a.id}. ${a.title}. Only a typed answer counts: approve ${a.id}`); }
+    if (sub === 'verify') { const rec = await verifyMigrations(ctx, { base }); show(rec, migrationRunText(rec)); if (!rec.ok) process.exitCode = 1; return undefined; }
+    return fail('USAGE', 'Use: devpilot migrations [show]   or: devpilot migrations check [--base <ref>]   or: devpilot migrations authorize <file> | --run   or: devpilot migrations verify');
+  },
+  // The local development environment. A dry run unless --write, which only creates files that do not exist.
+  env() {
+    const found = findRoot(process.cwd()); const root = found ?? process.cwd(); const git = new Git(root);
+    const plan = planDevEnv(root, { git: git.isRepo() ? git : null }); const written = flags.write ? writeDevEnv(root, plan) : null;
+    show({ ...plan, written }, devEnvText(plan, written));
+  },
   impact() { const ctx = project(); need(words.length, 'An ID or a file'); const k = refreshKnowledge(ctx); const r = impactOf(dependencyGraph(ctx, { knowledge: k }), words); show(r, impactText(r)); },
   log() { const ctx = project(); print(ctx.store.recent(Number(words[0]) || 30).map((e) => `${e.ts.slice(0, 19).replace('T', ' ')}  ${e.summary ?? e.type}`).join('\n')); },
   help() { print(`devpilot <command>
@@ -293,6 +310,8 @@ Policy      policy [show], policy check (exit 1 on a violation), policy accept
 Audit       audit verify [--anchor <hash>] (exit 1 on a break), audit export [--since ISO] [--out file]
 CI/CD       ci generate [--provider github|azure] [--write] (dry run by default; never overwrites), ci failures, contract (exit 1 drift, 3 not checked)
 Readiness   readiness [show], readiness authorize, readiness check deployed|verified (runs the configured command; exit 1 when not confirmed)
+Migrations  migrations [show], migrations check [--base ref] (exit 1 while delivery is held), migrations authorize <file> | --run, migrations verify (experimental)
+Dev env     env [--write] (dry run by default; only creates missing files, installs and starts nothing; experimental)
 
 Add --json for machine-readable output. Approvals are given by the user in the chat: approve A-1`); },
 };

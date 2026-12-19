@@ -48,6 +48,11 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `reliability.totalTimeoutSeconds` | 0 | The longest all attempts of one check may take together. A retry that could pass it is not started, and the record says so. 0: each attempt has the check's own time limit |
 | `reliability.flakyThreshold` | 1 | Changes of result between separate runs on the same content before a check is flaky. A pass on a retry alone never counts |
 | `reliability.metrics` | on | Performance figures measured from the recorded state, shown in the report. They stay on this computer |
+| `migrations.verifyCommand` | | Command, as a list of words, that applies the migrations to a disposable development database and checks them. Once set, delivery needs a passing run for every changed migration. See [database migrations](migrations.md) |
+| `migrations.environment` | development | The database that command runs against. Any but development or test needs your typed approval of each run |
+| `migrations.paths` | | More places with migration files (globs) |
+| `migrations.baseBranch` | | The branch whose migrations count as history. Empty: the first delivery target, then main or master |
+| `migrations.timeoutSeconds` | 600 | Time limit of the verification command |
 
 ## Pull requests
 
