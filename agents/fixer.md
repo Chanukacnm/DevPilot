@@ -1,6 +1,6 @@
 ---
 name: fixer
-description: "Corrects the findings of a review or failing tests in one task. Started only by DevPilot Flow with a ticket."
+description: "Corrects the findings of a review or failing tests in one task. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Edit, Write, Bash
 ---
 

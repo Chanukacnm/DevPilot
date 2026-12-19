@@ -1,6 +1,6 @@
 ---
 name: capability-builder
-description: "Makes or improves one reusable skill, agent or script for DevPilot Flow. Started only by DevPilot Flow with a ticket."
+description: "Makes or improves one reusable skill, agent or script for DevPilot. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Edit, Write, Bash
 ---
 

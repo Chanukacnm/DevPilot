@@ -5,6 +5,11 @@
 //   expanded: the change touches a sensitive area, so the files that depend on it are included.
 //   confirm:  nothing changed. A short independent check with one focus, reusing valid evidence.
 //
+// Every cycle, in every mode, also carries one review responsibility (see RESPONSIBILITIES and responsibilityOf): R1
+// requirements, R2 architecture, R3 security, R4 performance and edge cases, R5 final integration and acceptance. The mode
+// decides what is looked at; the responsibility decides how it is judged. A delta review keeps its changed-file scope and
+// judges that change through its responsibility.
+//
 // Finding states: OPEN -> FIXED -> VERIFIED, or FIXED -> REOPENED when the check fails. OPEN -> DISPUTED -> WITHDRAWN or
 // REOPENED. OPEN, REOPENED or DISPUTED -> ACCEPTED_RISK with the user's approval. OPEN, REOPENED, FIXED or DISPUTED ->
 // SUPERSEDED when a later review reports a finding that replaces it. A superseded finding stays on record and names its
@@ -15,8 +20,42 @@ import { move } from './lifecycle.mjs';
 import { approvalCheck, earlyExitApproved, requestApproval } from './approvals.mjs';
 import { currentTree } from './workspace.mjs';
 import { latestResult, taskSelection } from './testing.mjs';
+import { VISUAL_CATEGORY } from './visual.mjs';
 
-export const FOCUS = ['requirements coverage and correct behaviour', 'security, privacy and permissions', 'error handling, concurrency and regression risk', 'final acceptance of every criterion'];
+/** The five review responsibilities. Cycle n carries Rn when five or more cycles are configured. */
+export const RESPONSIBILITIES = {
+  R1: 'requirements and functional correctness: every requirement and acceptance criterion is implemented and behaves correctly',
+  R2: 'architecture and code quality: alignment with the design, maintainability, standards, modularity, reuse and dependency boundaries',
+  R3: 'security and data integrity: authentication and authorization, input validation, tenant isolation, secrets and database integrity',
+  R4: 'performance and edge cases: performance, concurrency, failure handling, edge cases, resource use and scalability',
+  R5: 'final integration and acceptance: cross-layer integration, resolved findings, test evidence, every acceptance criterion and delivery readiness',
+};
+/** The responsibility texts in order. Kept under its old name for readers of earlier versions. */
+export const FOCUS = Object.values(RESPONSIBILITIES);
+const IDS = Object.keys(RESPONSIBILITIES);
+// With fewer than five cycles, R1 stays first and R5 last, and the others are kept in this order of importance: security is
+// never dropped, then performance and edge cases, then architecture. A responsibility that has no cycle of its own is merged
+// into the kept cycle before it. So 3 cycles are R1 (+R2), R3 (+R4), R5; 4 cycles are R1 (+R2), R3, R4, R5; 2 cycles are
+// R1 (+R2, R3, R4), R5. One cycle is a full review that is also final: R1 covering all five.
+const KEEP = ['R1', 'R5', 'R3', 'R4', 'R2'];
+/**
+ * The responsibility of a review cycle: { responsibility, covers, lens }. covers lists every responsibility the cycle is
+ * answerable for (its own and the merged ones), lens is their text. Cycles after the configured number (extra cycles before
+ * an escalation) repeat the final responsibility. More than five cycles repeat R1 to R4 before the final R5.
+ */
+export function responsibilityOf(cycle, cycles) {
+  const n = Math.max(1, cycles | 0); const c = Math.max(1, cycle | 0);
+  let own; let covers;
+  if (n === 1 && c === 1) { own = 'R1'; covers = [...IDS]; }
+  else if (c >= n) { own = 'R5'; covers = ['R5']; }
+  else if (n >= 5) { own = IDS[(c - 1) % 4]; covers = [own]; }
+  else {
+    const kept = IDS.filter((r) => KEEP.slice(0, n).includes(r)); own = kept[c - 1];
+    // The dropped ones that come after this cycle's responsibility and before the next kept one.
+    const next = kept[c] ?? 'R6'; covers = IDS.filter((r) => r === own || (!kept.includes(r) && r > own && r < next));
+  }
+  return { responsibility: own, covers, lens: covers.map((r) => `${r} ${RESPONSIBILITIES[r]}`).join('; ') };
+}
 const OPEN = new Set(['OPEN', 'REOPENED']);
 /** Waiting for an independent check: a fix was made, or the fixer showed that the finding is wrong. */
 export const UNCHECKED = new Set(['FIXED', 'DISPUTED']);
@@ -24,13 +63,19 @@ export const UNCHECKED = new Set(['FIXED', 'DISPUTED']);
 export const SUPERSEDABLE = new Set(['OPEN', 'REOPENED', 'FIXED', 'DISPUTED']);
 
 export const findingsOf = (d, item) => Object.values(d.findings).filter((f) => f.item === item.id);
+/**
+ * Failing checks and problems the engine found are corrected, never accepted. The exception is a visual difference that
+ * is not must-fix (within three times the threshold of its check): the severity setting decides about it, and the user
+ * may accept its risk.
+ */
+export const correctedOnly = (f) => ['test', 'engine'].includes(f.source) && !(f.category === VISUAL_CATEGORY && !f.must);
 /** Failing checks, problems the engine found and unmet criteria always block, whatever the severity setting says. */
-export const isBlocking = (ctx, f) => ['test', 'engine'].includes(f.source) || !!f.must || ctx.config.review.blocking.includes(f.severity);
+export const isBlocking = (ctx, f) => correctedOnly(f) || !!f.must || ctx.config.review.blocking.includes(f.severity);
 export const openBlocking = (ctx, d, item) => findingsOf(d, item).filter((f) => OPEN.has(f.status) && isBlocking(ctx, f));
 export const reviewsOf = (d, item) => Object.values(d.reviews).filter((r) => r.item === item.id && r.round === (item.round ?? 0)).sort((a, b) => a.cycle - b.cycle);
 
 /** Changed files in a sensitive area. Tests and documents about such an area are not the area itself. */
-export const sensitiveFiles = (ctx, files) => files.filter((f) => matchesAny(f, ctx.config.review.expandOn) && !/\.(?:md|mdx|rst|txt|adoc)$/i.test(f) && !/(^|\/)(?:tests?|__tests__)\/|[._-](?:test|spec)\.[\w]+$|(^|\/)test_[^/]*\.py$/i.test(f));
+export const sensitiveFiles = (ctx, files) => files.filter((f) => matchesAny(f, ctx.config.review.expandOn, { nocase: true }) && !/\.(?:md|mdx|rst|txt|adoc)$/i.test(f) && !/(^|\/)(?:tests?|__tests__)\/|[._-](?:test|spec)\.[\w]+$|(^|\/)test_[^/]*\.py$/i.test(f));
 
 export function addFinding(ctx, d, emit, item, f) {
   // A reviewer who reports a risk the user accepted again does not start the fixing over.
@@ -56,7 +101,7 @@ export function setFinding(ctx, f, status, note = '') {
 export function askToAcceptRisk(ctx, d, emit, id, reason) {
   const f = d.findings[id]; if (!f) fail('UNKNOWN_FINDING', `There is no finding ${id}.`);
   if (!OPEN.has(f.status) && f.status !== 'DISPUTED') fail('NOT_OPEN', `${id} is ${f.status.toLowerCase()}, so there is no risk to accept.`);
-  if (['test', 'engine'].includes(f.source) || f.must || f.requirement) fail('MUST_BE_FIXED', `${id} is a failing check, a problem of the change itself or an unmet criterion. It has to be corrected.`);
+  if (correctedOnly(f) || f.must || f.requirement) fail('MUST_BE_FIXED', `${id} is a failing check, a problem of the change itself or an unmet criterion. It has to be corrected.`);
   if (!String(reason ?? '').trim()) fail('NO_REASON', 'Say why the remaining risk is acceptable (--reason).');
   return requestApproval(ctx, d, emit, { kind: 'accept-risk', title: `Accept the remaining risk of ${id}: ${clip(f.title, 120)}`, item: f.item, decision: id, binding: `${id}:${f.history.length}`, details: [`Severity ${f.severity}. ${clip(f.actual || f.title, 200)}`, `Reason: ${clip(reason, 300)}`, 'The finding stays on record as accepted risk, and the task can be verified without its correction'] });
 }
@@ -96,19 +141,28 @@ function replacements(ctx, d, item, findings) {
   return out;
 }
 
-/** What the next review has to look at. Calculated from snapshots, never from what an agent says it changed. */
+/**
+ * What the next review has to look at. Calculated from snapshots, never from what an agent says it changed.
+ * responsibility, covers and lens say how it is judged (every mode). focus keeps its earlier meaning for the packet: the
+ * single thing a confirmation checks, or what the final standard cycle confirms; null otherwise.
+ * securitySensitive: the task is high risk or its changed files touch a sensitive area, so a security cycle needs the
+ * security reviewer.
+ */
 export function reviewScope(ctx, d, item) {
   const snap = d.snapshots[item.snapshot];
-  const cycle = item.cycle + 1;
+  const cycle = item.cycle + 1; const cycles = ctx.config.review.cycles;
   const done = reviewsOf(d, item); const last = done.at(-1);
   const pending = findingsOf(d, item).filter((f) => UNCHECKED.has(f.status));
-  if (!last) return { cycle, mode: 'full', from: item.base, to: snap.commit, files: snap.files, pending, focus: null };
+  const r = responsibilityOf(cycle, cycles); const final = cycle >= cycles ? r.lens : null;
+  const securitySensitive = item.risk === 'high' || sensitiveFiles(ctx, snap.files ?? []).length > 0;
+  const lens = { ...r, securitySensitive };
+  if (!last) return { cycle, mode: 'full', from: item.base, to: snap.commit, files: snap.files, pending, focus: null, ...lens };
   const prev = d.snapshots[last.snapshot];
-  if (prev.tree === snap.tree) return { cycle, mode: 'confirm', from: prev.commit, to: snap.commit, files: [], pending, focus: FOCUS[Math.max(0, cycle - 2) % FOCUS.length] };
-  if (prev.base !== snap.base) return { cycle, mode: 'expanded', from: snap.base, to: snap.commit, files: snap.files, pending, sensitive: [], moved: true, focus: cycle >= ctx.config.review.cycles ? FOCUS.at(-1) : null };
+  if (prev.tree === snap.tree) return { cycle, mode: 'confirm', from: prev.commit, to: snap.commit, files: [], pending, focus: r.lens, ...lens };
+  if (prev.base !== snap.base) return { cycle, mode: 'expanded', from: snap.base, to: snap.commit, files: snap.files, pending, sensitive: [], moved: true, focus: final, ...lens };
   const files = ctx.git.changedBetween(prev.commit, snap.commit);
   const sensitive = sensitiveFiles(ctx, files);
-  return { cycle, mode: sensitive.length || item.risk === 'high' ? 'expanded' : 'delta', from: prev.commit, to: snap.commit, files, pending, sensitive, focus: cycle >= ctx.config.review.cycles ? FOCUS.at(-1) : null };
+  return { cycle, mode: sensitive.length || item.risk === 'high' ? 'expanded' : 'delta', from: prev.commit, to: snap.commit, files, pending, sensitive, focus: final, ...lens, securitySensitive: securitySensitive || sensitive.length > 0 };
 }
 
 /** Record a finished review. Incomplete or inconsistent results are refused, so the cycle has to be done properly. */
@@ -159,8 +213,9 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
     f.verification = { cycle: scope.cycle, result: v.result, evidence: v.evidence, worker: worker.id };
   }
   // A finding of a cycle about security, or of the security reviewer, is a security finding whatever its title says.
-  const dimension = worker.agent === 'security-reviewer' || /security/.test(scope.focus ?? '') ? 'security' : null;
-  const created = result.findings.map(({ supersedes, ...f }) => addFinding(ctx, d, emit, item, { ...f, ...(dimension && !f.dimension ? { dimension } : {}), cycle: scope.cycle, worker: worker.id }));
+  const dimension = worker.agent === 'security-reviewer' || scope.responsibility === 'R3' ? 'security' : null;
+  // Each finding keeps the responsibility of the cycle that raised it.
+  const created = result.findings.map(({ supersedes, ...f }) => addFinding(ctx, d, emit, item, { ...f, ...(dimension && !f.dimension ? { dimension } : {}), cycle: scope.cycle, responsibility: scope.responsibility, worker: worker.id }));
   // Before the criteria are counted, so a criterion that only the replaced finding covered is not left without one.
   for (const [id, i] of replaced) if (d.findings[id] !== created[i]) supersede(ctx, d, emit, d.findings[id], created[i]);
   for (const a of item.acceptance) {
@@ -169,17 +224,17 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
     Object.assign(a, { result: r.result, evidence: r.evidence, cycle: scope.cycle });
     const open = findingsOf(d, item).some((f) => OPEN.has(f.status) && isBlocking(ctx, f) && f.requirement === a.id);
     if (r.result !== 'MET' && !open && !blockingNew.some((f) => f.requirement === a.id)) {
-      created.push(addFinding(ctx, d, emit, item, { severity: 'high', must: true, title: `${a.id} is ${r.result.toLowerCase().replace('_', ' ')}`, category: 'requirements', requirement: a.id, expected: a.text, actual: r.evidence, evidence: r.evidence, cycle: scope.cycle, worker: worker.id }));
+      created.push(addFinding(ctx, d, emit, item, { severity: 'high', must: true, title: `${a.id} is ${r.result.toLowerCase().replace('_', ' ')}`, category: 'requirements', requirement: a.id, expected: a.text, actual: r.evidence, evidence: r.evidence, cycle: scope.cycle, responsibility: scope.responsibility, worker: worker.id }));
     }
   }
   const id = `${item.id}-R${item.round ? `${item.round}.` : ''}${scope.cycle}`;
   const open = openBlocking(ctx, d, item);
   d.reviews[id] = {
-    id, item: item.id, round: item.round ?? 0, cycle: scope.cycle, mode: scope.mode, focus: scope.focus, snapshot: item.snapshot, from: scope.from, to: scope.to, files: scope.files, worker: worker.id, agentId: agentId ?? null, runtime: !!runtime,
+    id, item: item.id, round: item.round ?? 0, cycle: scope.cycle, mode: scope.mode, responsibility: scope.responsibility, covers: scope.covers, focus: scope.lens, snapshot: item.snapshot, from: scope.from, to: scope.to, files: scope.files, worker: worker.id, agentId: agentId ?? null, runtime: !!runtime,
     verdict: open.length ? 'changes_requested' : 'pass', stated: result.verdict, summary: result.summary, findings: created.map((f) => f.id), verified: pending.filter((f) => f.status === 'VERIFIED').map((f) => f.id), reopened: reopened.map((f) => f.id), superseded: [...replaced.keys()],
     packetBytes: worker.packetBytes ?? null, startedAt: worker.startedAt ?? worker.createdAt, at,
   };
-  emit('review.finished', { item: item.id, summary: `Review ${scope.cycle}/${ctx.config.review.cycles} (${scope.mode}): ${open.length ? `${open.length} finding(s) to fix` : 'clean'}` });
+  emit('review.finished', { item: item.id, summary: `Review ${scope.cycle}/${ctx.config.review.cycles} (${scope.mode}, ${scope.responsibility}): ${open.length ? `${open.length} finding(s) to fix` : 'clean'}` });
 
   if (open.length) {
     const limit = ctx.config.review.cycles + ctx.config.review.extraCycles;

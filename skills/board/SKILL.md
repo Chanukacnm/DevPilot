@@ -1,6 +1,6 @@
 ---
 name: board
-description: "Open the local read-only dashboard of a DevPilot Flow project. Use for /devpilot:board."
+description: "Open the local read-only dashboard of a DevPilot project. Use for /devpilot:board."
 ---
 
 # Dashboard

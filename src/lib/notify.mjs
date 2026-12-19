@@ -15,9 +15,9 @@ export function notices(ctx, d = ctx.state) {
   // Critical findings, and high ones about security, are told at once.
   for (const f of Object.values(d.findings)) if ((f.severity === 'critical' || (f.severity === 'high' && /security|secret|auth|permission|injection|privacy/i.test(`${f.category ?? ''} ${f.dimension ?? ''} ${f.title}`))) && ['OPEN', 'REOPENED'].includes(f.status)) add(`finding:${f.id}`, `${f.severity === 'critical' ? 'Critical' : 'High security'} finding in ${f.item}: ${f.title}`);
   for (const i of Object.values(d.items)) if (i.leftOut?.length) add(`left:${i.id}:${i.leftOut.length}`, `${i.id} leaves out ${i.leftOut.slice(0, 3).join(', ')}: changed while it ran, but not by its agent. Commit it yourself if it belongs to the change`);
-  // Changes to the branch made outside DevPilot Flow. With delivery off nobody is asked about them, so they are told here.
+  // Changes to the branch made outside DevPilot. With delivery off nobody is asked about them, so they are told here.
   const hold = d.meta.branch?.hold; if (hold) add(`hold:${hold.at}`, `Delivery is on hold: ${hold.reason}. Look at the branch, then run "devpilot delivery retry"`);
-  for (const c of Object.values(d.commits ?? {})) if (c.status === 'unexpected' && !c.asked) add(`unexpected:${c.sha}`, `Commit ${c.sha.slice(0, 10)} ("${c.subject}") was not made by DevPilot Flow. It was not reviewed and is kept out of delivery`);
+  for (const c of Object.values(d.commits ?? {})) if (c.status === 'unexpected' && !c.asked) add(`unexpected:${c.sha}`, `Commit ${c.sha.slice(0, 10)} ("${c.subject}") was not made by DevPilot. It was not reviewed and is kept out of delivery`);
   for (const w of Object.values(d.workers)) if (w.failed) add(`worker:${w.id}`, `An agent stopped without a result: ${w.item ?? w.stage}. Its task is started again`);
   for (const p of Object.values(d.prs)) if (p.id) {
     add(`pr:${p.key}:created`, `Pull request created for ${p.target}: ${p.title}${p.url ? ` (${p.url})` : ''}`);
@@ -45,6 +45,6 @@ export function desktopNotices(ctx, { start = spawn, platform = process.platform
   if (!ctx.config.notifications.desktop || !DESKTOP[platform]) return 0;
   const list = takeNotices(ctx, 'desktop'); if (!list.length) return 0;
   const [cmd, args] = DESKTOP[platform]; const text = list.slice(0, 4).map((n) => n.text).join('\n') + (list.length > 4 ? `\nand ${list.length - 4} more` : '');
-  try { const c = start(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, DEVPILOT_TITLE: clip(ctx.config.project.name || 'DevPilot Flow', 60), DEVPILOT_TEXT: clip(text, 250) } }); c.on?.('error', () => {}); c.unref?.(); } catch { /* a missing notice never stops work */ }
+  try { const c = start(cmd, args, { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, DEVPILOT_TITLE: clip(ctx.config.project.name || 'DevPilot', 60), DEVPILOT_TEXT: clip(text, 250) } }); c.on?.('error', () => {}); c.unref?.(); } catch { /* a missing notice never stops work */ }
   return list.length;
 }

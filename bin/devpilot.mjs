@@ -7,13 +7,15 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DevPilotError, clip, fail, hashOf, insideRoot, nowIso, readJson, redact, redactDeep, writeJson } from '../src/lib/util.mjs';
 import { FOREIGN, claimCoordinator, createContext, findRoot, foreignState, releaseCoordinator } from '../src/lib/context.mjs';
-import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages } from '../src/lib/bootstrap.mjs';
+import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages, workflowStages } from '../src/lib/bootstrap.mjs';
 import { activate, deactivate, inspectPlugins, restrict, unrestrict } from '../src/lib/activation.mjs';
-import { advance, run, saveCheckpoint, setRun } from '../src/lib/engine.mjs';
+import { advance, reconcile, run, saveCheckpoint, setRun } from '../src/lib/engine.mjs';
 import { addBlocker, addDecision, analyseBlocker, blockedBy, blockerView, decisionView, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
 import { briefing, waitingFor } from '../src/lib/continuation.mjs';
 import { finalReport, metrics, overview, progress, statusText } from '../src/lib/report.mjs';
-import { configFile, normaliseConfig, saveConfig } from '../src/lib/config.mjs';
+import { WORKFLOWS, WORKFLOW_NAMES, configFile, normaliseConfig, recommendWorkflow, requestedModel, saveConfig, withWorkflow } from '../src/lib/config.mjs';
+import { detectProject } from '../src/lib/detect.mjs';
+import { Git } from '../src/lib/git.mjs';
 import { ancestors, leaves } from '../src/lib/plan.mjs';
 import { phases } from '../src/lib/lifecycle.mjs';
 import { checkAmend, finishMerge, retryRoute } from '../src/lib/delivery.mjs';
@@ -27,6 +29,8 @@ import { GIT_BUSY } from '../src/lib/workers.mjs';
 import { writeDocuments } from '../src/lib/documents.mjs';
 import { exportProfile, loadProfile, shippedProfiles } from '../src/lib/profiles.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
+import { exportAudit, verifyChain, verifyText } from '../src/lib/audit.mjs';
+import { auditDependencies, auditText, checkLicences, inventory, licencePolicy, licenceReport, writeSbom } from '../src/lib/supply.mjs';
 
 const [, , command = 'help', ...rest] = process.argv;
 const flags = {}; const words = [];
@@ -44,9 +48,9 @@ const write = (s) => process.stdout.write(`${s}\n`);
 const print = (s) => write(redact(s));
 const json = (v) => write(JSON.stringify(redactDeep(v), null, 2));
 const show = (v, text) => (flags.json ? json(v) : print(text));
-const project = () => { const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot Flow yet. Run /devpilot:start or /devpilot:init.'); const ctx = createContext(root); if (!ctx.store.exists) fail('NOT_INITIALISED', 'This folder has settings but is not set up on this computer yet. Run /devpilot:start or /devpilot:init.'); if (foreignState(ctx)) fail('FOREIGN_STATE', FOREIGN); return ctx; };
+const project = () => { const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet. Run /devpilot:start or /devpilot:init.'); const ctx = createContext(root); if (!ctx.store.exists) fail('NOT_INITIALISED', 'This folder has settings but is not set up on this computer yet. Run /devpilot:start or /devpilot:init.'); if (foreignState(ctx)) fail('FOREIGN_STATE', FOREIGN); return ctx; };
 /** Active by itself only the first time. What the user turned off stays off until they turn it on. */
-const ensureActive = (ctx) => { const a = ctx.state.meta.activation; if (a?.status === 'INACTIVE') fail('INACTIVE', 'DevPilot Flow was turned off for this project. The user can turn it on with /devpilot:activate.'); if (a?.status !== 'ACTIVE') activate(ctx); };
+const ensureActive = (ctx) => { const a = ctx.state.meta.activation; if (a?.status === 'INACTIVE') fail('INACTIVE', 'DevPilot was turned off for this project. The user can turn it on with /devpilot:activate.'); if (a?.status !== 'ACTIVE') activate(ctx); };
 const need = (v, what) => v || fail('USAGE', `${what} is missing. See: devpilot help`);
 const item = (d, id) => d.items[id] ?? fail('UNKNOWN_TASK', `There is no task ${id}.`);
 /** The tasks that really get built under a story or epic, or the task itself. */
@@ -67,13 +71,13 @@ function nextText(ctx, r) {
   if (r.run.state !== 'running') out.push(`Work is ${r.run.state}. Nothing new is started until the user resumes it.`);
   if (r.started.length) {
     out.push(`START THESE ${r.started.length} AGENT(S) NOW, all in one message, in the background. Use exactly this type for each, and as the prompt exactly the text between <prompt> and </prompt>.`);
-    for (const w of r.started) out.push(`--- ${w.id}: ${w.item ?? w.stage}${w.cycle ? `, review ${w.cycle} (${w.mode})` : ''}\nsubagent_type: devpilot:${w.agent}${w.model ? `\nmodel: ${w.model}` : ''}\n<prompt>\n${w.prompt}\n</prompt>`);
+    for (const w of r.started) out.push(`--- ${w.id}: ${w.item ?? w.stage}${w.cycle ? `, review ${w.cycle} (${w.mode})` : ''}\nsubagent_type: devpilot:${w.agent}${requestedModel(w.model) ? `\nmodel: ${requestedModel(w.model)}${w.model?.tier ? `\nwhy this model: ${w.model.tier} tier, ${w.model.reason}` : ''}` : ''}\n<prompt>\n${w.prompt}\n</prompt>`);
   }
   if (r.runner) out.push('START THE RUNNER: run "devpilot run" with Bash in the background (run_in_background). It tests, verifies, commits and delivers, and ends when you are needed.');
   if (r.approvals.length) out.push(`THE USER HAS TO ANSWER. Show this and how to answer, then do not ask again:\n${r.approvals.map((a) => `${a.id}: ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}\n  Answer: approve ${a.id}   or: reject ${a.id}`).join('\n')}`);
   if (r.blockers.length) out.push(`BLOCKERS (other work goes on):\n${r.blockers.map((b) => `${b.id}${b.item ? ` ${b.item}` : ''}: ${b.title}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}`).join('\n')}`);
   const p = progress(ctx);
-  if (!r.started.length && !r.runner) out.push(p.finished ? 'ALL APPROVED WORK IS FINISHED. Run "devpilot report" and tell the user the result.' : r.skipped?.some((s) => s.why === GIT_BUSY) ? 'Git work of DevPilot Flow is running (a commit or fetch), so the next agents start after it. You can end the turn: the runner or a finished agent wakes you.' : `Nothing to start now. Waiting for: ${waitingFor(ctx)}. You can end the turn: a finished agent or the runner wakes you.`);
+  if (!r.started.length && !r.runner) out.push(p.finished ? 'ALL APPROVED WORK IS FINISHED. Run "devpilot report" and tell the user the result.' : r.skipped?.some((s) => s.why === GIT_BUSY) ? 'Git work of DevPilot is running (a commit or fetch), so the next agents start after it. You can end the turn: the runner or a finished agent wakes you.' : `Nothing to start now. Waiting for: ${waitingFor(ctx)}. You can end the turn: a finished agent or the runner wakes you.`);
   if (p.total) out.push(`Progress: ${p.verified} of ${p.total} tasks verified. Workers: ${r.capacity.active} of ${r.capacity.limit}.`);
   return out.join('\n\n');
 }
@@ -82,12 +86,14 @@ const commands = {
   async init() {
     const root = path.resolve(str(flags.root) || process.cwd()); let idea = flags['idea-file'] ? fs.readFileSync(path.resolve(str(flags['idea-file'])), 'utf8') : str(flags.idea) || words.join(' ');
     if (!idea && flags['idea-stdin']) idea = fs.readFileSync(0, 'utf8');
-    const r = initProject(root, { name: str(flags.name), idea, type: str(flags.type) || null, requirements: many(flags.requirements), instructions: many(flags.instructions), mode: str(flags.mode) || null, compact: !!flags.compact, profile: flags.profile ? loadProfile(str(flags.profile)) : null });
+    const workflow = str(flags.workflow); if (workflow === 'recovery') fail('USAGE', 'A new setup has nothing to recover. Choose another workflow, or use: devpilot mode set recovery');
+    const settings = workflow ? (({ schema, ...x }) => x)(withWorkflow({ schema: 1 }, workflow).raw) : {};
+    const r = initProject(root, { name: str(flags.name), idea, type: str(flags.type) || null, requirements: many(flags.requirements), instructions: many(flags.instructions), mode: str(flags.mode) || null, compact: !!flags.compact, profile: flags.profile ? loadProfile(str(flags.profile)) : null, design: !flags['no-design'], settings });
     const ctx = createContext(root); const a = activate(ctx, { disable: many(flags.disable) });
     claimCoordinator(ctx, {});
-    show({ ...r, activation: a }, `${r.fresh ? 'Set up' : 'Already set up'}: ${r.config.project.name} (${r.config.project.type})\nFound: ${r.detected.codeFiles} code files${r.detected.stack.length ? `, ${r.detected.stack.join(', ')}` : ''}\nChecks: ${[...r.config.tests.discover.map((t) => t.pattern), ...r.config.tests.units.map((u) => u.id)].join(', ') || 'none yet'}\nMode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}${r.detected.requirements.length && !r.config.sources.requirements.length ? `\nPossible requirement documents: ${r.detected.requirements.join(', ')}. Import them with: devpilot import <file>` : ''}`);
+    show({ ...r, activation: a }, `${r.fresh ? 'Set up' : 'Already set up'}: ${r.config.project.name} (${r.config.project.type})\nWorkflow: ${r.config.workflow}${workflow && !r.fresh && workflow !== r.config.workflow ? ` (unchanged: the project was set up already. Change it with: devpilot mode set ${workflow})` : ''}\nFound: ${r.detected.codeFiles} code files${r.detected.stack.length ? `, ${r.detected.stack.join(', ')}` : ''}\nChecks: ${[...r.config.tests.discover.map((t) => t.pattern), ...r.config.tests.units.map((u) => u.id)].join(', ') || 'none yet'}\nMode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}${r.detected.requirements.length && !r.config.sources.requirements.length ? `\nPossible requirement documents: ${r.detected.requirements.join(', ')}. Import them with: devpilot import <file>` : ''}`);
   },
-  async next() { const ctx = project(); ensureActive(ctx); const r = await advance(ctx, { takeover: !!flags.takeover }); show({ ...r, started: r.started.map(({ id, agent, item: i, stage, model, prompt, cycle, mode }) => ({ id, agent: `devpilot:${agent}`, item: i, stage, model, prompt, cycle, mode })) }, nextText(ctx, r)); },
+  async next() { const ctx = project(); ensureActive(ctx); const r = await advance(ctx, { takeover: !!flags.takeover }); show({ ...r, started: r.started.map(({ id, agent, item: i, stage, model, prompt, cycle, mode }) => ({ id, agent: `devpilot:${agent}`, item: i, stage, model: requestedModel(model), modelTier: model?.tier ?? null, modelReason: model?.reason ?? null, prompt, cycle, mode })) }, nextText(ctx, r)); },
   async run() { const ctx = project(); const stop = new AbortController(); process.on('SIGINT', () => stop.abort()); process.on('SIGTERM', () => stop.abort()); ctx.assertCoordinator(ctx.state); const why = await run(ctx, { signal: stop.signal, watch: !flags.once, log: print }); print(`Runner ended: ${why}. Run "devpilot next".`); },
   status() { const ctx = project(); show(overview(ctx), flags.wait ? waitingFor(ctx) : statusText(ctx)); },
   report() { const ctx = project(); const text = finalReport(ctx); writeDocuments(ctx); const f = path.join(ctx.root, '.devpilot', 'docs', 'REPORT.md'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, redact(text)); print(`${text}\nSaved as ${f}`); },
@@ -110,9 +116,13 @@ const commands = {
   stage() { const ctx = project(); claimCoordinator(ctx); need(words[0] === 'retry' || words[0] === 'accept', '"retry" or "accept"'); ctx.store.transact((d, emit) => retryStage(ctx, d, emit, { accept: words[0] === 'accept', guidance: str(flags.guidance) || words.slice(1).join(' ') })); print('Done. Run: devpilot next'); },
   async pause() { const ctx = project(); setRun(ctx, 'paused', words.join(' ')); print('Paused. Running agents finish their current step and their results are kept. Nothing new starts.'); },
   async stop() { const ctx = project(); setRun(ctx, 'stopped', words.join(' ')); if (ctx.config.team.enabled) { try { await syncTeam(ctx, { release: true }); } catch { /* the claims expire by themselves */ } } releaseCoordinator(ctx, 'stopped by the user'); print('Stopped. Everything is saved. /devpilot:resume continues from here.'); },
-  resume() { const ctx = project(); ensureActive(ctx); claimCoordinator(ctx, { takeover: !!flags.takeover }); setRun(ctx, 'running'); print(`${briefing(ctx, 'resume')}\n\nRun: devpilot next`); },
+  resume() {
+    let ctx = project(); ensureActive(ctx);
+    // Recovery ends with the resume: the workflow from before comes back, and with it the policy that was approved.
+    if (ctx.config.workflow === 'recovery') { const back = ctx.config.recoveryFrom; saveConfig(ctx.root, withWorkflow(readJson(configFile(ctx.root)), back).raw); ctx = createContext(ctx.root); ctx.store.transact((d, emit) => emit('config.changed', { summary: `Recovery ended. The workflow is ${back} again` })); }
+    claimCoordinator(ctx, { takeover: !!flags.takeover }); setRun(ctx, 'running'); print(`${briefing(ctx, 'resume')}\n\nRun: devpilot next`); },
   activate() { const ctx = project(); const a = activate(ctx, { disable: [...many(flags.disable), ...(words[0] === 'disable' ? words.slice(1) : [])] }); show(a, `Active. Mode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}`); },
-  deactivate() { const ctx = project(); const r = deactivate(ctx, { restore: !flags['keep-settings'] }); print(`DevPilot Flow is off for this project. All data is kept.${r.restored.length ? ` Restored: ${r.restored.join(', ')}. They load again in the next session.` : ''}${r.kept.length ? ` Left as they are, because someone changed them since: ${r.kept.join(', ')}.` : ''}`); },
+  deactivate() { const ctx = project(); const r = deactivate(ctx, { restore: !flags['keep-settings'] }); print(`DevPilot is off for this project. All data is kept.${r.restored.length ? ` Restored: ${r.restored.join(', ')}. They load again in the next session.` : ''}${r.kept.length ? ` Left as they are, because someone changed them since: ${r.kept.join(', ')}.` : ''}`); },
   plugins() { const ctx = project(); const r = inspectPlugins(ctx); show(r, r.plugins.map((p) => `${p.id}: ${p.enabled ? 'on' : 'off'} (${p.managed ? 'set by your organization' : p.scope}), ${p.relation}: ${p.basis}`).join('\n') || 'No other plugins are configured'); },
   restrict() { const ctx = project(); if (words[0] === 'clear') { unrestrict(ctx, need(words[1], 'An operation')); return print('Available again'); } restrict(ctx, { operation: words[0], evidence: str(flags.evidence) || words.slice(1).join(' ') }); return print('Recorded. Other work continues'); },
   blockers() { const ctx = project(); const l = openBlockers(ctx.state).map((b) => blockerView(ctx, b)); show(l, l.map((b) => `${b.id} ${b.item ?? ''} [${b.kind}]${b.stale ? ' STALE' : ''} ${b.title}${b.evidence ? `\n  Evidence: ${clip(b.evidence, 300)}` : ''}${b.options?.length ? `\n  Options: ${b.options.join(' | ')}` : ''}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}${b.risks.length ? `\n  Risks: ${b.risks.join('; ')}` : ''}\n  Who has to act: ${b.owner}${b.stale ? `\n  Nothing happened since ${b.touchedAt.slice(0, 16).replace('T', ' ')}. Look at it again` : ''}${b.affects?.length ? `\n  Also waiting: ${b.affects.join(', ')}` : ''}`).join('\n') || 'No blockers'); },
@@ -153,6 +163,29 @@ const commands = {
     const [key, ...v] = words; if (key === 'set') { const [k, ...val] = v; const parts = need(k, 'A setting').split('.'); if (parts.some((p) => ['__proto__', 'constructor', 'prototype'].includes(p))) fail('BAD_CONFIG', 'That is not a setting.'); let t = raw; for (const p of parts.slice(0, -1)) t = t[p] ??= {}; let value = val.join(' '); try { value = JSON.parse(value); } catch { /* plain text */ } t[parts.at(-1)] = value; saveConfig(ctx.root, raw); ctx.store.transact((d, emit) => { emit('config.changed', { summary: `${k} was changed` }); afterPlanning(createContext(ctx.root), d, emit); }); return print(`${k} = ${JSON.stringify(value)}. If this changes an approved policy, a new approval is requested.`); }
     return print(JSON.stringify(key.split('.').reduce((o, k) => o?.[k], ctx.config), null, 2));
   },
+  async mode() {
+    const sub = words[0] ?? 'show';
+    if (sub === 'recommend') {
+      const root = findRoot(process.cwd()); const facts = { goal: str(flags.goal) || words.slice(1).join(' ') };
+      const found = detectProject(root ?? process.cwd(), new Git(root ?? process.cwd())); facts.codeFiles = found.codeFiles; facts.hasCode = found.codeFiles > 0;
+      if (root) { const ctx = createContext(root); if (ctx.store.exists) { const d = ctx.state; const stale = ctx.now() - ctx.config.concurrency.staleMinutes * 60_000; facts.interrupted = Object.values(d.items).filter((i) => i.impl === 'interrupted' && i.hold?.kind !== 'deferred').length; facts.stale = Object.values(d.workers).filter((w) => ['reserved', 'running'].includes(w.status) && Date.parse(w.lastSeen) < stale).length; facts.run = d.meta.run?.state ?? null; } facts.teamEnabled = ctx.config.team.enabled; facts.current = ctx.config.workflow; }
+      const r = recommendWorkflow(facts);
+      return show(r, `Recommendation (a heuristic from project facts, not a decision): ${r.workflow}\n${WORKFLOWS[r.workflow].summary}\nWhy:\n${r.reasons.map((x) => `- ${x}`).join('\n')}${r.workflow === facts.current ? '\nThis is the current workflow already.' : `\nTo use it: devpilot mode set ${r.workflow}${root ? ' (a changed policy asks for a new approval of the scope)' : ''}`}`);
+    }
+    if (sub === 'show' || sub === 'list') { const ctx = findRoot(process.cwd()) ? project() : null; return show({ current: ctx?.config.workflow ?? null, mode: ctx?.config.mode ?? null, workflows: WORKFLOWS }, `${ctx ? `Workflow: ${ctx.config.workflow}${ctx.config.workflow === 'recovery' ? ` (returns to ${ctx.config.recoveryFrom} with devpilot resume)` : ''}, mode: ${ctx.config.mode}\n\n` : ''}${WORKFLOW_NAMES.map((n) => `${n.padEnd(11)} ${WORKFLOWS[n].summary}`).join('\n')}\n\nChoose one with: devpilot mode set <name>   Get a suggestion with: devpilot mode recommend --goal "..."`); }
+    need(sub === 'set', '"set <workflow>", "recommend [--goal text]" or "show"'); const name = need(words[1], 'A workflow');
+    const ctx = project(); const { raw, changes } = withWorkflow(readJson(configFile(ctx.root)), name);
+    // Never pretend: the team workflow needs coordination that is on and a remote that exists.
+    if (name === 'team' && ctx.git.try(['remote', 'get-url', ctx.config.team.remote]) === null) fail('WORKFLOW_NEEDS', `The workflow "team" needs the Git remote "${ctx.config.team.remote}" (team.remote), which this repository does not have. Nothing was changed.`);
+    saveConfig(ctx.root, raw); const c = createContext(ctx.root); const said = changes.map((x) => `${x.key}: ${JSON.stringify(x.from)} → ${JSON.stringify(x.to)}`);
+    if (name === 'recovery') {
+      claimCoordinator(c, { takeover: !!flags.takeover }); c.store.transact((d, emit) => emit('config.changed', { summary: 'Recovery: nothing new starts until the user resumes' })); setRun(c, 'paused', 'recovery');
+      const checks = await doctor(c, {}); reconcile(c);
+      return print(`Recovery. Nothing new starts until you resume.\n\nChecks:\n${checks.map((x) => `${x.ok === true ? 'ok     ' : x.ok === false ? 'PROBLEM' : 'note   '} ${x.name}: ${x.text}`).join('\n')}\n\nAfter reconciling:\n${statusText(c)}\n\nWhen you are ready, resume with /devpilot:resume (devpilot resume). It returns to the workflow ${c.config.recoveryFrom}.`);
+    }
+    let restaged = false; c.store.transact((d, emit) => { emit('config.changed', { summary: `workflow was changed to ${name}` }); restaged = workflowStages(c, d, emit); afterPlanning(c, d, emit); });
+    return print(`Workflow: ${name}. ${WORKFLOWS[name].summary}.${said.length ? `\nAlso set: ${said.join('; ')}` : ''}${restaged ? '\nThe planning stages follow it.' : Object.keys(c.state.stages).length ? '\nPlanning had begun, so its stages stay. "devpilot plan again" plans with the new workflow.' : ''}\nIf this changes an approved policy, a new approval is requested.`);
+  },
   profile() {
     if (words[0] === 'check') { const p = loadProfile(need(words[1], 'A profile')); return print(`${p.name}: valid`); }
     if (words[0] === 'export') { const ctx = project(); const to = path.resolve(need(words[1], 'A file')); if (fs.existsSync(to)) fail('EXISTS', `${to} exists already. Choose another name.`); writeJson(to, exportProfile(ctx, ctx.state, readJson(configFile(ctx.root)), path.basename(to, '.json'))); return print(`Saved ${to}. Add the stack and rules you want to reuse, then use it with: devpilot init --profile ${to}`); }
@@ -166,6 +199,17 @@ const commands = {
     let info = await dashboardInfo(ctx); if (!info) { const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'dashboard', 'serve', ...(flags.port ? ['--port', str(flags.port)] : [])], { cwd: ctx.root, detached: true, stdio: 'ignore', windowsHide: true }); child.unref(); for (let i = 0; i < 50 && !info; i++) { await new Promise((r) => setTimeout(r, 100)); info = await dashboardInfo(ctx); } }
     return print(info ? `Dashboard: ${info.url}` : fail('NO_DASHBOARD', 'The dashboard did not start. Try: devpilot dashboard serve'));
   },
+  // Supply chain of the project in this folder. It need not be set up for DevPilot; when it is, its settings count.
+  sbom() { const root = findRoot(process.cwd()) ?? process.cwd(); const r = writeSbom(root, { format: str(flags.format) || 'cyclonedx', out: str(flags.out) || null }); show({ file: r.file, format: r.format, commit: r.inventory.git.commit, components: r.inventory.components.length, sources: r.inventory.sources, summary: r.lines }, r.lines.join('\n')); },
+  licenses() { const root = findRoot(process.cwd()); const r = checkLicences(inventory(root ?? process.cwd()), licencePolicy(root ? createContext(root).config : null, { deny: many(flags.deny) })); show(r, licenceReport(r)); if (!r.ok) process.exitCode = 1; },
+  async 'audit-deps'() { const r = await auditDependencies(findRoot(process.cwd()) ?? process.cwd(), { allowBuildTools: flags['allow-build-tools'] === true }); show(r, auditText(r)); process.exitCode = r.findings.length ? 1 : r.complete ? 0 : 3; },
+  // The hash chain of the state journal. Both only read the journal: a break is reported, never repaired.
+  audit() {
+    const ctx = project(); const sub = words[0];
+    if (sub === 'verify') { const r = verifyChain(ctx.store, { anchor: flags.anchor === undefined ? null : need(str(flags.anchor), 'The anchor hash') }); show(r, verifyText(r)); if (!r.ok) process.exitCode = 1; return; }
+    if (sub === 'export') { const r = exportAudit(ctx, { since: str(flags.since) || null, out: str(flags.out) || null }); show(r, `${r.records} action(s)${r.since ? ` since ${r.since}` : ''} written to ${r.file}${r.retentionDays ? ` (audit.retentionDays: ${r.retentionDays})` : ''}\nChain: ${r.chain.ok ? 'intact' : `${r.chain.breaks} break(s). See: devpilot audit verify`}. Head hash: ${r.chain.head ?? 'none yet'}`); return; }
+    fail('USAGE', 'Use: devpilot audit verify [--anchor <hash>]   or: devpilot audit export [--since <ISO time>] [--out <file>]');
+  },
   async doctor() { const root = findRoot(process.cwd()); const r = await doctor(root ? createContext(root) : null, { repair: !!flags.repair, restore: !!flags['restore-snapshot'] }); show(r, r.map((c) => `${c.ok === true ? 'ok     ' : c.ok === false ? 'PROBLEM' : 'note   '} ${c.name}: ${c.text}`).join('\n')); if (r.some((c) => c.ok === false)) process.exitCode = 1; },
   scan() { const ctx = project(); const r = scanRepository(ctx); print(JSON.stringify(r, null, 2)); if (!r.ok) process.exitCode = 1; },
   checkpoint() { const ctx = project(); const v = ctx.store.verify(); saveCheckpoint(ctx, 'saved with "devpilot checkpoint"', 'Checkpoint saved'); writeDocuments(ctx); print(v.ok ? `Saved. ${v.entries} entries, all intact.` : `Saved, with problems: ${v.problems.join('; ')}`); },
@@ -173,14 +217,17 @@ const commands = {
   help() { print(`devpilot <command>
 
 Work        next, run, status, tasks [group], show <ID>, report, log, metrics
-Setup       init [--idea "..."] [--requirements file] [--profile name], profile [check <file> | export <file>], import <file> [--instructions], config [set key value], doctor [--repair | --restore-snapshot]
+Setup       init [--idea "..."] [--requirements file] [--profile name] [--no-design] [--mode autonomous|strict|advisory] [--workflow name], profile [check <file> | export <file>], import <file> [--instructions], config [set key value], doctor [--repair | --restore-snapshot]
 Planning    plan [apply <file> | again], registry, stage retry|accept
+Workflow    mode [show], mode recommend [--goal "..."], mode set auto|quick-fix|feature|full|enterprise|team|audit|recovery
 Control     pause, stop, resume [--takeover], activate [disable <plugin>], deactivate, plugins, restrict, checkpoint
 Questions   approvals, decisions, decision add, gate request <ID>, blockers, blocker add|analyse|resolve
 Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
 Delivery    delivery [check | retry | amend | accept]
 Own tools   capabilities, capability run|rollback|off|export
 Monitoring  dashboard [stop], team [sync | handoff <task> <developer>]
+Security    sbom [--format cyclonedx|spdx] [--out file], licenses [--deny id,...], audit-deps [--allow-build-tools] (exit 1 findings, 3 not fully scanned)
+Audit       audit verify [--anchor <hash>] (exit 1 on a break), audit export [--since ISO] [--out file]
 
 Add --json for machine-readable output. Approvals are given by the user in the chat: approve A-1`); },
 };

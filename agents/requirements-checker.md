@@ -1,6 +1,6 @@
 ---
 name: requirements-checker
-description: "Independently checks requirements, a design or a plan before work is based on it. Started only by DevPilot Flow with a ticket."
+description: "Independently checks requirements, a design or a plan before work is based on it. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Bash
 ---
 

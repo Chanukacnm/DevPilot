@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { Git } from '../src/lib/git.mjs';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..'); const git = new Git(root); const sha = (b) => createHash('sha256').update(b).digest('hex');
-export const PACKED = /^(?:\.claude-plugin|agents|bin|docs|examples|hooks|schemas|skills|src)\/|^(?:package\.json|README\.md|CHANGELOG\.md|SECURITY\.md|LICENSE)$/;
+export const PACKED = /^(?:\.claude-plugin|agents|bin|docs|examples|hooks|schemas|skills|src|assets\/(?:branding|screenshots))\/|^(?:package\.json|README\.md|CHANGELOG\.md|CONTRIBUTING\.md|ROADMAP\.md|SECURITY\.md|LICENSE)$/;
 
 const CRC = new Uint32Array(256).map((_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
 const crc32 = (b) => { let c = 0xffffffff; for (const x of b) c = CRC[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };

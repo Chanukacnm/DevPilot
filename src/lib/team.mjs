@@ -8,7 +8,7 @@ import { activeWorkers, candidates } from './workers.mjs';
 import { projectWork, isCapability } from './spaces.mjs';
 import { gitLock } from './commit.mjs';
 
-const ID = { GIT_AUTHOR_NAME: 'DevPilot Flow', GIT_AUTHOR_EMAIL: 'team@devpilot.invalid', GIT_COMMITTER_NAME: 'DevPilot Flow', GIT_COMMITTER_EMAIL: 'team@devpilot.invalid' };
+const ID = { GIT_AUTHOR_NAME: 'DevPilot', GIT_AUTHOR_EMAIL: 'team@devpilot.invalid', GIT_COMMITTER_NAME: 'DevPilot', GIT_COMMITTER_EMAIL: 'team@devpilot.invalid' };
 const NAME = /^[A-Za-z0-9][\w.-]{0,39}$/;
 
 function readBoard(ctx) {

@@ -1,5 +1,5 @@
 {
-  "description": "Keeps DevPilot Flow state correct and work moving. Does nothing in projects that do not use it.",
+  "description": "Keeps DevPilot state correct and work moving. Does nothing in projects that do not use it.",
   "hooks": {
     "SessionStart": [
       {

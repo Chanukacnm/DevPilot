@@ -13,7 +13,7 @@ import { Git } from './git.mjs';
 import { Store } from './store.mjs';
 import { interruptSession } from './workers.mjs';
 
-/** The nearest folder above `from` that is set up for DevPilot Flow. */
+/** The nearest folder above `from` that is set up for DevPilot. */
 export function findRoot(from = process.cwd()) {
   let dir = path.resolve(from);
   for (;;) { if (fs.existsSync(configFile(dir))) return dir; const up = path.dirname(dir); if (up === dir) return null; dir = up; }
@@ -28,7 +28,7 @@ export function createContext(root, { session = process.env.CLAUDE_CODE_SESSION_
     get config() {
       if (config) return config;
       const st = fs.statSync(configFile(root), { throwIfNoEntry: false }); const mark = st ? `${st.mtimeMs}:${st.size}` : '';
-      if (!cached || mark !== stamp) { const raw = readJson(configFile(root), null); if (!raw) fail('NOT_INITIALISED', 'This project is not set up for DevPilot Flow yet. Run /devpilot:start or /devpilot:init.'); cached = normaliseConfig(raw); stamp = mark; }
+      if (!cached || mark !== stamp) { const raw = readJson(configFile(root), null); if (!raw) fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet. Run /devpilot:start or /devpilot:init.'); cached = normaliseConfig(raw); stamp = mark; }
       return cached;
     },
     assertCoordinator(d) {

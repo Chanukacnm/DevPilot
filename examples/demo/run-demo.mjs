@@ -1,4 +1,4 @@
-// Shows how DevPilot Flow works, in temporary made-up projects, in about two minutes and without using any tokens.
+// Shows how DevPilot works, in temporary made-up projects, in about two minutes and without using any tokens.
 //
 // The engine, the Git commits, the tests and the saved state are real. The agents are scripted: they stand in for the
 // language model. The pull request service is simulated. Nothing leaves this machine.
@@ -66,7 +66,7 @@ const DEMOS = {
   async D() {
     console.log('\nD. Pull requests, one after the other (simulated service)');
     let time = Date.now(); const { root, ctx } = makeProject(life, { remote: true, now: () => time, settings: { capabilities: { enabled: false }, delivery: { provider: 'simulated', authorized: true, pollSeconds: 5, backoffSeconds: 1, routes: [{ id: 'main', target: 'main' }] } } }); const people = simulatedPeople(ctx.config.delivery, { git: ctx.git, root }); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] }), task('T3', { dependsOn: ['T1'] })]); await drive(ctx);
-    const prs = () => Object.values(ctx.state.prs); const tip = () => git(root, 'ls-remote', 'origin', prs()[0].branch).split('\t')[0]; const head = tip(); assert.equal(prs().length, 1); say(`Pull request 1 with ${prs()[0].items.join(', ')} is open. Work went on: ${progress(ctx).verified} tasks are verified`); say('Pull request 1 did not change while it was open'); people.review('1', 'approved'); time += 60_000; await drive(ctx); assert.equal(ctx.state.prs[Object.keys(ctx.state.prs)[0]].review, 'approved'); assert.equal(prs()[0].state, 'open'); say('A person approves it. DevPilot Flow does not merge it by itself'); people.merge('1', 'squash'); say('The person merges it'); time += 3600_000; await drive(ctx);
+    const prs = () => Object.values(ctx.state.prs); const tip = () => git(root, 'ls-remote', 'origin', prs()[0].branch).split('\t')[0]; const head = tip(); assert.equal(prs().length, 1); say(`Pull request 1 with ${prs()[0].items.join(', ')} is open. Work went on: ${progress(ctx).verified} tasks are verified`); say('Pull request 1 did not change while it was open'); people.review('1', 'approved'); time += 60_000; await drive(ctx); assert.equal(ctx.state.prs[Object.keys(ctx.state.prs)[0]].review, 'approved'); assert.equal(prs()[0].state, 'open'); say('A person approves it. DevPilot does not merge it by itself'); people.merge('1', 'squash'); say('The person merges it'); time += 3600_000; await drive(ctx);
     assert.equal(prs().length, 2); assert.equal(tip(), head); say(`Pull request 2 with ${prs()[1].items.join(', ')} was created without anyone asking`); people.merge('2', 'merge'); time += 3600_000; await drive(ctx); assert.ok(['T1', 'T2', 'T3'].every((x) => ctx.state.items[x].delivery === 'merged')); say('Everything is merged'); return { ...summary(ctx), pullRequests: prs().length };
   },
   async E() {
@@ -113,7 +113,7 @@ const DEMOS = {
   },
 };
 
-const results = {}; let failed = 0; console.log('DevPilot Flow demonstration. The agents are scripted and the pull request service is simulated.');
+const results = {}; let failed = 0; console.log('DevPilot demonstration. The agents are scripted and the pull request service is simulated.');
 for (const k of wanted.length ? wanted : Object.keys(DEMOS)) { const t = Date.now(); try { results[k] = { ok: true, seconds: 0, ...(await DEMOS[k]()) }; } catch (e) { failed++; results[k] = { ok: false, error: e.message }; console.error(`   FAILED: ${e.stack}`); } results[k].seconds = Math.round((Date.now() - t) / 100) / 10; say(`(${results[k].seconds} s)`); }
 for (const f of cleanup) f();
 if (jsonFile) fs.writeFileSync(jsonFile, `${JSON.stringify(results, null, 2)}\n`);

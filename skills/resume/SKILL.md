@@ -1,6 +1,6 @@
 ---
 name: resume
-description: "Continue DevPilot Flow work after a pause, a stop, a restart or in a new session. Use for /devpilot:resume."
+description: "Continue DevPilot work after a pause, a stop, a restart or in a new session. Use for /devpilot:resume."
 argument-hint: "[takeover]"
 ---
 
@@ -13,7 +13,7 @@ argument-hint: "[takeover]"
 ## Keep the work going
 
 1. Run `devpilot next` with Bash.
-2. Start every agent it lists: all in one message, in the background, with exactly the agent type, model and prompt shown. The prompt contains a ticket that works once.
+2. Start every agent it lists: all in one message, in the background, with exactly the agent type, model and prompt shown. When an agent has a `model:` line, pass that value as the Agent tool's `model` parameter (a "why this model" line only explains it). It is a request to Claude Code, not a record of the model that ran. The prompt contains a ticket that works once.
 3. If it says to start the runner, run `devpilot run` with Bash and `run_in_background: true`. Start the agents first.
 4. Show the user anything it says they have to answer, with how to answer. Then go on with other work.
 5. When an agent or the runner finishes, run `devpilot next` again. Nobody has to say "continue".

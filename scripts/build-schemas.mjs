@@ -15,17 +15,24 @@ const obj = (properties, extra = {}) => ({ type: 'object', additionalProperties:
 const text = (maxLength = 4000) => ({ type: 'string', minLength: 1, maxLength });
 const command = { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } };
 const id = { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_.-]{0,63}$' };
+const refs = (prefix, description) => ({ type: 'array', items: { type: 'string', pattern: `^${prefix}-\\d{1,5}$` }, ...note(description) });
+const strings = (max = 200) => ({ type: 'array', items: text(max) });
+const MODEL = '^[A-Za-z0-9._\\[\\]-]{1,80}$';
 
 const unit = obj({
   id: { type: 'string', minLength: 1 },
   command,
   inputs: list(['**'], undefined, 'Files this check depends on'),
-  kind: oneOf('test', ['test', 'lint', 'types', 'build', 'e2e', 'performance', 'other']),
+  kind: oneOf('test', ['test', 'lint', 'types', 'build', 'e2e', 'performance', 'visual', 'other'], 'visual: the command writes screenshots, which are compared with the approved prototype'),
   scope: oneOf('affected', ['affected', 'delivery'], 'affected: runs when its inputs change. delivery: runs only before delivery'),
   cwd: str('.'),
   deterministic: bool(true, 'Set to false when results can change without a code change. They are then never reused'),
   timeoutSeconds: int(600, 1, 14400),
   resources: list([], undefined, 'Shared resources this check needs, such as a database'),
+  // No defaults for these three: a default would be added to every unit and change the approved policy of existing projects.
+  threshold: { type: 'number', minimum: 0, maximum: 1, description: 'Visual checks: the share of pixels that may differ (0.02 when not set)' },
+  viewports: { type: 'array', items: { type: 'integer', minimum: 120, maximum: 10000 }, uniqueItems: true, maxItems: 12, description: 'Visual checks: screen widths in pixels (1280, 834 and 390 when not set)' },
+  screens: { type: 'string', enum: ['auto'], description: 'Visual checks: auto compares the screens the task builds, or every approved screen when a frontend file changed' },
 }, { required: ['id', 'command'] });
 
 const discover = obj({
@@ -55,11 +62,13 @@ const capabilityRequest = obj({
 
 const schemas = {
   config: {
-    title: 'DevPilot Flow project configuration',
+    title: 'DevPilot project configuration',
     ...obj({
       schema: { type: 'integer', const: 1, default: 1 },
       project: obj({ name: str('', undefined, { maxLength: 120 }), type: oneOf('existing', ['new', 'existing', 'hybrid']), description: str('') }),
       mode: oneOf('autonomous', ['advisory', 'autonomous', 'strict'], 'advisory: analysis and planning only. autonomous: implement the approved scope. strict: every task needs its own approval'),
+      workflow: oneOf('auto', ['auto', 'quick-fix', 'feature', 'full', 'enterprise', 'team', 'audit', 'recovery'], 'How the work is run, mapped onto the settings below. auto: as before. Change it with "devpilot mode set <name>"'),
+      recoveryFrom: oneOf('auto', ['auto', 'quick-fix', 'feature', 'full', 'enterprise', 'team', 'audit'], 'Set by "devpilot mode set recovery": the workflow that "devpilot resume" returns to'),
       sources: obj({ requirements: list(), instructions: list() }),
       workspace: obj({
         strategy: oneOf('worktree', ['worktree', 'shared'], 'worktree: each task gets its own working copy. shared: tasks use the project folder and file ownership keeps them apart'),
@@ -111,7 +120,17 @@ const schemas = {
       }),
       continuation: obj({ enabled: bool(true), blocksWithoutProgress: int(2, 1, 7), leaseMinutes: int(20, 1, 1440) }),
       blockers: obj({ staleHours: int(24, 1, 8760, 'An open blocker that nobody touched for this long is shown as stale') }),
-      models: { type: 'object', default: {}, additionalProperties: { type: 'string', pattern: '^[A-Za-z0-9._\\[\\]-]{1,80}$' }, description: 'Model by role, for example {"code-reviewer": "opus"}' },
+      models: {
+        type: 'object', default: {},
+        properties: {
+          policy: oneOf('manual', ['manual', 'auto'], 'manual: only a model named here for a role is requested, as before. auto: a tier is chosen from the risk of the work. A model named for a role always wins'),
+          light: str('haiku', 'Requested in auto for light work: documentation of normal risk, confirmation reviews with nothing changed. A Claude Code model alias', { pattern: MODEL }),
+          standard: str('sonnet', 'Requested in auto for ordinary work. A Claude Code model alias', { pattern: MODEL }),
+          strong: str('opus', 'Requested in auto for design stages, security reviews, high-risk and cross-module work and repeated failed fixes. A Claude Code model alias', { pattern: MODEL }),
+        },
+        additionalProperties: { type: 'string', pattern: MODEL },
+        description: 'Model by role, for example {"code-reviewer": "opus"}, and the risk-based policy. The model is a request to Claude Code',
+      },
       dashboard: obj({ port: int(4680, 0, 65535) }),
       notifications: obj({ enabled: bool(true, 'Say once in the chat what needs an answer, failed or was delivered'), desktop: bool(false, 'Also show it as a desktop notice') }),
       team: obj({
@@ -133,10 +152,22 @@ const schemas = {
       compatibility: obj({ file: str('', 'Private file that lists other orchestration plugins and whether they may be turned off for this project') }),
       identity: obj({ termsFile: str('', 'File outside the repository with names that must never appear in commits') }),
       deferred: list([], undefined, 'Scope that is deliberately left for later'),
+      design: obj({
+        firstEnabled: bool(false, 'Design first: requirements, UI/UX design, architecture and data model are reviewed and approved before the plan. New setups turn it on. Without this setting, projects keep their earlier stages'),
+        gates: list(['requirements', 'design', 'architecture'], { type: 'string', enum: ['requirements', 'design', 'architecture'] }, 'Documents the user approves before the next stage starts. The plan is always approved with the scope'),
+        interface: oneOf('auto', ['auto', 'ui', 'none'], 'auto: the requirements stage says whether the product has screens. ui or none decides it here'),
+      }),
+      security: obj({
+        licenses: obj({
+          deny: list([], undefined, 'SPDX licence IDs that must not appear among dependencies. "devpilot licenses" fails when one does'),
+          review: list(['AGPL-3.0', 'GPL-3.0', 'SSPL-1.0'], undefined, 'SPDX licence IDs that are reported for a person to look at, without failing'),
+        }),
+      }),
+      audit: obj({ retentionDays: int(0, 0, 36500, 'How many days back "devpilot audit export" goes. 0 exports everything. The journal itself is never shortened') }),
     }),
   },
   profile: {
-    title: 'DevPilot Flow project profile',
+    title: 'DevPilot project profile',
     ...obj({
       schema: { type: 'integer', enum: [1] },
       name: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$' },
@@ -148,7 +179,7 @@ const schemas = {
     }, { required: ['schema', 'name'] }),
   },
   plan: {
-    title: 'DevPilot Flow implementation plan',
+    title: 'DevPilot implementation plan',
     ...obj({
       objective: { type: 'string', maxLength: 2000 },
       items: {
@@ -174,6 +205,14 @@ const schemas = {
           gates: { type: 'array', items: obj({ kind: { type: 'string', enum: ['decision', 'security-approval', 'external', 'infrastructure', 'qa', 'live-integration', 'uat', 'release', 'production'] }, title: text(500), decision: id }, { required: ['kind', 'title'] }) },
           deferred: { type: 'boolean' },
           estimateMinutes: { type: 'integer', minimum: 1, maximum: 480 },
+          screens: refs('S', 'Screens S-n of the approved UI design that this task builds'),
+          components: refs('C', 'Components C-n of the approved UI design'),
+          entities: refs('E', 'Entities E-n of the approved data model'),
+          dtos: refs('D', 'Data transfer objects D-n of the approved data model'),
+          endpoints: refs('API', 'Endpoints API-n of the approved API contract'),
+          architecture: { type: 'array', items: { type: 'string', pattern: '^(?:AC|ADR)-\\d{1,5}$' }, description: 'Architecture components AC-n or decisions ADR-n' },
+          feature: { type: 'boolean', description: 'A story that is one user-visible feature. It is complete only when every layer works' },
+          layers: { type: 'array', items: { type: 'string', enum: ['ui', 'api', 'data', 'model', 'integration'] } },
         }, { required: ['id', 'kind', 'title'] }),
       },
     }, { required: ['items'] }),
@@ -228,8 +267,9 @@ schemas['stage-result'] = {
   title: 'Result of a preparation stage',
   ...obj({
     ticket: text(60),
-    status: { type: 'string', enum: ['completed', 'blocked'] },
+    status: { type: 'string', enum: ['completed', 'blocked', 'skipped'], description: 'skipped: only the UI/UX design and data model stages, with the reason in summary' },
     summary: text(4000),
+    interface: obj({ kind: { type: 'string', enum: ['ui', 'none'] }, reason: text(600) }, { required: ['kind'], description: 'Requirements stage: does the product have a user interface' }),
     documents: { type: 'array', items: text(300), description: 'Files that were written' },
     assumptions: { type: 'array', items: short },
     decisions: { type: 'array', items: obj({
@@ -245,6 +285,29 @@ schemas['stage-result'] = {
     findings: { type: 'array', items: obj({ severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] }, title: text(300), expected: short, actual: short, correction: { type: 'string', maxLength: 2000 } }, { required: ['severity', 'title', 'expected', 'actual'] }) },
     blockers: { type: 'array', items: short },
   }, { required: ['ticket', 'status', 'summary'] }),
+};
+
+// Design files. Extra fields are allowed, so that designers can add notes. IDs and the fields the engine reads are checked.
+const loose = (properties, required) => ({ type: 'object', properties, required });
+schemas['ui-design'] = {
+  title: 'UI/UX design: screens.json, components.json and tokens.json together',
+  ...obj({
+    screens: { type: 'array', minItems: 1, items: loose({ id: { type: 'string', pattern: '^S-\\d{1,5}$' }, title: text(200), route: { type: 'string', maxLength: 300 }, roles: strings(80), states: { type: 'array', minItems: 1, items: text(60), description: 'loading, empty, error, success and others' }, components: refs('C'), requirements: strings(60) }, ['id', 'title', 'states', 'components', 'requirements']) },
+    components: { type: 'array', items: loose({ id: { type: 'string', pattern: '^C-\\d{1,5}$' }, name: text(120), variants: strings(80) }, ['id', 'name']) },
+    tokens: { type: 'object' },
+  }, { required: ['screens', 'components', 'tokens'] }),
+};
+const field = loose({ name: text(120), type: text(120), key: { type: 'string', maxLength: 40 }, required: { type: 'boolean' }, references: { type: 'string', pattern: '^E-\\d{1,5}$' } }, ['name', 'type']);
+schemas.models = {
+  title: 'Data model: models.json',
+  ...obj({
+    entities: { type: 'array', items: loose({ id: { type: 'string', pattern: '^E-\\d{1,5}$' }, name: text(120), fields: { type: 'array', minItems: 1, items: field }, relations: { type: 'array', items: loose({ to: { type: 'string', pattern: '^E-\\d{1,5}$' }, kind: text(40) }, ['to']) }, indexes: { type: 'array' }, constraints: { type: 'array' }, requirements: strings(60) }, ['id', 'name', 'fields']) },
+    dtos: { type: 'array', items: loose({ id: { type: 'string', pattern: '^D-\\d{1,5}$' }, name: text(120), fields: { type: 'array', items: field }, entities: refs('E') }, ['id', 'name']) },
+    enums: { type: 'array', items: loose({ name: text(120), values: strings(120) }, ['name', 'values']) },
+    stateMachines: { type: 'array', items: loose({ entity: { type: 'string', pattern: '^E-\\d{1,5}$' }, states: strings(80), transitions: { type: 'array' } }, ['states']) },
+    valueObjects: { type: 'array' },
+    invariants: { type: 'array' },
+  }, { required: ['entities', 'dtos'] }),
 };
 
 const check = process.argv.includes('--check');

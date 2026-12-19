@@ -1,0 +1,106 @@
+{
+  "name": "devpilot-vscode",
+  "displayName": "DevPilot",
+  "description": "AI-powered full-stack software engineering orchestration in VS Code: live status and controls of the DevPilot Claude Code plugin, with tasks, agents, reviews, tests, blockers, approvals and pull requests in the Activity Bar.",
+  "version": "0.1.0",
+  "publisher": "devpilot",
+  "private": true,
+  "license": "UNLICENSED",
+  "repository": { "type": "git", "url": "https://github.com/Chanukacnm/DevPilot.git", "directory": "extensions/vscode" },
+  "bugs": { "url": "https://github.com/Chanukacnm/DevPilot/issues" },
+  "homepage": "https://github.com/Chanukacnm/DevPilot/blob/main/extensions/vscode/README.md",
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["Other", "Visualization"],
+  "keywords": ["claude code", "ai agents", "multi-agent", "orchestration", "software engineering", "code review", "pull requests"],
+  "icon": "resources/icon.png",
+  "galleryBanner": { "color": "#071126", "theme": "dark" },
+  "main": "./extension.js",
+  "extensionKind": ["workspace"],
+  "activationEvents": ["workspaceContains:.devpilot/config.json"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": "limited", "restrictedConfigurations": ["devpilot.pluginPath", "devpilot.nodePath", "devpilot.claudePath", "devpilot.startStatusService"], "description": "In an untrusted workspace DevPilot shows nothing and starts no program. Trust the workspace to see the project's status." },
+    "virtualWorkspaces": { "supported": false, "description": "DevPilot needs the project's files and Git on this computer." }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "devpilot", "title": "DevPilot", "icon": "resources/activity-bar.svg" }]
+    },
+    "views": {
+      "devpilot": [
+        { "id": "devpilot.overview", "name": "Overview", "icon": "resources/activity-bar.svg" },
+        { "id": "devpilot.attention", "name": "Needs You" },
+        { "id": "devpilot.work", "name": "Agents, Tasks and Tests" },
+        { "id": "devpilot.delivery", "name": "Delivery", "visibility": "collapsed" },
+        { "id": "devpilot.capabilities", "name": "Skills and Agents", "visibility": "collapsed" },
+        { "id": "devpilot.design", "name": "Design Studio", "visibility": "collapsed", "when": "devpilot.designEnabled" }
+      ]
+    },
+    "viewsWelcome": [
+      { "view": "devpilot.overview", "when": "devpilot.state == untrusted", "contents": "DevPilot reads the project's status and can start programs, so it works only in a trusted workspace.\n[Manage Workspace Trust](command:workbench.trust.manage)" },
+      { "view": "devpilot.overview", "when": "devpilot.state == none", "contents": "DevPilot: AI-Powered Full-Stack Software Engineering Orchestration.\nThis folder does not use DevPilot yet.\n[Start a Project](command:devpilot.start)\nDevPilot plans the work, runs agents in parallel, reviews and tests each task, and commits what is verified. It asks for your approval in Claude Code first.\n[Check Setup](command:devpilot.checkSetup)\n[Read the Documentation](https://github.com/Chanukacnm/DevPilot/blob/main/docs/vscode-extension.md)" },
+      { "view": "devpilot.overview", "when": "devpilot.state == no-cli", "contents": "The DevPilot Claude Code plugin was not found.\n[Install Claude Code Plugin](command:devpilot.installPlugin)\n[Check Setup](command:devpilot.checkSetup)\nIf it is installed elsewhere, set devpilot.pluginPath." },
+      { "view": "devpilot.overview", "when": "devpilot.state == connecting", "contents": "Connecting to the project's status service…" },
+      { "view": "devpilot.overview", "when": "devpilot.state == disconnected", "contents": "Not connected. The project's status service is not running, so nothing shown here is current.\n[Connect](command:devpilot.connect)\n[Check Setup](command:devpilot.checkSetup)" },
+      { "view": "devpilot.overview", "when": "devpilot.state == error", "contents": "The project's saved state cannot be read.\n[Check Setup](command:devpilot.checkSetup)" }
+    ],
+    "commands": [
+      { "command": "devpilot.focus", "title": "Show DevPilot", "category": "DevPilot", "icon": "$(rocket)" },
+      { "command": "devpilot.start", "title": "Start a Project", "category": "DevPilot", "icon": "$(rocket)" },
+      { "command": "devpilot.init", "title": "Set Up Project Without Starting", "category": "DevPilot" },
+      { "command": "devpilot.continue", "title": "Continue Work", "category": "DevPilot", "icon": "$(debug-continue)" },
+      { "command": "devpilot.resume", "title": "Resume Interrupted Work", "category": "DevPilot", "icon": "$(debug-restart)" },
+      { "command": "devpilot.pause", "title": "Pause", "category": "DevPilot", "icon": "$(debug-pause)" },
+      { "command": "devpilot.openDashboard", "title": "Open Full Dashboard", "category": "DevPilot", "icon": "$(dashboard)" },
+      { "command": "devpilot.refresh", "title": "Refresh", "category": "DevPilot", "icon": "$(refresh)" },
+      { "command": "devpilot.connect", "title": "Connect", "category": "DevPilot", "icon": "$(plug)" },
+      { "command": "devpilot.stopService", "title": "Stop the Status Service", "category": "DevPilot" },
+      { "command": "devpilot.selectProject", "title": "Select Project Folder", "category": "DevPilot", "icon": "$(root-folder)" },
+      { "command": "devpilot.copyApproval", "title": "Copy Approval Text", "category": "DevPilot", "icon": "$(copy)" },
+      { "command": "devpilot.showDetails", "title": "Show Details", "category": "DevPilot" },
+      { "command": "devpilot.openArtifact", "title": "Open Design Preview", "category": "DevPilot", "icon": "$(open-preview)" },
+      { "command": "devpilot.openPullRequest", "title": "Open Pull Request", "category": "DevPilot" },
+      { "command": "devpilot.openSettings", "title": "Open Project Settings", "category": "DevPilot", "icon": "$(settings-gear)" },
+      { "command": "devpilot.effectiveSettings", "title": "Show Effective Settings", "category": "DevPilot" },
+      { "command": "devpilot.checkSetup", "title": "Check Setup", "category": "DevPilot", "icon": "$(pulse)" },
+      { "command": "devpilot.installPlugin", "title": "Install Claude Code Plugin", "category": "DevPilot" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "devpilot.continue", "when": "view == devpilot.overview && devpilot.state == connected", "group": "navigation@1" },
+        { "command": "devpilot.pause", "when": "view == devpilot.overview && devpilot.state == connected", "group": "navigation@2" },
+        { "command": "devpilot.openDashboard", "when": "view == devpilot.overview && devpilot.state == connected", "group": "navigation@3" },
+        { "command": "devpilot.refresh", "when": "view == devpilot.overview", "group": "navigation@4" },
+        { "command": "devpilot.selectProject", "when": "view == devpilot.overview && devpilot.multiRoot", "group": "navigation@5" },
+        { "command": "devpilot.resume", "when": "view == devpilot.overview", "group": "2_work@1" },
+        { "command": "devpilot.start", "when": "view == devpilot.overview", "group": "2_work@2" },
+        { "command": "devpilot.init", "when": "view == devpilot.overview", "group": "2_work@3" },
+        { "command": "devpilot.openSettings", "when": "view == devpilot.overview", "group": "3_settings@1" },
+        { "command": "devpilot.effectiveSettings", "when": "view == devpilot.overview", "group": "3_settings@2" },
+        { "command": "devpilot.checkSetup", "when": "view == devpilot.overview", "group": "3_settings@3" },
+        { "command": "devpilot.stopService", "when": "view == devpilot.overview && devpilot.state == connected", "group": "3_settings@4" },
+        { "command": "devpilot.openArtifact", "when": "view == devpilot.design && devpilot.state == connected", "group": "navigation@1" },
+        { "command": "devpilot.refresh", "when": "view == devpilot.design", "group": "navigation@2" },
+        { "command": "devpilot.openDashboard", "when": "view == devpilot.design && devpilot.state == connected", "group": "navigation@3" }
+      ],
+      "view/item/context": [
+        { "command": "devpilot.copyApproval", "when": "view == devpilot.attention && viewItem == approval", "group": "inline" },
+        { "command": "devpilot.openArtifact", "when": "view == devpilot.design && viewItem == artifact", "group": "inline" }
+      ],
+      "commandPalette": [
+        { "command": "devpilot.copyApproval", "when": "false" },
+        { "command": "devpilot.showDetails", "when": "false" },
+        { "command": "devpilot.openPullRequest", "when": "false" },
+        { "command": "devpilot.openArtifact", "when": "devpilot.designEnabled && devpilot.state == connected" }
+      ]
+    },
+    "configuration": {
+      "title": "DevPilot",
+      "properties": {
+        "devpilot.pluginPath": { "type": "string", "default": "", "scope": "machine", "markdownDescription": "Folder of the DevPilot Claude Code plugin. Empty: use the installation that Claude Code recorded." },
+        "devpilot.nodePath": { "type": "string", "default": "node", "scope": "machine", "description": "Node.js program (20.11 or later) that runs the plugin's command-line tool." },
+        "devpilot.claudePath": { "type": "string", "default": "claude", "scope": "machine", "description": "Claude Code program, for opening Claude Code in a terminal." },
+        "devpilot.startStatusService": { "type": "boolean", "default": true, "scope": "window", "description": "Start the project's local, read-only status service when the sidebar connects. A service started this way is stopped when VS Code closes." }
+      }
+    }
+  }
+}

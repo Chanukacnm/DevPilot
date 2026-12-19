@@ -1,6 +1,6 @@
 ---
 name: capabilities
-description: "Show and manage the skills, agents and scripts that DevPilot Flow has made for this project. Use for /devpilot:capabilities."
+description: "Show and manage the skills, agents and scripts that DevPilot has made for this project. Use for /devpilot:capabilities."
 ---
 
 # Own skills and agents

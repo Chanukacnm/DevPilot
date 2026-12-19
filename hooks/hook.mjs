@@ -1,6 +1,6 @@
 // The single entry point for all Claude Code hooks: node hook.mjs <event>. It reads the event as JSON from stdin.
 //
-// In a project that does not use DevPilot Flow every hook ends at once without output. A failing hook never breaks the
+// In a project that does not use DevPilot every hook ends at once without output. A failing hook never breaks the
 // session: the error is written to .devpilot/logs/hooks.log and shown by "devpilot doctor". Only the checks that guard
 // the project (agent starts and protected files) refuse an action, and they say why.
 import fs from 'node:fs';
@@ -56,7 +56,7 @@ function finished(ctx, e) {
   const r = own ? completeWorker(ctx, result.ticket, result, { runtime: true, agentId: e.agent_id, applyStage }) : { accepted: false, reason: `Your final message must contain the JSON result for ${w?.id}.` };
   if (r.accepted || r.final) return;
   const tries = ctx.store.transact((d) => { const x = d.workers[result?.ticket] ?? d.workers[w?.id]; if (!x) return 99; x.corrections = (x.corrections ?? 0) + 1; x.note = clip(r.reason, 600); return x.corrections; });
-  if (tries <= 3) return out({ decision: 'block', reason: `DevPilot Flow could not accept the result. ${r.reason}\n\nCorrect it and send the complete JSON block again.` });
+  if (tries <= 3) return out({ decision: 'block', reason: `DevPilot could not accept the result. ${r.reason}\n\nCorrect it and send the complete JSON block again.` });
   workerLost(ctx, e.agent_id, `no usable result after ${tries - 1} corrections: ${clip(r.reason, 300)}`);
 }
 
@@ -115,9 +115,9 @@ const handlers = {
     if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
       const file = input.file_path ?? input.notebook_path; if (!file) return;
       const rel = toPosix(path.relative(fullPath(ctx.root), fullPath(path.resolve(e.cwd ?? ctx.root, file))));
-      if (STATE.test(`/${rel}`) && !(agent ? /^\.devpilot\/worktrees\//i : /^\.devpilot\/(worktrees\/|config\.json$)/i).test(rel)) return deny('DevPilot Flow keeps its records here and changes them only itself. Use the "devpilot" command.');
+      if (STATE.test(`/${rel}`) && !(agent ? /^\.devpilot\/worktrees\//i : /^\.devpilot\/(worktrees\/|config\.json$)/i).test(rel)) return deny('DevPilot keeps its records here and changes them only itself. Use the "devpilot" command.');
       const w = agent ? settleAgent(ctx, agent, path.resolve(e.cwd ?? ctx.root, file)) ?? last(ctx, agent) : null;
-      if ((!w || w.untracked) && /^devpilot:/.test(String(e.agent_type ?? '')) && active(ctx)) return deny('This agent has no current assignment of DevPilot Flow, so it changes nothing. Stop and say so in one sentence.');
+      if ((!w || w.untracked) && /^devpilot:/.test(String(e.agent_type ?? '')) && active(ctx)) return deny('This agent has no current assignment of DevPilot, so it changes nothing. Stop and say so in one sentence.');
       if (!w || w.untracked) return;
       if (w.status !== 'running') return deny(WITHDRAWN(w));
       if (w.role === 'reviewer') return deny('A reviewer does not change files. Report a finding instead.');
@@ -134,20 +134,20 @@ const handlers = {
     if (['Agent', 'Task'].includes(tool)) {
       if (!active(ctx) || !(isCoordinator(ctx) || agent)) return;
       const parent = agent ? Object.values(ctx.state.workers).find((x) => x.agentId === agent && !x.untracked) : null;
-      if (parent) return deny('Agents of DevPilot Flow do not start further agents. Do the work yourself, or say in your result what is missing.');
-      const r = launchDecision(ctx, { prompt: input.prompt, agentType: input.subagent_type, toolUseId: e.tool_use_id });
+      if (parent) return deny('Agents of DevPilot do not start further agents. Do the work yourself, or say in your result what is missing.');
+      const r = launchDecision(ctx, { prompt: input.prompt, agentType: input.subagent_type, toolUseId: e.tool_use_id, model: input.model });
       if (!r.allow) deny(r.reason);
       return;
     }
-    if (['Bash', 'PowerShell'].includes(tool) && active(ctx) && startsSession(input.command)) return deny('Starting another Claude Code session from a command is not allowed while DevPilot Flow runs: nobody would coordinate it, and it could answer approvals that only the user gives. Do the work in this session.');
-    if (['Bash', 'PowerShell'].includes(tool) && (forged(input.command) || reachesState(input.command, e.cwd, ctx.root, 0, !!agent))) return deny('Saved state and hooks of DevPilot Flow are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
+    if (['Bash', 'PowerShell'].includes(tool) && active(ctx) && startsSession(input.command)) return deny('Starting another Claude Code session from a command is not allowed while DevPilot runs: nobody would coordinate it, and it could answer approvals that only the user gives. Do the work in this session.');
+    if (['Bash', 'PowerShell'].includes(tool) && (forged(input.command) || reachesState(input.command, e.cwd, ctx.root, 0, !!agent))) return deny('Saved state and hooks of DevPilot are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
     if (['Bash', 'PowerShell'].includes(tool) && agent) {
       // Where the agent works, or its packet, shows its ticket. A command that names another copy proves nothing.
       const c = String(input.command ?? ''); let w = e.cwd ? settleAgent(ctx, agent, path.resolve(e.cwd)) : null; if (!w?.bound) w = settleAgent(ctx, agent, c, { packetOnly: true }) ?? w; w = w ?? last(ctx, agent); const ours = /^devpilot:/.test(String(e.agent_type ?? ''));
       if ((!w || w.untracked) && !(ours && active(ctx))) return;
       if (w && !w.untracked && w.status !== 'running') return deny(WITHDRAWN(w));
       if (w && !w.untracked && outsideTools(w, tool)) return deny(`Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
-      if (GIT_CHANGE.test(c)) return deny('DevPilot Flow makes commits and pushes itself after verification. Leave your changes in the working folder.');
+      if (GIT_CHANGE.test(c)) return deny('DevPilot makes commits and pushes itself after verification. Leave your changes in the working folder.');
       if (/\bdevpilot\b(?!\s+(capability\s+run|status|show|help))/.test(c.replace(/\.devpilot|devpilot-/g, ''))) return deny('Only the coordinator runs this command. Report your result in your final message.');
       if (w && !w.untracked && sharedItem(ctx, w)) { try { shellBefore(ctx, `${agent}-${e.tool_use_id ?? ''}`); } catch { /* without a note the command's files count as the user's */ } }
     }
@@ -164,7 +164,7 @@ const handlers = {
       // The question has to show what is approved: the ID and the title. Other dialogs never count as an approval.
       const id = /\b(A-\d{1,6})\b/.exec(q)?.[1]; const ap = ctx.state.approvals[id]; if (!ap || !plain(q).includes(plain(ap.title))) continue;
       // The scope covers the whole plan. Its title is the same for every plan, so a dialog cannot show which plan is meant.
-      if (ap.kind === 'scope') { told.push(`not ${id}: the scope is approved only by typing "approve ${id}"`); continue; } const value = [v].flat().join(', ');
+      if (['scope', 'design'].includes(ap.kind)) { told.push(`not ${id}: ${ap.kind === 'scope' ? 'the scope' : 'a design'} is approved only by typing "approve ${id}"`); continue; } const value = [v].flat().join(', ');
       const yes = /^\s*approved?\b/i.test(value); const no = /^\s*(reject|decline)d?\b/i.test(value); if (!yes && !no) continue;
       if (yes && unclear(ap, value.replace(/^\s*approved?[\s:,-]*/i, '').replace(/^\((?:recommended)\)$/i, ''))) continue;
       ctx.store.transact((d, emit) => { const r = resolveApproval(ctx, d, emit, id, yes ? 'approved' : 'rejected', { source: 'user-question', session: ctx.session, text: `${q} → ${value}`, note: value.replace(/^\s*(approve|reject|decline)d?[\s:,-]*/i, '') }); if (r.changed) told.push(`${id} ${r.approval.status}`); });
@@ -176,7 +176,8 @@ const handlers = {
     if (e.agent_id && ['Bash', 'PowerShell'].includes(e.tool_name)) return noteEdit(ctx, e); // a failing command may have changed files too
     if (active(ctx) && ['Agent', 'Task'].includes(e.tool_name)) launchFailed(ctx, e.tool_use_id);
   },
-  'agent-start'(ctx, e) { if (active(ctx) && isCoordinator(ctx)) agentStarted(ctx, { agentId: e.agent_id, agentType: e.agent_type }); },
+  // SubagentStart has no model field in the documented input. If Claude Code ever sends one, it is recorded as reported.
+  'agent-start'(ctx, e) { if (active(ctx) && isCoordinator(ctx)) agentStarted(ctx, { agentId: e.agent_id, agentType: e.agent_type, model: typeof e.model === 'string' ? e.model : null }); },
 
   'agent-stop'(ctx, e) {
     // Kept until the result is handed over. If the state is locked too long or this process is stopped, the next step uses the file.
@@ -194,7 +195,7 @@ const handlers = {
     if (active(ctx) && isCoordinator(ctx)) applyInbox(ctx);
     const r = stopDecision(ctx); const mine = active(ctx) && isCoordinator(ctx); if (mine) desktopNotices(ctx);
     const news = mine ? takeNotices(ctx, 'chat').map((n) => n.text) : [];
-    if (r.block || news.length) out({ ...(r.block ? { decision: 'block', reason: r.reason } : {}), ...(news.length ? { systemMessage: `DevPilot Flow\n${news.slice(0, 8).map((t) => `- ${t}`).join('\n')}${news.length > 8 ? `\n- and ${news.length - 8} more: /devpilot:status` : ''}` } : {}) });
+    if (r.block || news.length) out({ ...(r.block ? { decision: 'block', reason: r.reason } : {}), ...(news.length ? { systemMessage: `DevPilot\n${news.slice(0, 8).map((t) => `- ${t}`).join('\n')}${news.length > 8 ? `\n- and ${news.length - 8} more: /devpilot:status` : ''}` } : {}) });
   },
   'config-change'(ctx) { if (active(ctx)) activate(ctx); },
   'session-end'(ctx, e) { if (active(ctx) && e.reason !== 'clear') { ctx.store.transact((d, emit) => { if (d.meta.coordinator?.session === ctx.session) interruptSession(ctx, d, emit); }); releaseCoordinator(ctx, `session ended (${e.reason ?? 'unknown'})`); } },
@@ -210,14 +211,14 @@ try {
     // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
     if (!foreignState(ctx)) handlers[event](ctx, e);
     // The copy ID of an active project is gone or changed: an agent of the plugin changes nothing until "devpilot doctor" has looked.
-    else if (event === 'pre-tool' && ctx.state.meta.copy && ctx.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny('The saved state of DevPilot Flow does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
-    else if (event === 'session-start') out({ systemMessage: 'DevPilot Flow: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
+    else if (event === 'pre-tool' && ctx.state.meta.copy && ctx.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny('The saved state of DevPilot does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
+    else if (event === 'session-start') out({ systemMessage: 'DevPilot: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
   } }
 } catch (err) {
   try { if (root) { const f = path.join(root, '.devpilot', 'logs', 'hooks.log'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.appendFileSync(f, `${nowIso()} ${event}: ${redact(clip(err.stack ?? err.message, 1500)).replace(/\n\s*/g, ' | ')}\n`); } } catch { /* nothing else can be done here */ }
-  process.stderr.write(`DevPilot Flow hook "${event}" failed: ${redact(err.message)}\n`);
+  process.stderr.write(`DevPilot hook "${event}" failed: ${redact(err.message)}\n`);
   // An agent of the plugin whose step could not be checked does not change anything, unless the last saved summary shows
-  // that DevPilot Flow is not active here. Other tools and the user's own work go on.
-  if (event === 'pre-tool' && root && !inactive(root) && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny(`DevPilot Flow could not check this step (${clip(redact(err.message), 200)}). ${err.code === 'LOCKED' ? 'Try again in a moment.' : 'Stop and say so in one sentence. The user can run "devpilot doctor".'}`);
+  // that DevPilot is not active here. Other tools and the user's own work go on.
+  if (event === 'pre-tool' && root && !inactive(root) && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny(`DevPilot could not check this step (${clip(redact(err.message), 200)}). ${err.code === 'LOCKED' ? 'Try again in a moment.' : 'Stop and say so in one sentence. The user can run "devpilot doctor".'}`);
   else process.exitCode = 1; // shown to the user, does not block
 }

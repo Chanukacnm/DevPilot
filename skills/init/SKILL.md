@@ -1,6 +1,6 @@
 ---
 name: init
-description: "Set up DevPilot Flow in the current project without starting any work. Use for /devpilot:init."
+description: "Set up DevPilot in the current project without starting any work. Use for /devpilot:init."
 ---
 
 # Set up

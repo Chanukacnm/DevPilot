@@ -177,7 +177,7 @@ test('agents: a launch reset by the reaper can still be matched, a Read binds on
   assert.equal(stray?.hookSpecificOutput?.permissionDecision, 'deny');
 });
 
-test('hooks: an agent of the plugin whose step cannot be checked changes nothing while DevPilot Flow is on', (t) => {
+test('hooks: an agent of the plugin whose step cannot be checked changes nothing while DevPilot is on', (t) => {
   const raw = (root) => spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), 'pre-tool'], { input: JSON.stringify({ cwd: root, session_id: 'session-1', agent_id: 'x', agent_type: 'devpilot:builder', tool_name: 'Write', tool_input: { file_path: path.join(root, 'a.txt') } }), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } });
   const { root, ctx } = makeProject(t); start(ctx, [task('T1')]);
   withLock(path.join(ctx.store.stateDir, 'state.lock'), () => { assert.match(raw(root).stdout, /could not check this step.*Try again/); });

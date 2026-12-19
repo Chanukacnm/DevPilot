@@ -1,6 +1,6 @@
 ---
 name: doctor
-description: "Check the DevPilot Flow installation, project state, hooks and delivery access. Use for /devpilot:doctor or when something does not work."
+description: "Check the DevPilot installation, project state, hooks and delivery access. Use for /devpilot:doctor or when something does not work."
 ---
 
 # Doctor

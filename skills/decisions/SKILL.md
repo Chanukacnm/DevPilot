@@ -1,6 +1,6 @@
 ---
 name: decisions
-description: "Show open questions and approvals in a DevPilot Flow project, with recommendations. Use for /devpilot:decisions."
+description: "Show open questions and approvals in a DevPilot project, with recommendations. Use for /devpilot:decisions."
 ---
 
 # Decisions

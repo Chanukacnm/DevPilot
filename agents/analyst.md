@@ -1,6 +1,6 @@
 ---
 name: analyst
-description: "Turns an idea, documents or existing code into clear requirements or an inventory. Started only by DevPilot Flow with a ticket."
+description: "Turns an idea, documents or existing code into clear requirements or an inventory. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Write, Edit, Bash, WebSearch, WebFetch
 ---
 

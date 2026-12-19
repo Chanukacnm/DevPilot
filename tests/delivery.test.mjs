@@ -60,7 +60,7 @@ test('repeated failures stop with a clear blocker after a limited number of atte
 test('a commit made by someone else is kept out until the user includes it', async (t) => {
   const { root, ctx, people, later } = setup(t); start(ctx, [task('T1')]); write(root, 'extra.txt', 'by hand\n'); git(root, 'add', 'extra.txt'); git(root, 'commit', '-q', '-m', 'By hand'); await drive(ctx);
   assert.equal(git(root, 'ls-tree', '-r', '--name-only', prs(ctx)[0].head).includes('extra.txt'), false); const ask = Object.values(ctx.state.approvals).find((a) => a.kind === 'commit'); assert.equal(ask.status, 'pending');
-  approveAll(ctx); people.merge('1'); later(); await drive(ctx); assert.equal(git(root, 'ls-tree', '-r', '--name-only', prs(ctx)[1].head).includes('extra.txt'), true); assert.match(people.list()[1].body, /Not reviewed by DevPilot Flow/);
+  approveAll(ctx); people.merge('1'); later(); await drive(ctx); assert.equal(git(root, 'ls-tree', '-r', '--name-only', prs(ctx)[1].head).includes('extra.txt'), true); assert.match(people.list()[1].body, /Not reviewed by DevPilot/);
 });
 
 test('changed branch history holds delivery and changes nothing', async (t) => {

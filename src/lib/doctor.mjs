@@ -6,6 +6,7 @@ import { loadTerms } from './identity.mjs';
 import { openBlockers } from './blockers.mjs';
 import { runnerAlive } from './report.mjs';
 import { FOREIGN, foreignState } from './context.mjs';
+import { verifyChain } from './audit.mjs';
 
 export async function doctor(ctx, { repair = false, restore = false } = {}) {
   const out = []; const add = (name, ok, text) => out.push({ name, ok, text });
@@ -20,6 +21,8 @@ export async function doctor(ctx, { repair = false, restore = false } = {}) {
   let s; try { s = ctx.store.verify(); } catch (e) { s = { ok: false, problems: [e.message], entries: 0 }; }
   if (!s.ok && repair && s.repairable) { ctx.store.rebuildSnapshot(); ctx.store.transact((d, emit) => emit('state.repaired', { summary: 'The snapshot was rebuilt from the journal' })); s = ctx.store.verify(); }
   add('Saved state', s.ok, s.ok ? `${s.entries} entries, all intact` : `${s.problems.join('; ')}${s.repairable ? '. Repair with: devpilot doctor --repair' : /--restore-snapshot/.test(s.problems.join(' ')) ? '' : '. Continue from the last snapshot with: devpilot doctor --restore-snapshot'}`);
+  // The hash chain is only reported. A break is evidence, so it is never repaired, and work goes on.
+  try { const c = verifyChain(ctx.store); add('Audit trail', c.ok ? (c.hashed ? true : null) : false, c.ok ? (c.hashed ? `hash chain intact over ${c.hashed} entries${c.firstHashed > 1 ? ` (it starts at entry ${c.firstHashed}; earlier entries have no hashes)` : ''}, head ${c.head.slice(0, 16)}` : 'no hashed entries yet') : `${c.breaks.length} break(s) in the hash chain, first at line ${c.breaks[0].index}: ${c.breaks[0].reason}. Nothing was repaired. Details: devpilot audit verify`); } catch (e) { add('Audit trail', false, e.message); }
   // State that came with a copied or cloned repository is ignored by every command. It is a problem to look at, not a working setup.
   try { if (foreignState(ctx)) add('Copy of the project', false, FOREIGN); } catch { /* not a repository */ }
   let d; try { d = ctx.state; } catch { return out; }

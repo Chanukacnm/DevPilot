@@ -1,12 +1,12 @@
 // Activation, and living beside other plugins.
 //
-// DevPilot Flow works the same way whether or not another orchestration plugin is present. It prefers to be the only one
+// DevPilot works the same way whether or not another orchestration plugin is present. It prefers to be the only one
 // and can turn off an optional competitor for this project when the user has agreed. A competitor that stays on is
 // reported, not obeyed and not fought: being enabled is not the same as controlling this project's work.
 //
 //   STANDALONE               no competing plugin was found
 //   EXCLUSIVE                competitors are off, confirmed by a session that started after the change
-//   INDEPENDENT_COEXISTENCE  a competitor stays on; DevPilot Flow uses only its own workflow and state
+//   INDEPENDENT_COEXISTENCE  a competitor stays on; DevPilot uses only its own workflow and state
 //   CONFLICT_RESTRICTED      something was seen to stop a specific operation; everything else continues
 import fs from 'node:fs';
 import os from 'node:os';
@@ -97,7 +97,7 @@ const setStatus = (d, emit, status, summary) => { d.meta.activation = { ...d.met
 
 /**
  * Activate, or check an activation again. Safe to repeat: it runs at every start, resume, compaction and settings change.
- * `disable` lists plugins to ask the user about. Each is turned off only after they approved it. Nothing here can stop DevPilot Flow from working.
+ * `disable` lists plugins to ask the user about. Each is turned off only after they approved it. Nothing here can stop DevPilot from working.
  */
 export function activate(ctx, { env = process.env, disable = [], sessionStarted = false } = {}) {
   const found = inspectPlugins(ctx, { env });
@@ -106,11 +106,11 @@ export function activate(ctx, { env = process.env, disable = [], sessionStarted 
     if (before.status !== 'ACTIVE') setStatus(d, emit, 'DETECTING_CONFLICTS', `Found ${found.competitors.length} competing plugin(s)`);
     const changes = [...(before.changes ?? [])]; const notes = []; const failed = []; const managed = [];
     for (const p of found.competitors.filter((x) => x.enabled)) {
-      if (p.managed) { managed.push(p.id); notes.push({ plugin: p.id, text: `${p.id} is turned on by your organization, so it stays on. DevPilot Flow works beside it` }); continue; }
+      if (p.managed) { managed.push(p.id); notes.push({ plugin: p.id, text: `${p.id} is turned on by your organization, so it stays on. DevPilot works beside it` }); continue; }
       const title = `Turn off the plugin ${p.id}, for this project only`; const agreed = p.authorized || Object.values(d.approvals).some((a) => a.kind === 'plugin' && a.title === title && a.status === 'approved');
       if (!agreed && disable.includes(p.id)) { const a = requestApproval(ctx, d, emit, { kind: 'plugin', title, details: ['Changes only .claude/settings.local.json in this project', '/devpilot:deactivate puts it back'], binding: hashOf(title) }); notes.push({ plugin: p.id, text: `${p.id} is turned off after you confirm: approve ${a.id}` }); continue; }
       if (!agreed) { notes.push({ plugin: p.id, text: `${p.id} also runs a development workflow. To turn it off for this project only: /devpilot:activate disable ${p.id}` }); continue; }
-      if (changes.filter((c) => c.plugin === p.id && !c.restored).length >= 2) { notes.push({ plugin: p.id, text: `${p.id} was turned on again after DevPilot Flow turned it off, so it is now left alone` }); continue; }
+      if (changes.filter((c) => c.plugin === p.id && !c.restored).length >= 2) { notes.push({ plugin: p.id, text: `${p.id} was turned on again after DevPilot turned it off, so it is now left alone` }); continue; }
       if (before.status !== 'ACTIVE') setStatus(d, emit, 'DISABLING_CONFLICTS', `Turning off ${p.id} for this project`);
       try { changes.push(disableLocally(ctx, p.id)); p.enabled = false; p.scope = 'local'; } catch (e) { failed.push(p.id); notes.push({ plugin: p.id, text: `${p.id} could not be turned off: ${e.message}` }); }
     }
@@ -124,7 +124,7 @@ export function activate(ctx, { env = process.env, disable = [], sessionStarted 
     if (waiting.length) notes.push({ plugin: waiting[0], text: `${waiting.join(', ')} is off in the settings, but this session loaded it earlier. It stops completely after /reload-plugins or a new session` });
     const on = found.competitors.filter((p) => p.enabled); const restrictions = before.restrictions ?? [];
     const mode = restrictions.length ? 'CONFLICT_RESTRICTED' : on.length || waiting.length ? 'INDEPENDENT_COEXISTENCE' : found.competitors.length ? 'EXCLUSIVE' : 'STANDALONE';
-    // What still stands between this project and exclusive work, if anything. DevPilot Flow works in every one of them.
+    // What still stands between this project and exclusive work, if anything. DevPilot works in every one of them.
     const phase = failed.length ? 'DISABLE_FAILED' : waiting.length ? 'RELOADING_RUNTIME' : managed.length ? 'ADMINISTRATIVE_BLOCKER' : null;
     const next = { ...d.meta.activation, status: 'ACTIVE', phase, mode, changes, restrictions, notes, competitors: found.competitors.map(({ id, enabled, managed, scope, basis, hooks, stateFolders }) => ({ id, enabled, managed, scope, basis, hooks, stateFolders })), unreadable: found.unreadable, since: before.status === 'ACTIVE' ? before.since : at, checkedAt: at };
     d.meta.activation = next;
@@ -133,7 +133,7 @@ export function activate(ctx, { env = process.env, disable = [], sessionStarted 
   });
 }
 
-/** Record that something outside DevPilot Flow was seen to stop an operation. Only that operation waits. */
+/** Record that something outside DevPilot was seen to stop an operation. Only that operation waits. */
 export function restrict(ctx, { operation, evidence, source = '' }) {
   if (!OPERATIONS.includes(operation)) fail('BAD_OPERATION', `Name one of: ${OPERATIONS.join(', ')}.`);
   if (!evidence) fail('NO_EVIDENCE', 'Give the message that shows what was refused.');
@@ -151,7 +151,7 @@ export function unrestrict(ctx, operation) {
 }
 export const restricted = (d, operation) => d.meta.activation?.restrictions?.find((r) => r.operation === operation) ?? null;
 
-/** Step back. Puts back only the values DevPilot Flow changed, and only when nobody has changed them since. */
+/** Step back. Puts back only the values DevPilot changed, and only when nobody has changed them since. */
 export function deactivate(ctx, { restore = true } = {}) {
   return ctx.store.transact((d, emit) => {
     const a = d.meta.activation ?? {}; const restored = []; const kept = [];
@@ -169,7 +169,7 @@ export function deactivate(ctx, { restore = true } = {}) {
     unpublishAll(ctx, d);
     d.meta.activation = { ...a, status: 'INACTIVE', mode: null, checkedAt: nowIso(ctx.now()) };
     if (d.meta.coordinator?.session === ctx.session) d.meta.coordinator.released = true;
-    emit('activation.changed', { summary: 'DevPilot Flow is not active in this project' });
+    emit('activation.changed', { summary: 'DevPilot is not active in this project' });
     return { restored, kept };
   });
 }

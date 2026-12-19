@@ -21,7 +21,7 @@
 
 ## What leaves your machine
 
-Nothing, unless you turn it on. Pull requests send commits, titles and descriptions to the service you configure. Tags are never pushed. Commits that DevPilot Flow did not make, including ones from before it started, are sent only after you include them. Team coordination pushes one branch with task IDs, chosen names, counts and times. There is no telemetry. Claude Code itself talks to Anthropic as always.
+Nothing, unless you turn it on. Pull requests send commits, titles and descriptions to the service you configure. Tags are never pushed. Commits that DevPilot did not make, including ones from before it started, are sent only after you include them. Team coordination pushes one branch with task IDs, chosen names, counts and times. There is no telemetry. Claude Code itself talks to Anthropic as always.
 
 ## What it changes outside `.devpilot`
 

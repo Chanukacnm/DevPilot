@@ -1,6 +1,6 @@
 ---
 name: specialist
-description: "Builds one planned task with a specialization that DevPilot Flow prepared for this project. Started only by DevPilot Flow with a ticket."
+description: "Builds one planned task with a specialization that DevPilot prepared for this project. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Edit, Write, Bash
 ---
 

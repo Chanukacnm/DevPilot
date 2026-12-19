@@ -1,6 +1,6 @@
 ---
 name: blockers
-description: "Show what blocks work in a DevPilot Flow project and resolve it. Use for /devpilot:blockers."
+description: "Show what blocks work in a DevPilot project and resolve it. Use for /devpilot:blockers."
 ---
 
 # Blockers

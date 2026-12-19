@@ -14,7 +14,7 @@ import { addBlocker, applyDecision, askAboutGates, clearGate, openBlockers, open
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator, hostId, processStart } from './context.mjs';
-import { afterPlanning, applyRejectedScope, applyStage, dispatchStage, importConfigured, nextStage } from './bootstrap.mjs';
+import { afterPlanning, applyRejected, applyStage, designGates, dispatchStage, importConfigured, nextStage } from './bootstrap.mjs';
 import { restricted } from './activation.mjs';
 import { isCapability, scoped } from './spaces.mjs';
 import { checkCombined, deliveryDue, deliveryEnabled, deliverOnce } from './delivery.mjs';
@@ -35,7 +35,8 @@ function applyAnswers(ctx, d, emit) {
     a.applied = nowIso(ctx.now());
     if (a.kind === 'decision') applyDecision(ctx, d, emit, a.decision);
     if (a.kind === 'gate' && a.status === 'approved') { try { clearGate(ctx, d, emit, a.gate, { approval: a.id, evidence: `Approved by the user in ${a.id}` }); } catch (e) { a.problem = e.message; } }
-    if (a.kind === 'scope' && a.status === 'rejected') applyRejectedScope(ctx, d, emit, a);
+    if (a.kind === 'scope' && a.status === 'rejected') applyRejected(ctx, d, emit, a);
+    if (a.kind === 'design') applyRejected(ctx, d, emit, a); // an approval is recorded on the design versions, a rejection starts a revision
     if (a.kind === 'commit-task' && d.items[a.item]) d.items[a.item].commitAnswer = { status: a.status, snapshot: a.binding };
     if (a.kind === 'commit' && d.commits[a.decision]) d.commits[a.decision].status = a.status === 'approved' ? 'accepted' : 'excluded';
     if (a.kind === 'amend' && a.status === 'approved' && d.prs[a.item]) d.prs[a.item].amend = a.items;
@@ -53,7 +54,7 @@ function askAboutCommits(ctx, d, emit) {
   for (const c of Object.values(d.commits)) {
     if (c.status !== 'unexpected' || c.asked) continue;
     c.asked = true;
-    requestApproval(ctx, d, emit, { kind: 'commit', title: `Include commit ${c.sha.slice(0, 10)} in delivery`, decision: c.sha, binding: c.sha, details: [`"${c.subject}" was not made by DevPilot Flow, so it has not been reviewed`, `Files: ${c.files.slice(0, 10).join(', ')}`, 'Reject to leave it out of pull requests. It stays in your branch either way'] });
+    requestApproval(ctx, d, emit, { kind: 'commit', title: `Include commit ${c.sha.slice(0, 10)} in delivery`, decision: c.sha, binding: c.sha, details: [`"${c.subject}" was not made by DevPilot, so it has not been reviewed`, `Files: ${c.files.slice(0, 10).join(', ')}`, 'Reject to leave it out of pull requests. It stays in your branch either way'] });
   }
 }
 
@@ -125,7 +126,7 @@ export function reconcile(ctx) {
     ctx.assertCoordinator(d);
     d.meta.branch ??= { name: ctx.git.branch(), baseline: ctx.git.head(), lastSeen: ctx.git.head(), hold: null };
     d.meta.branch.name ??= ctx.git.branch();
-    reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); applyAnswers(ctx, d, emit); openDecidedGates(ctx, d); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
+    reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); applyAnswers(ctx, d, emit); designGates(ctx, d, emit); openDecidedGates(ctx, d); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
     importConfigured(ctx, d, emit);
     findUnexpectedCommits(ctx, d, emit); askAboutCommits(ctx, d, emit); askToCommit(ctx, d, emit);
     if (ctx.config.mode !== 'advisory') askAboutGates(ctx, d, emit);
@@ -498,7 +499,7 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
 /** Why the background process has to end, or null: paused, turned off, replaced, or the session has stepped back. */
 function over(ctx, me) {
   const d = ctx.state; if (!running(d)) return d.meta.run.state;
-  if (d.meta.activation?.status === 'INACTIVE') return 'DevPilot Flow was turned off for this project';
+  if (d.meta.activation?.status === 'INACTIVE') return 'DevPilot was turned off for this project';
   if (d.meta.runner?.id !== me) return 'another background process took over';
   const c = d.meta.coordinator; return !c || c.released || c.fence !== ctx.fence ? 'another session took over, or this one has ended' : null;
 }

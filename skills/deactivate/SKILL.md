@@ -1,6 +1,6 @@
 ---
 name: deactivate
-description: "Turn DevPilot Flow off for this project and restore the settings it changed. Use for /devpilot:deactivate."
+description: "Turn DevPilot off for this project and restore the settings it changed. Use for /devpilot:deactivate."
 disable-model-invocation: true
 ---
 

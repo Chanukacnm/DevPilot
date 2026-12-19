@@ -1,6 +1,6 @@
 ---
 name: documentation-writer
-description: "Writes or corrects documentation for one planned task. Started only by DevPilot Flow with a ticket."
+description: "Writes or corrects documentation for one planned task. Started only by DevPilot with a ticket."
 tools: Read, Grep, Glob, Edit, Write, Bash
 ---
 

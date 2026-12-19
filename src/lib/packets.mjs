@@ -7,6 +7,7 @@ import { ancestors, effectiveDeps } from './plan.mjs';
 import { findingsOf, isBlocking, reviewsOf } from './review.mjs';
 import { relevantInstructions } from './registry.mjs';
 import { taskDir } from './workspace.mjs';
+import { designReferences, refsOf } from './artifacts.mjs';
 
 const DIFF_LIMIT = 400 * 1024;
 const bullets = (list, empty = 'None') => (list?.length ? list.map((x) => `- ${x}`).join('\n') : `- ${empty}`);
@@ -19,6 +20,21 @@ const FIX_SHAPE = { ticket: 'W-0', status: 'completed | blocked | failed', summa
 export const resultBlock = (shape, ticket) => `End your final message with one JSON block in exactly this shape. It is read by a program.\n\n\`\`\`json\n${JSON.stringify({ ...shape, ticket }, null, 2)}\n\`\`\`\n`;
 
 const findingText = (f) => [`### ${f.id} (${f.severity}, ${f.status.toLowerCase()})`, `${f.title}`, f.file ? `Where: ${f.file}${f.line ? `:${f.line}` : ''}` : null, f.requirement ? `Requirement: ${f.requirement}` : null, `Expected: ${f.expected}`, `Actual: ${f.actual}`, `Evidence: ${f.evidence}`, f.correction ? `Suggested correction: ${f.correction}` : null, f.tests?.length ? `Tests: ${f.tests.join(', ')}` : null, ...(f.fixes ?? []).slice(-2).map((x) => `Earlier attempt (${x.worker}): ${x.explanation}`)].filter(Boolean).join('\n');
+
+/**
+ * For the visual reviewer: the newest result of each visual check of the task, and its expected, actual and difference
+ * images for the screens the task builds. Paths only; the reviewer opens the images itself.
+ */
+function visualFiles(ctx, d, item) {
+  const screens = refsOf(d.items, item).screens; const latest = new Map();
+  for (const e of Object.values(d.evidence ?? {})) if (e.item === item.id && e.visual?.out && Array.isArray(e.visual.results) && (latest.get(e.unit)?.n ?? -1) < e.n) latest.set(e.unit, e);
+  const abs = (rel) => path.join(ctx.root, rel); const out = [];
+  for (const e of [...latest.values()].sort((a, b) => (a.unit < b.unit ? -1 : 1))) {
+    const rows = e.visual.results.filter((x) => !screens.length || screens.includes(x.screen));
+    out.push(`${e.unit} (${e.id}, ${e.status.toLowerCase()}): ${abs(`${e.visual.out}/result.json`)}`, ...rows.map((x) => `  ${x.screen} at ${x.width}px, ${x.error ? `not compared: ${clip(x.error, 200)}` : `${x.layout ? 'layout difference' : `${typeof x.diffRatio === 'number' ? `${(x.diffRatio * 100).toFixed(2)}%` : 'n/a'} of pixels differ`}, threshold ${(x.threshold * 100).toFixed(2)}%, ${x.verdict}`}. Expected: ${abs(x.expected)}. Actual: ${abs(x.actual)}${x.diffImage ? `. Difference: ${abs(x.diffImage)}` : ''}`));
+  }
+  return out.length ? `${out.join('\n')}\n\nThese are measured differences against the approved prototype, not a claim that the screens match. Open the images to judge them.` : 'No visual check has run for this task. Compare the screens with the approved prototype by reading the code, and say that no screenshots were compared.';
+}
 
 export function writePacket(ctx, d, w, { item, scope, fit = null }) {
   const dir = path.join(ctx.root, '.devpilot', 'packets');
@@ -40,6 +56,9 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   out.push(section('Acceptance criteria', bullets(criteria)));
   if (item.requirements.length) out.push(section('Requirements', bullets(item.requirements.map((r) => { const q = d.instructions[r]; return q ? `${r}: ${q.text}${d.instructions[q.overriddenBy]?.status === 'active' ? ` (overridden by ${q.overriddenBy}: ${d.instructions[q.overriddenBy].text})` : ''}` : r; }))));
   if (rules.length) out.push(section('Rules that apply', bullets(rules.map((r) => `${r.id}: ${r.text}`))));
+  // Tasks traced to the design get the approved files by path, not their content, so the packet stays small.
+  const design = w.role === 'fixer' ? null : designReferences(ctx.root, d.items, item);
+  if (design) out.push(section('Approved design', `${design}\n\n${w.role === 'builder' ? 'Build what these name as designed. The prototype shows layout and behaviour; its data is made up. Use real data from real endpoints. No mock data in production code, no dead buttons, placeholder endpoints or fake success. A screen is done only when its actions work end to end.' : 'Check the change against these files. A screen without the endpoint and data behind it, mock data in production code, a dead button or fake success is a finding.'}`));
 
   if (fit?.agent) out.push(section('Your specialization', `Read ${fit.agent.file} first. It was made for work like this (${fit.agent.id}, ${fit.agent.name}). The rules in this assignment come first.`));
   if (fit?.skills.length) out.push(section('Proven skills for this', `${bullets(fit.skills.map((s) => `${s.id} ${s.name}: ${s.file}`))}\n\nRead the ones that fit and follow them instead of working the steps out again. Report in "usedCapabilities" whether each worked, failed or was not needed.`));
@@ -83,7 +102,7 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
     expanded: `This is a focused review with a wider scope, because ${scope.moved ? 'the task was moved onto newer commits' : scope.sensitive?.length ? `the change touches a sensitive area (${scope.sensitive.slice(0, 5).join(', ')})` : 'the task is high risk'}. Check the change since the last review, the findings below, and every caller or dependant that the change could affect.`,
     confirm: `Nothing has changed since the last clean review, so this is a short independent confirmation. Focus on: ${scope.focus}. Read only the code you need for that. If it is sound, say so. Do not look for something to report.`,
   }[scope.mode];
-  out.push(section(`Review ${scope.cycle} of ${ctx.config.review.cycles}`, `${how}${scope.mode !== 'confirm' && scope.focus ? `\n\nThis is also the final standard cycle: confirm ${scope.focus}.` : ''}`));
+  out.push(section(`Review ${scope.cycle} of ${ctx.config.review.cycles}`, `${how}${scope.mode !== 'confirm' && scope.focus ? `\n\nThis is also the final standard cycle: confirm ${scope.focus}.` : ''}${scope.lens && scope.mode !== 'confirm' && scope.focus !== scope.lens ? `\n\nYour responsibility in this cycle (${scope.responsibility}): ${scope.lens}.${scope.mode === 'full' ? ' Cover the whole task as described above, and judge it first of all through this responsibility.' : ' Keep to the change and the findings named here, and judge them through this responsibility.'}` : ''}`));
   if (diff) out.push(section('Change to review', `${diffFile}${cut ? '\n\nThe file was cut because the change is very large. Read the remaining files in the working folder.' : ''}\n\nFiles:\n${bullets(scope.files)}`));
   else if (scope.mode === 'full') out.push(section('Change to review', 'The builder found that the behaviour already exists and changed nothing. Confirm that against the code.'));
   const snap = d.snapshots[item.snapshot];
@@ -96,6 +115,7 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   const accepted = findingsOf(d, item).filter((f) => f.status === 'ACCEPTED_RISK');
   if (accepted.length) out.push(section('Risks the user accepted', `The user accepted these as they are. Do not report them again, unless the change made them worse.\n\n${bullets(accepted.map((f) => `${f.id} (${f.severity}): ${f.title}`))}`));
   out.push(section('Test evidence', bullets(tested.map((t) => `${t.unit}: ${t.status}${t.evidence ? ` (${t.evidence})` : ''}. ${t.why ?? ''}`), 'No checks apply')));
+  if (w.agent === 'visual-qa') out.push(section('Visual check results', visualFiles(ctx, d, item)));
   const prior = reviewsOf(d, item);
   if (prior.length) out.push(section('Earlier reviews', bullets(prior.map((r) => `Review ${r.cycle} (${r.mode}): ${r.verdict === 'pass' ? 'clean' : 'changes requested'}. ${clip(r.summary, 300)}`))));
   const final = scope.mode === 'full' || scope.cycle >= ctx.config.review.cycles;

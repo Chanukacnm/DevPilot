@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- Public name **DevPilot**, described as AI-Powered Full-Stack Software Engineering Orchestration. The plugin listing shows DevPilot; the plugin ID `devpilot`, the marketplace name and all commands are unchanged. Some of the plugin's own messages still say DevPilot Flow.
+- New README, `ROADMAP.md` and brand guide, with the status of every capability: available, experimental, in development or planned.
+- `docs/configuration.md`: `concurrency.maxWorkers` goes up to 200, as the settings schema says.
+
 ## 0.2.3
 
 From the fourth audit of the requirements and three reviews of its correction:

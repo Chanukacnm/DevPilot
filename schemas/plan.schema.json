@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "DevPilot Flow implementation plan",
+  "title": "DevPilot implementation plan",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -168,6 +168,71 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 480
+          },
+          "screens": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^S-\\d{1,5}$"
+            },
+            "description": "Screens S-n of the approved UI design that this task builds"
+          },
+          "components": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^C-\\d{1,5}$"
+            },
+            "description": "Components C-n of the approved UI design"
+          },
+          "entities": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^E-\\d{1,5}$"
+            },
+            "description": "Entities E-n of the approved data model"
+          },
+          "dtos": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^D-\\d{1,5}$"
+            },
+            "description": "Data transfer objects D-n of the approved data model"
+          },
+          "endpoints": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^API-\\d{1,5}$"
+            },
+            "description": "Endpoints API-n of the approved API contract"
+          },
+          "architecture": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^(?:AC|ADR)-\\d{1,5}$"
+            },
+            "description": "Architecture components AC-n or decisions ADR-n"
+          },
+          "feature": {
+            "type": "boolean",
+            "description": "A story that is one user-visible feature. It is complete only when every layer works"
+          },
+          "layers": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "ui",
+                "api",
+                "data",
+                "model",
+                "integration"
+              ]
+            }
           }
         },
         "required": [
