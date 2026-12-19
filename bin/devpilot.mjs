@@ -32,7 +32,7 @@ import { doctor } from '../src/lib/doctor.mjs';
 import { exportAudit, verifyChain, verifyText } from '../src/lib/audit.mjs';
 import { auditDependencies, auditText, checkLicences, inventory, licencePolicy, licenceReport, writeSbom } from '../src/lib/supply.mjs';
 import { askToAcceptPolicy, checkPolicy, loadPolicies, policyText, violationText } from '../src/lib/policy.mjs';
-import { SCAN_KINDS, askToAcceptSecurityRisk, runScans, securityGate, securityText } from '../src/lib/security.mjs';
+import { SCAN_KINDS, askToAcceptSecurityRisk, assignFinding, runScans, securityGate, securityText } from '../src/lib/security.mjs';
 import { generatePipelines, pipelineText, writePipelines } from '../src/lib/cicd.mjs';
 import { ciText, ciView } from '../src/lib/ci-failures.mjs';
 import { checkDeployment, phaseText, readinessText, requestDeploymentApproval } from '../src/lib/readiness.mjs';
@@ -229,7 +229,8 @@ const commands = {
     }
     if (sub === 'accept') { const id = need(words[1], 'A finding ID'); const a = ctx.store.transact((d, emit) => askToAcceptSecurityRisk(ctx, d, emit, id, { reason: str(flags.reason), days: flags.days === undefined ? null : Number(str(flags.days)) })); return print(`Waiting for the user: ${a.id}. Answer: approve ${a.id}. Until the user answers, ${id} still blocks delivery.`); }
     if (sub === 'status' || sub === 'list') { const g = ctx.store.transact((d, emit) => securityGate(ctx, d, emit)); show({ findings: Object.values(ctx.state.security), scans: ctx.state.meta.securityScans ?? {}, gate: g }, securityText(ctx.state, g)); if (!g.ok) process.exitCode = 1; return undefined; }
-    return fail('USAGE', 'Use: devpilot security [status]   or: devpilot security scan [--only dependencies,licences,secrets] [--allow-build-tools]   or: devpilot security accept <ID> --reason <why> [--days n]');
+    if (sub === 'assign') { const id = need(words[1], 'A finding ID'); const f = ctx.store.transact((d, emit) => assignFinding(ctx, d, emit, id, str(flags.owner))); return print(`${f.id} is owned by ${f.owner}.`); }
+    return fail('USAGE', `Use: devpilot security [status]   or: devpilot security scan [--only ${SCAN_KINDS.join(',')}] [--allow-build-tools]   or: devpilot security accept <ID> --reason <why> [--days n]   or: devpilot security assign <ID> --owner <name>`);
   },
   // The hash chain of the state journal. Both only read the journal: a break is reported, never repaired.
   audit() {
@@ -287,6 +288,7 @@ Monitoring  dashboard [stop], team [sync | handoff <task> <developer>]
 Knowledge   knowledge [refresh], graph [trace <requirement>], impact <ID or file>... (experimental; an unmapped file widens the answer)
 Security    sbom [--format cyclonedx|spdx] [--out file], licenses [--deny id,...], audit-deps [--allow-build-tools] (exit 1 findings, 3 not fully scanned)
             security [status], security scan [--only kinds] [--allow-build-tools], security accept <ID> --reason "..." [--days n] (exit 1 while delivery is held)
+            security assign <ID> --owner <name> (experimental: code, container, configuration, auth and external tool scans)
 Policy      policy [show], policy check (exit 1 on a violation), policy accept
 Audit       audit verify [--anchor <hash>] (exit 1 on a break), audit export [--since ISO] [--out file]
 CI/CD       ci generate [--provider github|azure] [--write] (dry run by default; never overwrites), ci failures, contract (exit 1 drift, 3 not checked)

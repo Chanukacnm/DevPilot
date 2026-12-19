@@ -87,11 +87,16 @@
             "enum": [
               "dependencies",
               "licences",
-              "secrets"
+              "secrets",
+              "sast",
+              "iac",
+              "config",
+              "auth",
+              "tools"
             ]
           },
           "uniqueItems": true,
-          "maxItems": 3,
+          "maxItems": 8,
           "description": "Scans that must be recorded, complete and up to date before delivery"
         },
         "maxAllowedSeverity": {
@@ -113,6 +118,36 @@
           "minimum": 1,
           "maximum": 365,
           "description": "The longest time an accepted risk counts before it blocks again. 90 when not set"
+        },
+        "acceptanceDays": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "critical": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "description": "The longest acceptance of a critical finding (or one without a severity), in days"
+            },
+            "high": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "description": "The longest acceptance of a high finding, in days"
+            },
+            "medium": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "description": "The longest acceptance of a medium finding, in days"
+            },
+            "low": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "description": "The longest acceptance of a low finding, in days"
+            }
+          }
         },
         "licenses": {
           "type": "object",

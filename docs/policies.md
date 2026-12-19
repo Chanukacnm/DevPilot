@@ -35,9 +35,10 @@ The policy does not duplicate the settings. Most fields say what the settings mu
 | `review.requireRuntimeEvidence`, `review.allowEarlyExit` | true, false | the setting of the same name |
 | `tests.required`, `tests.lint`, `tests.types` | true | a configured check (of kind `lint` or `types`) |
 | `tests.deliveryScope` | `all` | `tests.deliveryScope` is `all` |
-| `security.scans` | more scans | the scans recorded, complete and current before delivery |
+| `security.scans` | more scans | the scans recorded, complete and current before delivery: `dependencies`, `licences`, `secrets`, and (experimental) `sast`, `iac`, `config`, `auth`, `tools` |
 | `security.maxAllowedSeverity` | lower (`high`, `medium`, `low`, `none`) | unresolved findings above it block delivery. `medium` when not set |
 | `security.allowRiskAcceptance`, `security.maxAcceptanceDays` | false, fewer days | limits on accepted risks. 90 days when not set |
+| `security.acceptanceDays.critical`, `.high`, `.medium`, `.low` | fewer days | the longest acceptance of a finding of that severity, within `maxAcceptanceDays` (experimental) |
 | `security.licenses.deny`, `.review` | more IDs | added to `security.licenses.deny` and `.review` |
 | `branches.noDirectPush`, `noSelfApproval`, `noAutoMerge` | true | DevPilot never does these. The policy can only reinforce it; `false` is reported |
 | `commits.requireUserApproval` | true | `commits.auto` off |
@@ -66,13 +67,14 @@ devpilot policy accept            asks the user to approve a weaker policy (see 
 Delivery checks the policy before anything is pushed, next to the existing checks. It holds delivery, with one blocker per target branch that lists each reason and its remedy (routes that deliver to the same branch share that blocker), while:
 
 - a policy violation exists;
-- a scan the policy requires was never recorded, was incomplete, or the lockfiles changed after it;
-- a security finding is unresolved and above `maxAllowedSeverity`. Critical findings, denied licences and secrets always count as critical, so they always block. A severity the tool does not give (pip-audit gives none) counts as critical too.
+- a scan the policy requires was never recorded, was incomplete, or the lockfiles (dependency and licence scans) or the checked-out commit (code, configuration, auth and tool scans) changed after it. The required built-in `sast`, `iac`, `config` and `auth` scans are run again by the gate itself when they are out of date;
+- a security finding is unresolved and above `maxAllowedSeverity`, including one that a scan no longer reports but whose fix task has not had its independent re-review yet. Critical findings, denied licences and secrets always count as critical, so they always block. A severity the tool does not give (pip-audit gives none) counts as critical too.
 
 ```
 devpilot security [status]                      findings, scans and the gate; exit 1 while it holds delivery
-devpilot security scan [--only dependencies,licences,secrets] [--allow-build-tools]
+devpilot security scan [--only dependencies,licences,secrets,sast,iac,config,auth,tools] [--allow-build-tools]
 devpilot security accept <ID> --reason "..." [--days n]
+devpilot security assign <ID> --owner <name>       who looks after the finding
 devpilot show <ID>                              one finding with its history
 ```
 
@@ -80,8 +82,8 @@ Every finding has a stable ID, a hash of the tool, the package or rule, and the 
 
 A finding is resolved in two ways only:
 
-- **Fixed:** a later scan that covered it no longer reports it. A scan that could not run, such as an audit without a network, covers nothing and fixes nothing.
-- **Accepted:** the user accepted its risk for a number of days, at most `maxAcceptanceDays`. `devpilot security accept` only asks; the acceptance counts once the user types `approve A-n` in the chat. A choice in a dialog does not count, and an approval that did not come from the user is refused and recorded. A question that is not answered yet is not a fix.
+- **Fixed:** a later scan that covered it no longer reports it. A scan that could not run, such as an audit without a network, covers nothing and fixes nothing. A finding with a fix task in the plan also needs that task verified with a passing review by the security reviewer, who did not write the fix, and a regression test the task changed (see [owners, fix tasks and closing a finding](security-scanning.md#owners-fix-tasks-and-closing-a-finding)).
+- **Accepted:** the user accepted its risk for a number of days, at most `maxAcceptanceDays` and at most the policy's `acceptanceDays` for its severity. `devpilot security accept` only asks; the acceptance counts once the user types `approve A-n` in the chat. A choice in a dialog does not count, and an approval that did not come from the user is refused and recorded. A question that is not answered yet is not a fix.
 
 An acceptance ends at its expiry, when the policy shortens the limit or forbids acceptance, or when the finding's severity rises. The finding then blocks again. Every scan, fix, acceptance, refusal and expiry is a journal entry; nothing is deleted. Pull requests list the accepted risks that still apply, so their reviewers see them.
 
@@ -90,7 +92,7 @@ These acceptances are for findings of scans, shown as `accepted` by `devpilot se
 ## Limits
 
 - The organization file is only as protected as the machine: anyone who can change the environment or the file can change the policy. DevPilot records the policy it saw and reports a weaker one; it cannot prevent the change. The journal is tamper-evident, not tamper-proof (see [the audit trail](audit-trail.md)).
-- Scans run when `devpilot security scan` is run, not by themselves. The gate checks that required dependency and licence scans match the current lockfiles. The secrets scan reads the files Git tracks in the working folder; separately, every push is still checked for secrets in what it adds.
+- Scans run when `devpilot security scan` is run, not by themselves, except the required built-in code scans, which the delivery gate runs again when the code changed. The gate checks that required dependency and licence scans match the current lockfiles. The secrets scan reads the files Git tracks in the working folder; separately, every push is still checked for secrets in what it adds.
 - Dependency findings are located by ecosystem, not by folder: the same advisory in two folders of one ecosystem is one finding.
 - Coding standards and architecture boundaries are covered only as far as settings exist for them: required lint and type checks and the architecture design gate. Rules about imports between modules are not checked by the policy.
 

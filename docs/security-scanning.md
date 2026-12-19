@@ -1,10 +1,12 @@
-# Dependency scanning: bill of materials, licences and known vulnerabilities
+# Security scanning: dependencies, code, containers, configuration and authentication
 
 > **New in the next release; being verified.** The three commands on this page are tested with sample lockfiles and recorded tool output. They have not yet been checked against many real projects. [How each capability was verified](verification-status.md) says what was verified and how.
 
 These commands look at the dependencies of the project in the current folder: the project DevPilot Flow works on, not DevPilot Flow itself. The folder does not have to be set up for DevPilot Flow. When it is, its settings are used.
 
 To make these results part of review and delivery, with stable finding IDs, a delivery gate and risk acceptance that only the user can give and that expires, use `devpilot security scan`. See [policies and the security gate](policies.md).
+
+The checks of the project's own code, containers, infrastructure, configuration and authentication, and the optional external scanners, are described [further down](#code-container-configuration-and-authentication-checks), together with how findings are owned, fixed and closed.
 
 ## What is read
 
@@ -82,3 +84,95 @@ Exit codes: 0 when every detected ecosystem was scanned and nothing was found, 1
 - Licences that are not in DevPilot's short list of common SPDX IDs are written as a licence name in CycloneDX and as `NOASSERTION` with a comment in SPDX.
 - The scans depend on the advisory databases of npm, PyPI and NuGet and on network access to them.
 - The findings are not yet part of the review and delivery gates.
+
+## Code, container, configuration and authentication checks
+
+> **Experimental.** These checks and the finding management below are covered by unit tests with sample files and by tests of the engine with simulated agents. They have not yet been run against many real projects, and none of it has been seen working in a real Claude Code session. [How each capability was verified](verification-status.md) will list them once there is evidence.
+
+```
+devpilot security scan [--only sast,iac,config,auth,tools]
+devpilot security assign <ID> --owner <name>
+```
+
+| Scan | What it reads | Tools needed |
+|---|---|---|
+| `sast` | JavaScript and TypeScript, Python, Go, C# and Java files that Git tracks | none: built in |
+| `iac` | Dockerfiles, Compose files, Kubernetes manifests and Terraform files | none: built in |
+| `config` | production configuration files (a name or folder with `prod` or `production`, and `web.config`) and cookie settings in code | none: built in |
+| `auth` | the approved `api/openapi.json` and the routes of the server code (the same route scan as [contract drift](ci-cd-and-readiness.md)) | none: built in |
+| `tools` | whatever semgrep, trivy, checkov and gitleaks report | only those already installed |
+
+### Built-in rules
+
+| Rule | Severity | CWE | What it reports |
+|---|---|---|---|
+| `code-eval` | high | CWE-95 | `eval`, `new Function` (JavaScript) or `eval`/`exec` (Python) with anything but fixed strings |
+| `command-concat` | high | CWE-78 | a shell command joined from text: `exec`/`execSync`, `os.system`, `subprocess` with `shell=True`, `exec.Command("sh", "-c", ...)`, `Process.Start`, `Runtime.exec`, `ProcessBuilder` with `-c` or `/c` |
+| `sql-concat` | high | CWE-89 | SQL text (`SELECT ... FROM`, `INSERT INTO`, `UPDATE ... SET`, `DELETE FROM`) joined with `+`, built with `${...}`, f-strings, `$"..."`, `%` or `.format`, or formatted with `Sprintf`/`String.format` |
+| `weak-password-hash` | high | CWE-916 | MD5 or SHA-1 within two lines of a word like password |
+| `tls-verification-off` | high | CWE-295 | `rejectUnauthorized: false`, `NODE_TLS_REJECT_UNAUTHORIZED = "0"`, `verify=False`, `CERT_NONE`, `InsecureSkipVerify: true`, a certificate callback that returns `true`, `NoopHostnameVerifier` |
+| `cors-any-origin-credentials` | high | CWE-942 | an origin of `*` with credentials allowed within 15 lines |
+| `jwt-unverified` | high | CWE-347 | the `none` algorithm, `verify_signature: False`, `ParseUnverified`, `RequireSignedTokens = false`, `parseClaimsJwt` |
+| `insecure-random-token` | medium | CWE-338 | `Math.random`, `random.*`, `math/rand`, `new Random()` on a line that names a token, secret, password, nonce, salt or session ID |
+| `path-from-request` | high | CWE-22 | a file read, write, delete or send whose path comes from the request on the same line, without `basename` or an equivalent |
+| `container-root-user` | medium | CWE-250 | a Dockerfile whose final stage has no `USER`, or `USER root` |
+| `container-latest-tag` | medium | | a base image without a tag, or with `latest` (a digest is fine) |
+| `container-add-url` | medium | CWE-494 | `ADD` of a URL without `--checksum` |
+| `container-secret-variable` | high, or medium for an `ARG` without a value | CWE-798 | `ENV` or `ARG` named like a secret (`*_TOKEN`, `*_PASSWORD`, ...). Names that only point to one, such as `DB_PASSWORD_FILE`, are left out |
+| `container-privileged` | high | CWE-250 | `privileged: true` in Compose or Kubernetes |
+| `container-host-namespace` | high | CWE-668 | `network_mode: host`, `pid: host`, `hostNetwork`, `hostPID`, `hostIPC` |
+| `container-privilege-escalation` | medium | CWE-250 | `allowPrivilegeEscalation: true`, `runAsUser: 0`, `runAsNonRoot: false` |
+| `container-no-limits` | medium | CWE-770 | a Compose service, or a Kubernetes document with containers, without memory or CPU limits |
+| `public-storage` | high (medium for a public access block turned off) | CWE-732 | Terraform `acl = "public-read"`, `allUsers`, public Azure blobs |
+| `open-admin-port` | high | CWE-284 | Terraform ingress from `0.0.0.0/0` or `::/0` that covers SSH, RDP, a database or another administration port |
+| `debug-in-production` | medium | CWE-489 | `DEBUG`, `APP_DEBUG` and similar on in a production configuration, `<compilation debug="true">` |
+| `cookie-flags-off` | medium | CWE-614 or CWE-1004 | `Secure` or `HttpOnly` turned off explicitly for a cookie or session |
+| `auth-missing` | high | CWE-306 | see [authentication](#authentication-of-protected-operations) |
+
+How they read files:
+
+- Each rule looks at one line, or a small window of lines, and decides from what is written there. They do not follow a value from one variable to another, so they miss problems spread over several lines or files. A missing flag is not reported, only one turned off on purpose.
+- Every pattern has a bounded length, and a line is read up to 2,000 characters, so the time grows linearly with the size of the files. A file larger than 1 MB is not read, and the scan is then recorded as incomplete.
+- Comments, tests, fixtures, mocks, `node_modules`, `vendor`, build output, virtual environments and minified files are not checked.
+
+Each finding has a stable ID made from the rule, the file and a hash of the line with every secret-looking value replaced, so it keeps its ID when lines move. The same line twice in one file is two findings. Evidence shows the file, the line number and the line, with secret-looking values replaced by `[redacted ...]`; an `ENV` or `ARG` value is never shown.
+
+### Authentication of protected operations
+
+The auth check takes the operations of the approved `api/openapi.json` that have a security requirement (their own non-empty `security`, or the document's when they set none; `security: []` marks a public operation). For each one it looks for the route in the code with the static route scan of Express, Fastify, Koa router, Hono, Restify, NestJS, Flask and FastAPI, and then for authentication in front of the handler:
+
+- JavaScript: a middleware between the path and the handler whose name says so (`auth`, `jwt`, `passport`, `guard`, `protect`, `permission`, `role`, `verify`, `admin`, `login`, `session`, ...), a `.use(...)` with such a name earlier in the same file for that path or for all paths, or one applied to the whole application (`app.use(...)` without a path, `useGlobalGuards`, `APP_GUARD`);
+- NestJS: `@UseGuards(...)` on the method or the controller, unless `@Public()` is on the method;
+- Python: a decorator such as `@login_required`, `@jwt_required` or `@requires_auth`, a `Depends(...)` or `Security(...)` dependency that names the user or a token, router dependencies, or a `before_request` check.
+
+A protected operation without any of these is an `auth-missing` finding. An operation whose route the static scan does not find is listed as **not checked**, and the scan is then incomplete. Without an approved contract or a supported framework the whole check says "not checked" with the reason; that is never a pass. Names decide here: a middleware called `checkThings` is not recognised, and one called `authLogger` is taken for authentication.
+
+### Optional external tools
+
+| Tool | Started as | Local configuration |
+|---|---|---|
+| semgrep | `semgrep --config <file> --json --metrics=off --disable-version-check --quiet .` | runs only with `.semgrep.yml`, `.semgrep.yaml`, `semgrep.yml`, `semgrep.yaml` or a `.semgrep` folder in the project. Without one it is "not run": DevPilot does not let it fetch rules from its registry |
+| trivy | `trivy config --format json --quiet --skip-check-update .` | its built-in checks; no update is downloaded |
+| checkov | `checkov -d . -o json --quiet --compact --skip-download` | its built-in checks; nothing is downloaded |
+| gitleaks | `gitleaks detect --no-git --source . --redact --report-format json --report-path <temporary file> --exit-code 0` | its default rules or the project's `.gitleaks.toml`; values are redacted |
+
+A tool runs only when it is installed (found on `PATH` as a program, not a script), without a shell, with a time limit of five minutes. Only its JSON report is read. A tool that is not installed, has no local rules, fails or takes too long is named in the result with the reason, never counted as clean. The `tools` scan is complete when at least one tool ran and none failed. A tool's earlier findings count as fixed only after that same tool ran again. Severities follow the tool (`ERROR` is high, `WARNING` medium); checkov gives none without its platform, so its findings show `unknown`, which counts as critical.
+
+### In review and delivery
+
+- **Review.** The packet of every review with a change lists the `sast` and `config` hits on the lines the change adds, with the instruction to confirm each against the code. The reviewer reports a real one as a finding, which then goes through the usual fix and re-check; a wrong one is explained in the summary. Patterns can be wrong both ways, so they never fail a task by themselves.
+- **Delivery.** When the policy requires `sast`, `iac`, `config` or `auth` (`policy.security.scans`), the delivery gate runs those built-in scans again by itself whenever the checked-out commit (or, for `auth`, the approved contract) changed since the last one, before it decides. The `tools` scan is never started by the gate: once the code changed it is out of date and holds delivery until `devpilot security scan --only tools` runs again. Dependency, licence and secret scans work as before.
+
+### Owners, fix tasks and closing a finding
+
+- **Owner.** Every finding has one: `user` for secrets (only a person can revoke them) and licences, `builder` otherwise. `devpilot security assign <ID> --owner <name>` changes it; the change and the previous owner stay in the finding's history.
+- **Fix task.** In a project with a plan, every finding that blocks delivery (above `maxAllowedSeverity`, critical, or without a severity) and is not validly accepted gets a task `SEC-FIX-n` in the plan, marked high risk, with the evidence and the remedy. Like every new task, it waits for the user's scope approval. Its acceptance criteria are: the scan no longer reports the finding, a regression test is added or changed, and the security reviewer, who did not write the fix, reviews it. In a folder without a plan no task is added; the finding still blocks.
+- **Closing.** A finding that has a fix task is not closed by a clean scan alone. The scan moves it to "waiting for the re-review", where it still blocks delivery. It is closed when its fix task is verified **and** a review of that task by the security reviewer passed, came from an agent that did not build or fix the task, had runtime evidence (when the settings require it), and saw the content that was verified, **and** the task changed a test file, recorded as the regression test. The closing record names the task, its commit, the review, the reviewer and the test. If the fix task was verified without such a review (for example with `review.cycles` below 3, which has no security cycle), a new attempt is added, at most three; after that the finding needs a person. If the problem is reported again after the fix was verified and is in the checked-out code, the finding is open again and gets a new task.
+- **Accepting a risk.** As before, only the user's typed `approve A-n` counts and a pending acceptance is not a fix. The policy may also shorten acceptances by severity with `policy.security.acceptanceDays` (`critical`, `high`, `medium`, `low`; a finding without a severity uses `critical`), within `maxAcceptanceDays`. Each acceptance is kept in the finding's list of acceptances with its dates and reason. When it expires, the finding is open again (or waiting for its re-review, if the scan had stopped reporting it) and blocks; if it has no fix task yet and the project has a plan, one is added.
+
+### Limits of these checks
+
+- The rules are few and literal. A clean result means none of these patterns matched, not that the code is secure. Use the external tools or a review for depth.
+- Kubernetes and Compose files are read line by line, not parsed as YAML; anchors, Helm templates and Kustomize overlays are not resolved.
+- Terraform modules and variables are not evaluated: a port or a CIDR that comes from a variable is not seen.
+- At most 500 findings of one scan are recorded. A scan with more is recorded as incomplete and marks nothing as fixed.

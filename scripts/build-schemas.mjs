@@ -82,10 +82,11 @@ const policyDef = obj({
     types: policyFlag('true: a check of kind types must be configured'),
   }),
   security: obj({
-    scans: policySet(['dependencies', 'licences', 'secrets'], 'Scans that must be recorded, complete and up to date before delivery'),
+    scans: policySet(['dependencies', 'licences', 'secrets', 'sast', 'iac', 'config', 'auth', 'tools'], 'Scans that must be recorded, complete and up to date before delivery'),
     maxAllowedSeverity: { type: 'string', enum: ['high', 'medium', 'low', 'none'], description: 'Unresolved findings above this severity block delivery. Critical findings, denied licences and secrets always block. medium when not set' },
     allowRiskAcceptance: policyFlag('false: the user cannot accept the risk of a security finding'),
     maxAcceptanceDays: policyCount(1, 365, 'The longest time an accepted risk counts before it blocks again. 90 when not set'),
+    acceptanceDays: obj({ critical: policyCount(1, 365, 'The longest acceptance of a critical finding (or one without a severity), in days'), high: policyCount(1, 365, 'The longest acceptance of a high finding, in days'), medium: policyCount(1, 365, 'The longest acceptance of a medium finding, in days'), low: policyCount(1, 365, 'The longest acceptance of a low finding, in days') }),
     licenses: obj({ deny: policyIds('Licence IDs that are added to security.licenses.deny'), review: policyIds('Licence IDs that are added to security.licenses.review') }),
   }),
   branches: obj({

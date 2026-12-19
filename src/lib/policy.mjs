@@ -58,6 +58,7 @@ const FIELDS = [
   { key: 'security.maxAcceptanceDays', rule: 'atMost' },
   { key: 'security.licenses.deny', rule: 'union' },
   { key: 'security.licenses.review', rule: 'union' },
+  ...['critical', 'high', 'medium', 'low'].map((sev) => ({ key: `security.acceptanceDays.${sev}`, rule: 'atMost' })),
   ...['noDirectPush', 'noSelfApproval', 'noAutoMerge'].map((k) => ({ key: `branches.${k}`, rule: 'onWins', check: (c, v) => v === false && { actual: false, fix: `Remove policy.branches.${k}. DevPilot does not offer this, so it cannot be turned on` } })),
   { key: 'commits.requireUserApproval', rule: 'onWins', check: (c, v) => v && c.commits.auto && { actual: 'commits.auto is on', fix: set('commits.auto', false) } },
   { key: 'approvals.everyTask', rule: 'onWins', check: (c, v) => v && c.mode !== 'strict' && { actual: `mode ${c.mode}`, fix: 'devpilot mode set enterprise, or: devpilot config set mode strict' } },

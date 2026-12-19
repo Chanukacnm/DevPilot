@@ -8,6 +8,7 @@ import { findingsOf, isBlocking, reviewsOf } from './review.mjs';
 import { relevantInstructions } from './registry.mjs';
 import { taskDir } from './workspace.mjs';
 import { designReferences, refsOf } from './artifacts.mjs';
+import { addedLineHits } from './codescan.mjs';
 
 const DIFF_LIMIT = 400 * 1024;
 const bullets = (list, empty = 'None') => (list?.length ? list.map((x) => `- ${x}`).join('\n') : `- ${empty}`);
@@ -105,6 +106,9 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   out.push(section(`Review ${scope.cycle} of ${ctx.config.review.cycles}`, `${how}${scope.mode !== 'confirm' && scope.focus ? `\n\nThis is also the final standard cycle: confirm ${scope.focus}.` : ''}${scope.lens && scope.mode !== 'confirm' && scope.focus !== scope.lens ? `\n\nYour responsibility in this cycle (${scope.responsibility}): ${scope.lens}.${scope.mode === 'full' ? ' Cover the whole task as described above, and judge it first of all through this responsibility.' : ' Keep to the change and the findings named here, and judge them through this responsibility.'}` : ''}`));
   if (diff) out.push(section('Change to review', `${diffFile}${cut ? '\n\nThe file was cut because the change is very large. Read the remaining files in the working folder.' : ''}\n\nFiles:\n${bullets(scope.files)}`));
   else if (scope.mode === 'full') out.push(section('Change to review', 'The builder found that the behaviour already exists and changed nothing. Confirm that against the code.'));
+  // DevPilot's built-in security patterns on the added lines. They can be wrong both ways, so the reviewer decides.
+  const hits = (() => { try { return diff ? addedLineHits(ctx.git.added(scope.from, scope.to)) : []; } catch { return []; } })();
+  if (hits.length) out.push(section('Security patterns in the added lines', `DevPilot's pattern checks matched these lines. Check each against the code: report it as a finding (category security) when it is a real problem, or say in your summary why it is not. A pattern can also miss problems.\n\n${bullets(hits.map((h) => `${h.file}: ${h.title} [${h.severity}${h.cwe ? `, ${h.cwe}` : ''}]. Line: ${clip(h.text, 200)}`))}`));
   // From the dependency graph: an addition to the change above, never a replacement for it.
   if (scope.related?.tasks?.length) out.push(section('Also affected, by the dependency graph', `${scope.related.scope === 'all' ? 'Some changed files could not be mapped, so every task counts as possibly affected. ' : ''}The change may affect these tasks through the design or plan they share. Check that it keeps them working where it touches what they use. Do not review their own code otherwise.\n\n${bullets(scope.related.tasks.slice(0, 15).map((t) => `${t.id} (${t.status}) ${clip(t.title, 80)}: ${clip(t.reason, 160)}${t.files.length ? `. Files: ${t.files.slice(0, 6).join(', ')}` : ''}`))}${scope.related.tasks.length > 15 ? `\n\n...and ${scope.related.tasks.length - 15} more` : ''}`));
   const snap = d.snapshots[item.snapshot];

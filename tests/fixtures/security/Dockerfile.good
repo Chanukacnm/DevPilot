@@ -1,0 +1,8 @@
+# The safe forms: nothing here may be reported.
+FROM node:20.11-alpine AS build
+RUN npm ci
+FROM nginx@sha256:0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd
+COPY --from=build /app/dist /usr/share/nginx/html
+ADD --checksum=sha256:0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd0123abcd https://example.com/tool.tar.gz /opt/
+ENV NODE_ENV=production DB_PASSWORD_FILE=/run/secrets/db
+USER 101
