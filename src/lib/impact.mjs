@@ -200,7 +200,7 @@ export class ImpactGraph {
   }
 
   text(f) { try { const p = path.join(this.dir, f); return fs.statSync(p).size > MAX_TEXT ? null : fs.readFileSync(p, 'utf8'); } catch { return null; } }
-  json(f) { try { return JSON.parse((this.text(f) ?? '').replace(/^\uFEFF/, '').replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/,(\s*[}\]])/g, '$1')); } catch { return null; } }
+  json(f) { try { return JSON.parse((this.text(f) ?? '').replace(/^\uFEFF/, '').replace(/^[ \t]*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/,(\s*[}\]])/g, '$1')); } catch { return null; } }
   hash(f) {
     if (!this.hashes.has(f)) { this.stamps.set(f, this.stamp(f)); let h; try { h = sha256(fs.readFileSync(path.join(this.dir, f))); } catch { h = 'missing'; } this.hashes.set(f, h); }
     return this.hashes.get(f);
