@@ -237,7 +237,7 @@ function changeText(v) {
 // send in Claude Code, and every other command only shows or asks.
 
 /** The approval kinds that count only when the user types the answer. The service's own list wins when it gives one. */
-const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk'];
+const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension'];
 const wait = (id, what) => [node(`${id}/wait`, `Reading ${what}…`, { icon: 'loading~spin', tooltip: 'The status service has not answered yet, or is too old to show this.' })];
 const broken = (id, what, x) => [node(`${id}/error`, `${what} cannot be read`, { icon: 'error', tooltip: clip(x?.error, 300) })];
 
