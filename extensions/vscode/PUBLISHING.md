@@ -37,7 +37,7 @@ The VSIX is built by `scripts/package.mjs`, not by `vsce package`. Its manifest 
 - [ ] It was tried by hand in a trusted and an untrusted workspace, in a folder without DevPilot and in a multi-root workspace.
 - [ ] The screenshots in `assets/screenshots/vscode-sidebar-*.webp` show the current version (`node extensions/vscode/scripts/screenshots.mjs`).
 - [ ] `README.md` uses only https links and images, because the Marketplace shows it outside this repository.
-- [ ] The release workflow built the VSIX from the tagged commit, and the SHA-256 of the file you publish matches `SHA256SUMS.txt` of the draft release.
+- [ ] The release workflow built the VSIX from the tagged commit after the Test workflow passed on main for that commit, and the SHA-256 of the file you publish matches `SHA256SUMS.txt` of the draft release.
 - [ ] The draft GitHub Release is published first, so that the Marketplace page can link to it.
 
 After publishing, install the extension from the Marketplace into a fresh profile (`code --user-data-dir <folder> --extensions-dir <folder> --install-extension <publisher>.devpilot-vscode`) and check that the DevPilot icon appears in the Activity Bar.

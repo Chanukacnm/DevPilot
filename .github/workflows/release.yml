@@ -2,6 +2,8 @@ name: Release
 # Builds the Claude Code plugin package and the VS Code extension package (VSIX) with their SHA-256 checksums, keeps them as
 # workflow artifacts and attaches them to a draft GitHub Release for the tag. Nothing is published to the VS Code Marketplace
 # or Open VSX: see extensions/vscode/PUBLISHING.md. The draft is published by hand after review.
+# A release is made only for a commit whose Test workflow passed, and only as a draft: an existing release that is already
+# published is never changed here (that needs its owner, by hand).
 on:
   push:
     tags: ['v*']
@@ -22,11 +24,16 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      sha: ${{ steps.built.outputs.sha }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+      - name: The commit that is built
+        id: built
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v5
         with:
           node-version: 22
@@ -43,6 +50,14 @@ jobs:
         run: node scripts/build-package.mjs
       - name: Build the VS Code extension package
         run: node extensions/vscode/scripts/package.mjs dist
+      - name: Package contents match the manifests
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          zip="$(ls dist/devpilot-*.zip)"; vsix="$(ls dist/devpilot-vscode-*.vsix)"
+          test "$(unzip -p "$zip" .claude-plugin/plugin.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")" = "$version"
+          test "$(unzip -p "$vsix" extension/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")" = "$(node -p "require('./extensions/vscode/package.json').version")"
+          unzip -Z1 "$zip" > "$RUNNER_TEMP/files.txt"
+          grep -qx 'hooks/hooks.json' "$RUNNER_TEMP/files.txt"
       - name: Checksums
         working-directory: dist
         run: |
@@ -60,8 +75,32 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  checks:
+    # The required Test workflow must have passed for the exact commit of the tag, in a run of main itself: a run on a push to
+    # main uses the workflow as it is on main, which a pull request or another branch cannot change.
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.tested.outputs.sha }}
+    steps:
+      - name: The Test workflow passed on main for the tagged commit
+        id: tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)"
+          passed="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow test.yml --branch main --event push --commit "$sha" --status success --json databaseId --jq length)"
+          if [ "${passed:-0}" -lt 1 ]; then echo "::error::No successful Test run on main for $TAG ($sha). Merge it into main and let the Test workflow pass first."; exit 1; fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Test passed on main for $TAG ($sha)"
+
   release:
-    needs: build
+    needs: [build, checks]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -76,10 +115,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
+          BUILT: ${{ needs.build.outputs.sha }}
+          TESTED: ${{ needs.checks.outputs.sha }}
         run: |
+          now="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)"
+          if [ -z "$TESTED" ] || [ "$BUILT" != "$TESTED" ] || [ "$now" != "$TESTED" ]; then echo "::error::The tag $TAG points to $now; built $BUILT, tested $TESTED. They must be one commit."; exit 1; fi
           cd dist
           sha256sum -c SHA256SUMS.txt
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            draft="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+            if [ "$draft" != "true" ]; then echo "::error::The release $TAG is already published. It is not changed here; update it by hand if that is intended."; exit 1; fi
             gh release upload "$TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" ./* --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "DevPilot $TAG" \
