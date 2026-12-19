@@ -7,7 +7,8 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | Setting | Default | Meaning |
 |---|---|---|
 | `mode` * | `autonomous` | `advisory` plans only. `autonomous` carries out the approved scope. `strict` asks before each task |
-| `concurrency.maxWorkers` * | 4 | Agents at the same time, all kinds together (1 to 100) |
+| `workflow` * | `auto` | `quick-fix`, `feature`, `full`, `enterprise`, `team`, `audit` or `recovery`. Each is a name for settings in this table, never a way around reviews, tests or approvals. Set it with `devpilot mode set <name>`. See [Workflows and models](modes-and-models.md). New, being verified |
+| `concurrency.maxWorkers` * | 4 | Agents at the same time, all kinds together (1 to 200) |
 | `concurrency.reviewers` | 2 | Reviewers at the same time |
 | `concurrency.testRunners` | 1 | Tasks tested at the same time |
 | `concurrency.externalWorkers` | 0 | Agents you run elsewhere. They reduce the number here |
@@ -26,7 +27,9 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `commits.auto` * | on | Commit verified tasks. Off: each verified task asks first |
 | `commits.trailer` * | | A line to add to every commit message. Lines of the form `Name: value` join the trailers, other text goes above them |
 | `delivery.*` * | off | See below |
-| `models` | | Model by agent, for example `{"code-reviewer": "opus"}` |
+| `models` | | Model by agent, for example `{"code-reviewer": "opus"}`. A model named for an agent or role always wins |
+| `models.policy` | `manual` | `manual` requests only the models named for a role, as before. `auto` requests a tier from the risk of the work. New, being verified |
+| `models.light`, `models.standard`, `models.strong` | `haiku`, `sonnet`, `opus` | The Claude Code model alias requested for each tier in `auto`. The model is a request to Claude Code, see [Workflows and models](modes-and-models.md) |
 | `capabilities.enabled` * | on | Make skills, agents and scripts for repeated work |
 | `capabilities.threshold` * | 2 | Repetitions before that happens |
 | `team.*` | off | See below |

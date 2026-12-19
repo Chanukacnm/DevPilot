@@ -110,6 +110,33 @@ export function applyPatch(state, patch) {
 }
 const chain = (prev, body) => sha256(`${prev}\n${JSON.stringify(body)}`);
 
+/**
+ * Check the hash chain of journal entries (null stands for a line that could not be read). Each entry's hash covers the
+ * hash before it and its own content, and newer entries also name that earlier hash as `prev`, so an edited entry and a
+ * removed, added or moved one are told apart. Entries before the first hashed one come from a version that recorded no
+ * hashes: they are not covered, and the chain starts at the first hashed entry. Nothing is changed or repaired here.
+ */
+export function checkChain(entries) {
+  const breaks = []; let expected = ''; let firstHashed = null; let hashed = 0; let seq = 0;
+  entries.forEach((e, i) => {
+    const at = { index: i + 1, seq: e?.seq ?? null };
+    if (!e || typeof e !== 'object') { breaks.push({ ...at, kind: 'unreadable', reason: `Line ${i + 1} of the journal cannot be read` }); expected = null; seq = null; return; }
+    if (seq !== null && e.seq !== seq + 1) breaks.push({ ...at, kind: 'sequence', reason: `Sequence jumps from ${seq} to ${e.seq}` });
+    seq = Number.isInteger(e.seq) ? e.seq : null;
+    if (typeof e.hash !== 'string') {
+      if (firstHashed !== null) breaks.push({ ...at, kind: 'unhashed', reason: `Entry ${e.seq} has no hash, but the chain started at entry ${firstHashed}` });
+      return;
+    }
+    if (firstHashed === null) firstHashed = e.seq;
+    hashed++;
+    const { hash, ...body } = e; const prev = typeof e.prev === 'string' ? e.prev : expected;
+    if (prev === null || chain(prev, body) !== hash) breaks.push({ ...at, kind: 'content', reason: `Entry ${e.seq} does not match its hash` });
+    else if (expected !== null && prev !== expected) breaks.push({ ...at, kind: 'link', reason: expected === '' && firstHashed === e.seq ? `Entry ${e.seq} refers to an earlier entry that is not in the journal` : `Entry ${e.seq} does not follow the entry before it: an entry was removed, added or moved` });
+    expected = hash;
+  });
+  return { hashed, firstHashed, head: expected || null, breaks };
+}
+
 export class Store {
   constructor(root, { dir = '.devpilot', clock = () => Date.now() } = {}) {
     this.root = path.resolve(root);
@@ -125,7 +152,7 @@ export class Store {
   get exists() { return fs.existsSync(this.journalFile) || fs.existsSync(this.snapshotFile); }
 
   /** Journal entries. A torn final line is what a crash during an append leaves behind, so it is dropped and reported. */
-  readJournal(fromOffset = 0) {
+  readJournal(fromOffset = 0, { tolerant = false } = {}) {
     let buf;
     try {
       const fd = fs.openSync(this.journalFile, 'r');
@@ -137,7 +164,7 @@ export class Store {
     const text = buf.subarray(0, lastBreak + 1).toString('utf8');
     for (const line of text.split('\n')) {
       if (!line) continue;
-      try { entries.push(JSON.parse(line)); } catch { fail('JOURNAL_CORRUPT', `The state journal has an unreadable entry after sequence ${entries.at(-1)?.seq ?? '(start)'}. Continue from the last snapshot with: devpilot doctor --restore-snapshot (the damaged journal is kept)`); }
+      try { entries.push(JSON.parse(line)); } catch { if (tolerant) { entries.push(null); continue; } fail('JOURNAL_CORRUPT', `The state journal has an unreadable entry after sequence ${entries.at(-1)?.seq ?? '(start)'}. Continue from the last snapshot with: devpilot doctor --restore-snapshot (the damaged journal is kept)`); }
     }
     return { entries, end: fromOffset + lastBreak + 1, torn };
   }
@@ -145,14 +172,14 @@ export class Store {
   load() {
     let snap = null;
     try { snap = readJson(this.snapshotFile, null); } catch { snap = null; } // rebuilt from the journal below
-    if (snap && snap.schema > SCHEMA_VERSION) fail('SCHEMA_NEWER', `This project was written by a newer version of DevPilot Flow (schema ${snap.schema}). Update the plugin.`);
+    if (snap && snap.schema > SCHEMA_VERSION) fail('SCHEMA_NEWER', `This project was written by a newer version of DevPilot (schema ${snap.schema}). Update the plugin.`);
     const size = fs.existsSync(this.journalFile) ? fs.statSync(this.journalFile).size : 0;
     if (snap && snap.offset > size) fail('JOURNAL_CORRUPT', 'The state journal is missing or shorter than it was, so nothing was changed. Put the file back from a backup, or continue from the last snapshot with: devpilot doctor --restore-snapshot');
     const base = snap ?? { seq: 0, hash: '', offset: 0, state: emptyState() };
     const { entries, end, torn } = this.readJournal(base.offset);
     const state = { ...emptyState(), ...base.state };
-    let { seq, hash } = base;
-    for (const e of entries) { applyPatch(state, e.patch ?? {}); seq = e.seq; hash = e.hash; }
+    let { seq } = base; let hash = base.hash ?? ''; // a journal from before hashes were recorded starts its chain at ''
+    for (const e of entries) { applyPatch(state, e.patch ?? {}); seq = e.seq; hash = e.hash ?? hash; }
     return { state, seq, hash, offset: end || base.offset, torn };
   }
 
@@ -181,9 +208,10 @@ export class Store {
       const patch = diffState(cur.state, draft);
       if (!events.length && !Object.keys(patch).length) return result;
       if (!events.length) events.push({ type: 'state.updated' });
+      // The hash of the last entry comes from the snapshot or the few entries after it, so an append stays O(1).
       let { seq, hash } = cur; let out = '';
       events.forEach((ev, i) => {
-        const body = { seq: ++seq, ts: nowIso(this.clock()), actor, ...redactDeep(ev), patch: i === events.length - 1 ? patch : {} };
+        const body = { seq: ++seq, ts: nowIso(this.clock()), actor, ...redactDeep(ev), patch: i === events.length - 1 ? patch : {}, prev: hash };
         hash = chain(hash, body);
         out += `${JSON.stringify({ ...body, hash })}\n`;
       });
@@ -208,24 +236,19 @@ export class Store {
       const snap = readJson(this.snapshotFile, null); if (!snap?.state) fail('NO_SNAPSHOT', 'There is no readable snapshot.');
       if (fs.existsSync(this.journalFile)) fs.renameSync(this.journalFile, `${this.journalFile}.damaged-${Date.now()}`);
       fs.renameSync(this.snapshotFile, `${this.snapshotFile}.used-${Date.now()}`);
-      const body = { seq: 1, ts: nowIso(this.clock()), actor: 'user', type: 'state.restored', summary: 'The journal was lost. Work continues from the last snapshot', patch: diffState(emptyState(), snap.state) }; const hash = chain('', body);
+      const body = { seq: 1, ts: nowIso(this.clock()), actor: 'user', type: 'state.restored', summary: 'The journal was lost. Work continues from the last snapshot', patch: diffState(emptyState(), snap.state), prev: '' }; const hash = chain('', body);
       fs.writeFileSync(this.journalFile, `${JSON.stringify({ ...body, hash })}\n`); const l = this.load();
       writeFileAtomic(this.snapshotFile, JSON.stringify({ schema: SCHEMA_VERSION, seq: l.seq, hash: l.hash, offset: l.offset, state: l.state })); return l.seq;
     });
   }
 
-  /** Recompute the hash chain from the start. */
+  /** Recompute the hash chain from the start. Entries from before hashes were recorded are accepted (see checkChain). */
   verify() {
     let read; try { read = this.readJournal(0); } catch (e) { return { ok: false, entries: 0, problems: [e.message], repairable: false }; }
     const { entries, torn } = read;
-    let hash = ''; let expected = 1; const problems = [];
+    const problems = checkChain(entries).breaks.map((b) => b.reason);
     const state = emptyState();
-    for (const e of entries) {
-      const { hash: recorded, ...body } = e;
-      if (e.seq !== expected) problems.push(`Sequence jumps from ${expected - 1} to ${e.seq}`);
-      if (chain(hash, body) !== recorded) { problems.push(`Entry ${e.seq} does not match its hash`); break; }
-      hash = recorded; expected = e.seq + 1; applyPatch(state, e.patch ?? {});
-    }
+    for (const e of entries) applyPatch(state, e.patch ?? {});
     if (torn) problems.push('The last entry was cut off by an interruption (recovered automatically on the next change)');
     // Rebuilding the snapshot is safe only from a journal that is whole and not shorter than before: then nothing is lost.
     const whole = problems.every((p) => p.startsWith('The last entry was cut off'));
@@ -243,7 +266,7 @@ export class Store {
     let size; try { size = fs.statSync(this.journalFile).size; } catch { return []; }
     let from = Math.max(0, size - 512 * 1024);
     if (from > 0) { const fd = fs.openSync(this.journalFile, 'r'); try { const b = Buffer.alloc(size - from); fs.readSync(fd, b, 0, b.length, from); const nl = b.indexOf(10); if (nl < 0) return []; from += nl + 1; } finally { fs.closeSync(fd); } }
-    return this.readJournal(from).entries.filter((e) => e.type !== 'state.updated').slice(-limit).map(({ patch, hash, ...e }) => e);
+    return this.readJournal(from).entries.filter((e) => e.type !== 'state.updated').slice(-limit).map(({ patch, hash, prev, ...e }) => e);
   }
 }
 const sortTop = (s) => Object.fromEntries(Object.keys(s).sort().map((k) => [k, s[k] && typeof s[k] === 'object' ? Object.fromEntries(Object.entries(s[k]).sort(([a], [b]) => (a < b ? -1 : 1))) : s[k]]));
