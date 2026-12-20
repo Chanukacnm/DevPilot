@@ -31,7 +31,7 @@ All agents are started only by the engine, with a ticket that works once. An age
 | `requirements-checker` | Checks requirements, architecture or the plan before work is based on them. Cannot change files | After each planning stage | A verdict and findings |
 | `stack-advisor` | Chooses the technology stack, keeping what already exists | Stack stage, new and hybrid projects | `TECH_STACK.md` and how tests are run |
 | `architect` | Designs components, flows, contracts, data and security | Architecture stage, new and hybrid projects | `ARCHITECTURE.md`, and `DATABASE_DESIGN.md` or `API_CONTRACTS.md` where needed. In the design-first workflow also diagrams, ADRs and `openapi.json` |
-| `ux-designer` | User research, UI and UX design, design system and a clickable prototype with made-up data. Returns "skipped" when there is no graphical interface | `ux-design` stage, design-first workflow (new in the next release; being verified) | `prototype/index.html`, `screens.json`, `components.json`, `tokens.json` |
+| `ux-designer` | User research, UI and UX design, design system and a clickable prototype with made-up data. Returns "skipped" when there is no graphical interface | `ux-design` stage, design-first workflow (in development) | `prototype/index.html`, `screens.json`, `components.json`, `tokens.json` |
 | `design-reviewer` | Checks the UI design and its accessibility against the requirements. Cannot change files | `ux-review` stage | A verdict and findings |
 | `data-architect` | Designs the domain model, data contracts and database in the project's own database technology | `data-model` stage | `DATABASE_DESIGN.md`, `models.json`, `er.mmd` |
 | `architecture-reviewer` | Checks stack, architecture, data model and API contracts against the requirements, the screens and each other. Cannot change files | `architecture-review` stage, design-first workflow | A verdict and findings |
@@ -53,7 +53,7 @@ There is no testing agent. Checks are run by the engine itself, so a result cann
 
 The agent that built a task never reviews it. Review agents have read-only tools.
 
-The design-first agents (`ux-designer`, `design-reviewer`, `data-architect`, `architecture-reviewer`, `visual-qa`, `accessibility-reviewer`) and the `design` skill are new in the next release and are being verified. See [design first, then full stack](design-studio.md).
+The design-first agents (`ux-designer`, `design-reviewer`, `data-architect`, `architecture-reviewer`, `visual-qa`, `accessibility-reviewer`) and the `design` skill are in development (not in release 0.2.3): tested with scripted agents, not yet run with a real model. See [design first, then full stack](design-studio.md).
 
 ## Skills
 

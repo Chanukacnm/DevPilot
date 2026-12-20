@@ -1,6 +1,6 @@
 # Extensions
 
-> **Experimental.** Extensions are covered by unit and command-line tests only. No extension has been used in a real Claude Code session yet. The interface may change. [How each capability was verified](verification-status.md) will list it once there is evidence.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** Extensions are covered by unit and command-line tests only, and the interface may change. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 An extension adds a local tool to a project: a generator, a review, test or security tool, a Git provider, a deployment adapter, a skill, an agent or a workflow template. Extensions are justified where a team has its own tool that DevPilot should start under its rules. They are not a way to add another AI provider, and they never get the project's credentials.
 

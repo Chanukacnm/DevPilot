@@ -1,6 +1,6 @@
 # Policies and the security gate
 
-> **New in the next release; being verified.** Tested with sample policies, recorded scan output and a simulated pull request service. Not yet checked against real organization policies.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** Tested with sample policies, recorded scan output and a simulated pull request service; not yet checked against real organization policies. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 A policy states rules that the project's settings and its deliveries must follow. There are two:
 
@@ -35,10 +35,10 @@ The policy does not duplicate the settings. Most fields say what the settings mu
 | `review.requireRuntimeEvidence`, `review.allowEarlyExit` | true, false | the setting of the same name |
 | `tests.required`, `tests.lint`, `tests.types` | true | a configured check (of kind `lint` or `types`) |
 | `tests.deliveryScope` | `all` | `tests.deliveryScope` is `all` |
-| `security.scans` | more scans | the scans recorded, complete and current before delivery: `dependencies`, `licences`, `secrets`, and (experimental) `sast`, `iac`, `config`, `auth`, `tools` |
+| `security.scans` | more scans | the scans recorded, complete and current before delivery: `dependencies`, `licences`, `secrets`, and (in development) `sast`, `iac`, `config`, `auth`, `tools` |
 | `security.maxAllowedSeverity` | lower (`high`, `medium`, `low`, `none`) | unresolved findings above it block delivery. `medium` when not set |
 | `security.allowRiskAcceptance`, `security.maxAcceptanceDays` | false, fewer days | limits on accepted risks. 90 days when not set |
-| `security.acceptanceDays.critical`, `.high`, `.medium`, `.low` | fewer days | the longest acceptance of a finding of that severity, within `maxAcceptanceDays` (experimental) |
+| `security.acceptanceDays.critical`, `.high`, `.medium`, `.low` | fewer days | the longest acceptance of a finding of that severity, within `maxAcceptanceDays` (in development) |
 | `security.licenses.deny`, `.review` | more IDs | added to `security.licenses.deny` and `.review` |
 | `branches.noDirectPush`, `noSelfApproval`, `noAutoMerge` | true | DevPilot never does these. The policy can only reinforce it; `false` is reported |
 | `commits.requireUserApproval` | true | `commits.auto` off |
@@ -60,13 +60,13 @@ The policy does not duplicate the settings. Most fields say what the settings mu
 | `deployment.environments` | fewer | a deployment is authorized only for one of them, named with `devpilot readiness authorize --environment <name>` |
 | `deployment.requiredApprovals`, `deployment.roles` | more | different people, and roles, who must approve a deployment |
 | `data.fixtureNames`, `data.fixturePaths` | more | the names do not appear as words in fixtures (`fixtures`, `__fixtures__`, `testdata`, `test-data`, `seeds`, `*.fixture.*` and the paths given). A finding names the file, the line and the entry's position, never the name. Keep such names in the organization file, outside the repository |
-| `agents.tools.<worker>` | fewer tools | builders, reviewers, fixers, analysts and stage agents get only these tools. Edits and shell commands with another tool are refused; the list is written into each packet |
+| `agents.tools.<worker>` | fewer tools | builders, reviewers, fixers, analysts and stage agents (`stage`: the agents of the planning and design stages) get only these tools. Edits, shell commands, WebFetch and WebSearch outside the list are refused by the hook before they run; Read, Grep and Glob are named in the packet but not refused. The list is written into each packet |
 
-The fields from `approvals.roles` on are new and experimental: they are covered by unit and command-line tests, not yet by use with a real organization. A policy file that uses them is refused, as unreadable, by an older DevPilot.
+The fields from `approvals.roles` on are in development (not in release 0.2.3): they are covered by unit and command-line tests, not yet by use with a real organization. A policy file that uses them is refused, as unreadable, by an older DevPilot.
 
 ## Approval roles
 
-> **Experimental.** Covered by unit and command-line tests only.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** Approval roles and separation of duties are covered by unit and command-line tests with sample policies, not by use with a real organization. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 Without roles, an approval needs the user's typed or chosen answer, as before. A policy can ask more:
 
@@ -89,12 +89,12 @@ The decisions are `scope`, `task`, `requirements`, `ui-design`, `architecture` (
 - **Separation of duties.** With `separationOfDuties`, the person who requested a decision (the Git identity of the session that asked) and the authors of the commits it is about cannot approve it; their answer is refused and nothing is recorded.
 - **The recorded policy counts too.** Each request needs what the stricter of two policies asks: the policy that applies now and the policy recorded in the project's journal (`devpilot policy check` records it, see [Commands](#commands)). Their roles are added up, a role is held only by the people both name, and the larger number of people and separation of duties from either apply. So a role removed from the configuration for a moment, or an organization policy no longer named, approves nothing until the user has approved that weaker policy.
 - **Bound to a version.** Every approval names the version it saw (its binding: the hash of the plan, the design, the commit and the environment). A request for another version starts again without approvals, so an approval of an earlier version never counts for a later one.
-- **Typed only stays.** Decisions that count only when typed (scope, designs, deployments, weaker policies, accepted security risks, migrations, breaking API changes, extensions) still count only when typed, roles or not.
+- **Typed only stays.** Decisions that count only when typed (the scope, designs, deployments, weaker policies, accepted security risks, destructive migrations, changes to migration history and migration runs outside development, breaking API changes and extensions) still count only when typed, roles or not.
 - **Several machines.** With `team.share` including `approvals`, approvals are shared with the developer name of the machine where they were typed. Another machine counts such an approval for its own request of the same decision and version, after checking the role and separation of duties against its own policy, so for shared approvals `approvals.people` must name developer names. A member file on the team branch speaks only for its owner: an approval in it under another developer's name is ignored, and at most one approval per member file counts for a request. A shared approval never approves by itself: the request is completed by an answer typed at that machine.
 
 ## Workflow templates
 
-> **Experimental.** Covered by unit and command-line tests only.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** Workflow templates are covered by unit and command-line tests only. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 A template describes how work is run: `stages`, `artifacts`, `taskTypes`, `roles`, `reviews`, `tests`, `gates`, `delivery` and `completion`, in the form of [`schemas/workflow-template.schema.json`](../schemas/workflow-template.schema.json) with `"version": 1`. The built-in templates are the fixed workflows (`auto`, `quick-fix`, `feature`, `full`, `enterprise`, `team`, `audit`); applying one does exactly what `devpilot mode set <name>` does.
 
@@ -129,7 +129,7 @@ Delivery checks the policy before anything is pushed, next to the existing check
 
 ```
 devpilot security [status]                      findings, scans and the gate; exit 1 while it holds delivery
-devpilot security scan [--only dependencies,licences,secrets,sast,iac,config,auth,tools] [--allow-build-tools]
+devpilot security scan [--only dependencies,licences,secrets,sast,iac,config,auth,tools | --all] [--allow-build-tools]
 devpilot security accept <ID> --reason "..." [--days n]
 devpilot security assign <ID> --owner <name>       who looks after the finding
 devpilot show <ID>                              one finding with its history
@@ -154,6 +154,6 @@ These acceptances are for findings of scans, shown as `accepted` by `devpilot se
 - Coding standards are checked by what the configured checks run, not by reading the linter's settings. Architecture boundaries are checked for JavaScript, TypeScript and Python imports that the import scanning can resolve; an import it cannot resolve is not reported, and at most 5,000 files under the `from` folders are read. Both are checked by `devpilot policy check` and before every delivery.
 - Branch and commit patterns are regular expressions from the policy, tested on names cut to 200 characters. A commit subject DevPilot writes is `<task ID>: <title>`, so a pattern it cannot match holds delivery until the pattern or the title changes.
 - Fixture names are matched as whole words, ignoring case. A name written another way (initials, another spelling) is not found.
-- Agent permissions are enforced for edits and shell commands, which the hooks see. Other tools (reading, searching, web access) are named in the packet and not enforced.
+- Agent tool limits are enforced for edits, shell commands, WebFetch and WebSearch, which the hook sees before they run. Reading and searching (Read, Grep, Glob) are named in the packet and not enforced.
 
 See also [dependency scanning](security-scanning.md) and [settings](configuration.md).

@@ -67,8 +67,8 @@ The image shows the **whole Phase 1–4 platform DevPilot is being built into**,
 | Continuous delivery (pull requests on GitHub and Azure DevOps) | **Experimental**: tested only against a simulated service |
 | Design Studio: UI/UX, architecture, database, models and APIs as approved designs | **In development** |
 | VS Code extension | **In development**; not in a release yet |
-| Intelligent automation, project intelligence | Context packages available; generated skills and agents **experimental**; knowledge model and dependency graph **in development**; the rest **planned** |
-| Enterprise and team | Team coordination, approval gates and secret checks available; dependency scans, policies, the security gate, CI/CD generation and deployment readiness **in development** |
+| Intelligent automation, project intelligence | Context packages available; generated skills and agents **experimental**; knowledge model, dependency graph, project classification and requirement impact **in development**; the rest **planned** |
+| Enterprise and team | Team coordination, approval gates and secret checks available; dependency, code, container, configuration and authentication scans, policies with approval roles, the security gate, migration governance, workflow templates, extensions, CI/CD generation and deployment readiness **in development** |
 
 Promotional claims in the image, such as "Higher Quality & Faster Delivery", "Enterprise-Ready & Secure" and "Token Optimization", are goals. They have not been measured (see [measured efficiency](#measured-efficiency)). The exact status of every part is in [core capabilities](#core-capabilities) and the [roadmap](ROADMAP.md).
 
@@ -212,8 +212,10 @@ Status: **Available** = in release 0.2.3, seen working in a real Claude Code ses
 | A compact context package for each agent | Available |
 | Planning again only what a changed requirement document affects | Experimental |
 | Generated skills, agents and scripts | Experimental: generation by a real model not run yet |
-| Model per agent role (`models` setting) | Experimental: implemented, not yet tested. Model choice by tier (`models.policy: auto`) is in development: new, being verified with scripted agents |
-| Project knowledge model, dependency graph and impact (`devpilot knowledge`, `devpilot graph`, `devpilot impact`) | In development: tested with the command-line tool, not yet seen in a real session. See [dependency graph](docs/dependency-graph.md) |
+| Model per agent role (`models` setting) | Experimental: implemented, not yet tested. Model choice by tier (`models.policy: auto`) is in development; Tested with scripted agents. See [workflows and models](docs/modes-and-models.md) |
+| Project knowledge model, classification, automatic refresh, dependency graph, graph-based scheduling and requirement impact (`devpilot knowledge`, `devpilot graph`, `devpilot impact`) | In development; Tested with the command-line tool, not yet seen in a real session. See [knowledge and the dependency graph](docs/dependency-graph.md) |
+| Design stages by their dependencies, design content checks, version dependencies and a deployment design (`design.lifecycle`, `design.checks`) | In development; Tested with scripted agents. See [design first](docs/design-studio.md#stages-by-their-dependencies) |
+| Contracts across layers: data model drift, the code's API calls, breaking API changes and full-stack feature layers (`devpilot contract`) | In development; Tested with fixture projects. See [contracts across layers](docs/contracts.md) |
 
 </details>
 
@@ -232,7 +234,11 @@ Status: **Available** = in release 0.2.3, seen working in a real Claude Code ses
 | Evidence ledger of test commands, results and exit codes | Available |
 | Fixed responsibilities for each review cycle (R1 to R5) | In development: tested with scripted agents |
 | Accessibility review agent, visual QA agent | In development |
-| Bill of materials (CycloneDX 1.5 or SPDX 2.3), licence check and known-vulnerability audit of a project's dependencies: `devpilot sbom`, `devpilot licenses`, `devpilot audit-deps`. The audit runs no project code by default: Python packages are checked only where pinned exactly, and .NET only with `--allow-build-tools` | In development: new, being verified. See [dependency scanning](docs/security-scanning.md) |
+| Bill of materials (CycloneDX 1.5 or SPDX 2.3), licence check and known-vulnerability audit of a project's dependencies: `devpilot sbom`, `devpilot licenses`, `devpilot audit-deps`. The audit runs no project code by default: Python packages are checked only where pinned exactly, and .NET only with `--allow-build-tools` | In development; Tested with recorded tool output. See [security scanning](docs/security-scanning.md) |
+| Code, container, configuration and authentication scans, with an owner, a fix task and an independent re-review for each blocking finding (`devpilot security scan`, `devpilot security assign`) | In development; Tested with fixture files. The optional semgrep, trivy, checkov and gitleaks runs are simulated only. See [security scanning](docs/security-scanning.md#code-container-configuration-and-authentication-checks) |
+| Test failure classes, retries of transient failures, flaky checks, measured metrics and verification levels (`reliability` settings) | In development; Tested. See [test reliability](docs/test-reliability.md) |
+| Database migration governance: destructive migrations and changed migration history held for a typed approval, optional verification command (`devpilot migrations`) | In development; Tested with migration files written by the tests, never against a real database. See [database migrations](docs/migrations.md) |
+| Development environment proposal (`devpilot env`) | In development; Tested: the proposed files are checked as text, none was started. See [development environment](docs/dev-environment.md) |
 
 </details>
 
@@ -271,9 +277,13 @@ Status: **Available** = in release 0.2.3, seen working in a real Claude Code ses
 | Typed approval gates for scope, acceptance, release and production; evidence gates for QA | Available |
 | Settings that are part of the approval; organization-managed settings respected | Available |
 | Hash-chained journal that finds edits and gaps | Available |
-| `devpilot audit verify [--anchor <hash>]` (checks the chain, prints its head hash) and `devpilot audit export` (a redacted JSONL audit trail). Tamper-evident, not tamper-proof | In development: new, being verified. See [audit trail](docs/audit-trail.md) |
-| Organization and project policies, security gate before delivery | In development: tested with sample policies and recorded scans. See [policies](docs/policies.md) |
-| Approver roles, workflow templates, extension interfaces | Planned |
+| `devpilot audit verify [--anchor <hash>]` (checks the chain, prints its head hash) and `devpilot audit export` (a redacted JSONL audit trail). Tamper-evident, not tamper-proof | In development; Tested. See [audit trail](docs/audit-trail.md) |
+| Organization and project policies, security gate before delivery | In development; Tested with sample policies and recorded scans. See [policies](docs/policies.md) |
+| Approval roles and separation of duties; policy rules for coding standards, architecture boundaries, branch and commit names, deployment environments, agent tools and fixture names | In development; Tested with sample policies. See [approval roles](docs/policies.md#approval-roles) |
+| Workflow templates (`devpilot template`) | In development; Tested. See [workflow templates](docs/policies.md#workflow-templates) |
+| Local extensions, disabled until you type the approval of their hash (`devpilot extension`) | In development; Tested. See [extensions](docs/extensions.md) |
+| Sharing blockers, approvals and pull requests with the team (`team.share`, off by default) | In development; Tested with two developers on a test remote. See [several developers](docs/configuration.md#several-developers) |
+| Configuration format 2 (`devpilot config migrate [--write]`); release 0.2.3 refuses a format 2 file | In development; Tested. See [going back](docs/updating.md#go-back) |
 
 </details>
 
@@ -448,8 +458,8 @@ The skills use one program, `devpilot`, which is also useful directly: `devpilot
 | `strict` | Asks before each task starts | Experimental: implemented, not yet tested |
 | `advisory` | Plans only; changes no code | Experimental: implemented, not yet tested |
 | Compact preparation | A small goal in an existing project gets a plan and plan review only | Available |
-| Workflows `quick-fix`, `feature`, `full`, `enterprise`, `team`, `audit` and `recovery` (`devpilot mode set`, `devpilot mode recommend`) | Named sets of existing settings on the same engine. None turns off reviews, tests or approvals | In development: new, being verified with scripted agents |
-| Model choice by tier (`models.policy: auto`) | A light, standard or strong model chosen from the work; the default `manual` asks only for models you name | In development: new, being verified with scripted agents |
+| Workflows `quick-fix`, `feature`, `full`, `enterprise`, `team`, `audit` and `recovery` (`devpilot mode set`, `devpilot mode recommend`) | Named sets of existing settings on the same engine. None turns off reviews, tests or approvals | In development; Tested with scripted agents |
+| Model choice by tier (`models.policy: auto`) | A light, standard or strong model chosen from the work; the default `manual` asks only for models you name | In development; Tested with scripted agents |
 
 Set the mode with `/devpilot:configure mode strict`. The mode and the workflow are part of what you approve. Details: [workflows and models](docs/modes-and-models.md).
 
@@ -577,7 +587,7 @@ It listens only on this computer and has no controls. More: [dashboard](docs/das
 
 | Area | How it is handled |
 |---|---|
-| Approvals | Count only when you type them, or choose them in a dialog that shows the request. The scope, designs, deployments, weaker policies and accepted security risks count only when typed. Bound to the exact scope shown. Agents cannot approve |
+| Approvals | Count only when you type them, or choose them in a dialog that shows the request. The scope, designs, deployments, weaker policies, accepted security risks, destructive migrations, changes to migration history and migration runs outside development, breaking API changes and extensions count only when typed. Bound to the exact scope shown. Agents cannot approve |
 | Independent evidence | Changes are measured with Git, checks are run by the engine, and a review counts only when Claude Code reports that a separate agent finished |
 | Your repository | No force push, history rewrite, reset, stash or branch deletion. Uncommitted changes of yours are never included or removed |
 | Secrets | Every added line is checked before each commit and push; secrets are hidden in output and on the dashboard. Credentials come from the environment and are never stored. Detection knows common formats only |
@@ -636,6 +646,13 @@ Labels: **Native** = seen working in a real Claude Code session with real agents
 | Policies and the security gate before delivery | Tested with sample policies and recorded scans |
 | CI/CD pipeline generation, deployment readiness | Tested; no generated pipeline has run on a real CI host. CI failure tracking simulated |
 | Bill of materials, licence check, dependency audit, audit trail | Tested with recorded tool output and sample journals |
+| Code, container, configuration and authentication scans; finding owners, fix tasks and re-review | Tested with fixture files and scripted agents |
+| semgrep, trivy, checkov and gitleaks | Simulated: hand-written reports only. No tool was run |
+| Test failure classes, retries, flaky checks, measured metrics | Tested |
+| Migration governance, development environment proposal | Tested; never run against a real database or started with Docker |
+| Contracts across layers; design stages by dependencies, content checks, deployment design | Tested with fixture projects and scripted agents |
+| Dashboard cards and VS Code sections for approvals, plan, testing, graph, security, team, policies and readiness; drawn Mermaid diagrams | Tested; not seen in a real VS Code window |
+| Approval roles, policy rules, agent tool limits, workflow templates, extensions, configuration format 2, team sharing | Tested |
 | Team coordination | Tested with two developers on one test remote |
 | Beside another workflow plugin | Native |
 | Installation, update, rollback | Native (Claude Code 2.1.351) |
@@ -687,10 +704,10 @@ DevPilot is built in four phases. Status comes from the code and its tests, not 
 
 | Phase | Focus | Status |
 |---|---|---|
-| **1. Core reliability** | Persistent orchestration, concurrency, recovery, reviews, incremental testing, continuous delivery | Mostly available in 0.2.3. Review-cycle roles, blocker classes and progress states are in development; the GitHub Actions run passes on `main`; pull requests are experimental |
-| **2. Full-Stack Design Studio** | Requirements, interactive design, architecture, database design, models, APIs, design-to-code | In development. Requirements and the clickable prototype are available |
-| **3. Intelligent automation** | Adaptive skills, specialized agents, project intelligence, dependency analysis, model selection, context optimization | Context packages and test impact available; generated skills and agents experimental; model choice by tier, the knowledge model and the dependency graph in development; the rest planned |
-| **4. Enterprise engineering** | Team collaboration, security, compliance, policies, CI/CD, auditability, extensibility | Team mode, worktrees, approval gates and secret checks available; dependency scans, policies, the security gate, the audit trail, CI/CD generation and deployment readiness in development; the rest planned |
+| **1. Core reliability** | Persistent orchestration, concurrency, recovery, reviews, incremental testing, continuous delivery | Mostly available in 0.2.3. Review-cycle roles, blocker classes, progress states, test failure classes, retries and flaky checks are in development; the GitHub Actions run passes on `main`; pull requests are experimental |
+| **2. Full-Stack Design Studio** | Requirements, interactive design, architecture, database design, models, APIs, design-to-code | In development, including design stages by their dependencies, the deployment design and contracts across layers. Requirements and the clickable prototype are available |
+| **3. Intelligent automation** | Adaptive skills, specialized agents, project intelligence, dependency analysis, model selection, context optimization | Context packages and test impact available; generated skills and agents experimental; model choice by tier, the knowledge model, the dependency graph, project classification and requirement impact in development; the rest planned |
+| **4. Enterprise engineering** | Team collaboration, security, compliance, policies, CI/CD, auditability, extensibility | Team mode, worktrees, approval gates and secret checks available; dependency, code, container, configuration and authentication scans, policies with approval roles, the security gate, the audit trail, migration governance, workflow templates, extensions, team sharing, CI/CD generation and deployment readiness in development; the rest planned |
 
 Details per phase: [ROADMAP.md](ROADMAP.md).
 
@@ -708,10 +725,18 @@ Details per phase: [ROADMAP.md](ROADMAP.md).
 | [Own skills and agents](docs/capabilities.md) | Generated capabilities and their limits |
 | [How the figures are calculated](docs/progress.md) | Progress, readiness and evidence figures |
 | [Security and privacy](docs/security.md) | Protections and what leaves your machine |
-| [Design first, then full stack](docs/design-studio.md) | The Design Studio: design stages, approvals, versions and visual checks (new, being verified) |
-| [Workflows and models](docs/modes-and-models.md) | Workflows for each kind of work, and model choice by tier (new, being verified) |
-| [Dependency scanning](docs/security-scanning.md) | Bill of materials, licences and known vulnerabilities (new, being verified) |
-| [Audit trail](docs/audit-trail.md) | Verifying the journal and exporting an audit trail (new, being verified) |
+| [Design first, then full stack](docs/design-studio.md) | The Design Studio: design stages, approvals, versions and visual checks (in development) |
+| [Workflows and models](docs/modes-and-models.md) | Workflows for each kind of work, and model choice by tier (in development) |
+| [Security scanning](docs/security-scanning.md) | Bill of materials, licences, known vulnerabilities, and code, container, configuration and authentication checks (in development) |
+| [Policies and the security gate](docs/policies.md) | Organization and project policies, approval roles, workflow templates and the security gate (in development) |
+| [Audit trail](docs/audit-trail.md) | Verifying the journal and exporting an audit trail (in development) |
+| [Test reliability](docs/test-reliability.md) | Failure classes, retries, flaky checks and measured metrics (in development) |
+| [Knowledge and the dependency graph](docs/dependency-graph.md) | Project knowledge, the graph, scheduling, context and impact (in development) |
+| [Contracts across layers](docs/contracts.md) | Model drift, API calls, breaking API changes and full-stack features (in development) |
+| [CI/CD and readiness](docs/ci-cd-and-readiness.md) | Generated pipelines, CI failures and deployment readiness (in development) |
+| [Database migrations](docs/migrations.md) | Destructive migrations, migration history and verification (in development) |
+| [Development environment](docs/dev-environment.md) | A proposed local environment (in development) |
+| [Extensions](docs/extensions.md) | Local tools added to a project after your approval (in development) |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems and their solutions |
 | [Known limits](docs/limitations.md) | What it cannot do |
 | [Verification status](docs/verification-status.md) | How each capability was verified |

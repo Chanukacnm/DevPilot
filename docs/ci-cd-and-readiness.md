@@ -1,6 +1,6 @@
 # CI/CD, CI failures and deployment readiness
 
-> **In development.** Everything on this page is covered by unit and command-line tests only, with GitHub and Azure DevOps answers faked. None of it has been seen working against a real host or in a real Claude Code session yet. [How each capability was verified](verification-status.md) says what was verified and how.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** Everything on this page is covered by unit and command-line tests with sample projects; CI failures of pull requests are only simulated, with GitHub and Azure DevOps answers faked, and no generated pipeline has run on a real CI host. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 ## Generated pipelines are proposals
 
@@ -18,11 +18,11 @@ devpilot ci generate [--provider github|azure] --write   create the files that d
 
 ## API routes against the approved contract
 
-`devpilot contract` compares the routes the code serves with the approved API description: `api/openapi.json` of the newest approved `api` artifact. An OpenAPI file elsewhere in the project is not read; without an approved one the check says **not checked**. It exits 1 when a route is served that the contract does not describe, or when a contract endpoint has no route. It reads Express-style routers (Express, Fastify, Koa router, Hono, Restify), NestJS, Flask and FastAPI. For any other framework it says **not checked** and exits 3. That is not a pass.
+`devpilot contract routes` compares the routes the code serves with the approved API description: `api/openapi.json` of the newest approved `api` artifact. An OpenAPI file elsewhere in the project is not read; without an approved one the check says **not checked**. It exits 1 when a route is served that the contract does not describe, or when a contract endpoint has no route. It reads Express-style routers (Express, Fastify, Koa router, Hono, Restify), NestJS, Flask and FastAPI. For any other framework it says **not checked** and exits 3. That is not a pass.
 
 The same check runs while a task is tested, for the route files that task changed and the endpoints it names. Routes built at run time, from variables or loops, are not seen.
 
-`devpilot contract routes` runs only this check. `devpilot contract` with no word also compares the code's own API calls, `models.json` with the database schema and the types, breaking changes between API contract versions, and the states of full-stack features. Those parts are experimental; see [Contracts across layers](contracts.md). An unapproved breaking change to the approved API contract holds delivery and keeps **Release prepared** from being reached, and a feature with a layer no task builds keeps **Locally implemented** from being reached.
+`devpilot contract` with no word runs this check and also compares the code's own API calls, `models.json` with the database schema and the types, breaking changes between API contract versions, and the states of full-stack features. Its exit code covers every part: 1 for any drift, including an API call the contract does not define, a model problem, an unapproved breaking change and a feature layer that no task builds, and 3 when a part that applies was not checked. A script that ran `devpilot contract` for the route check alone should run `devpilot contract routes`, which keeps the exit codes above. Those parts are in development; see [Contracts across layers](contracts.md). An unapproved breaking change to the approved API contract holds delivery and keeps **Release prepared** from being reached, and a feature with a layer no task builds keeps **Locally implemented** from being reached.
 
 ## Visual check runs are pruned
 

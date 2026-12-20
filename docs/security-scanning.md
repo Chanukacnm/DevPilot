@@ -1,6 +1,6 @@
 # Security scanning: dependencies, code, containers, configuration and authentication
 
-> **New in the next release; being verified.** The three commands on this page are tested with sample lockfiles and recorded tool output. They have not yet been checked against many real projects. [How each capability was verified](verification-status.md) says what was verified and how.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** The three dependency commands are tested with sample lockfiles and recorded tool output, and have not been checked against many real projects; the code checks further down have a note of their own, and the optional external tools are only simulated. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 These commands look at the dependencies of the project in the current folder: the project DevPilot Flow works on, not DevPilot Flow itself. The folder does not have to be set up for DevPilot Flow. When it is, its settings are used.
 
@@ -83,11 +83,11 @@ Exit codes: 0 when every detected ecosystem was scanned and nothing was found, 1
 - npm records a licence in the lockfile only for packages installed with npm 7 or later; older entries show "licence unknown".
 - Licences that are not in DevPilot's short list of common SPDX IDs are written as a licence name in CycloneDX and as `NOASSERTION` with a comment in SPDX.
 - The scans depend on the advisory databases of npm, PyPI and NuGet and on network access to them.
-- The findings are not yet part of the review and delivery gates.
+- The findings of these three commands are not part of the review and delivery gates. `devpilot security scan` records dependency and licence findings for the delivery gate; see [policies and the security gate](policies.md).
 
 ## Code, container, configuration and authentication checks
 
-> **Experimental.** These checks and the finding management below are covered by unit tests with sample files and by tests of the engine with simulated agents. They have not yet been run against many real projects, and none of it has been seen working in a real Claude Code session. [How each capability was verified](verification-status.md) will list them once there is evidence.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** These checks and the finding management below are covered by unit tests with fixture files and by tests of the engine with scripted agents; they have not been run against many real projects. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 ```
 devpilot security scan [--only sast,iac,config,auth,tools | --all]
@@ -155,14 +155,16 @@ A protected operation without any of these is an `auth-missing` finding. An oper
 
 ### Optional external tools
 
+> **Evidence: Simulated.** DevPilot's tests use hand-written reports; none of these tools has been run by DevPilot, so the command lines and report formats are not verified against real releases. What each tool does with these options is described below as expected, not as observed.
+
 | Tool | Started as | Local configuration |
 |---|---|---|
 | semgrep | `semgrep --config <file> --json --metrics=off --disable-version-check --quiet .` | runs only with `.semgrep.yml`, `.semgrep.yaml`, `semgrep.yml`, `semgrep.yaml` or a `.semgrep` folder in the project. Without one it is "not run": DevPilot does not let it fetch rules from its registry |
-| trivy | `trivy config --format json --quiet --skip-check-update .` | its built-in checks; no update is downloaded |
-| checkov | `checkov -d . -o json --quiet --compact --skip-download` | its built-in checks; nothing is downloaded |
-| gitleaks | `gitleaks detect --no-git --source . --redact --report-format json --report-path <temporary file> --exit-code 0` | its default rules or the project's `.gitleaks.toml`; values are redacted |
+| trivy | `trivy config --format json --quiet --skip-check-update .` | its built-in checks; `--skip-check-update` is meant to keep it from downloading an update |
+| checkov | `checkov -d . -o json --quiet --compact --skip-download` | its built-in checks; `--skip-download` is meant to keep it from downloading anything |
+| gitleaks | `gitleaks detect --no-git --source . --report-format json --report-path <temporary file> --redact --no-banner --exit-code 0` | its default rules or the project's `.gitleaks.toml`. `--redact` is meant to keep values out of its report; DevPilot records no value from it and hides secret-looking text in what it keeps |
 
-A tool runs only when it is installed (found on `PATH` as a program, not a script), without a shell, with a time limit of five minutes. Only its JSON report is read. A tool that is not installed, has no local rules, fails or takes too long is named in the result with the reason, never counted as clean. The `tools` scan is complete when at least one tool ran and none failed. A tool's earlier findings count as fixed only after that same tool ran again. Severities follow the tool (`ERROR` is high, `WARNING` medium); checkov gives none without its platform, so its findings show `unknown`, which counts as critical.
+A tool runs only when it is installed (found on `PATH` as a program, not a script), without a shell, with a time limit of five minutes. Only its JSON report is read. A tool that is not installed, has no local rules, fails or takes too long is named in the result with the reason, never counted as clean. The `tools` scan is complete when at least one tool ran and none failed. A tool's earlier findings count as fixed only after that same tool ran again. Severities are taken from the report where it gives one (`ERROR` is read as high, `WARNING` as medium), and gitleaks findings count as critical. checkov is expected to give no severity without its platform; a finding without a severity shows `unknown`, which counts as critical.
 
 ### In review and delivery
 

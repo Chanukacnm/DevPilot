@@ -1,6 +1,6 @@
 # Contracts across layers
 
-> **Experimental.** The model, call and breaking-change checks and the feature states are covered by unit and command-line tests only, with fixture projects. None of it has been seen working on a real project or in a real Claude Code session yet. The scans read declarations written in the forms listed below; anything else is reported as not checked. [How each capability was verified](verification-status.md) will list it once there is evidence.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** The model, call and breaking-change checks and the feature states are covered by unit and command-line tests with fixture projects only; they have not been run on a real project, and declarations in forms other than those listed below are reported as not checked. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 The approved design is the contract: `models.json` of the newest approved data model and `api/openapi.json` of the newest approved API contract. `devpilot contract` compares the code with them.
 

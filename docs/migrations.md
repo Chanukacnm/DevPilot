@@ -1,6 +1,6 @@
 # Database migrations
 
-> **Experimental.** Migration governance is covered by unit and command-line tests only, with migration files written by the tests. It has not been seen working on a real project, against a real database or in a real Claude Code session yet. The reading of migrations is a heuristic: it is described below with what it misses. [How each capability was verified](verification-status.md) will list it once there is evidence.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** Migration governance is covered by unit and command-line tests with migration files written by the tests; it has never run against a real database, and the reading of migrations is a heuristic, described below with what it misses. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 DevPilot reads the migration files of a project and decides what a change needs before it is delivered. It never connects to a database, never reads `.env` files or secret values, never takes a backup and never writes a down migration.
 

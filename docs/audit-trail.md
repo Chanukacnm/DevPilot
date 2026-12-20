@@ -1,6 +1,6 @@
 # Audit trail: a hash-chained journal, its check and its export
 
-> **New in the next release; being verified.** The check and the export are tested with sample journals, including edited, removed and cut-off entries and several processes writing at once. They have not yet been used on long-running real projects. [How each capability was verified](verification-status.md) says what was verified and how.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** The check and the export are tested with sample journals, including edited, removed and cut-off entries and several processes writing at once; they have not been used on long-running real projects. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 DevPilot Flow keeps the state of a project in an append-only journal, `.devpilot/state/journal.jsonl`, and a snapshot that is derived from it. Every change is one or more journal entries. The audit trail makes changes to those entries visible, and turns the journal into a list of what was done, by which session, and when.
 

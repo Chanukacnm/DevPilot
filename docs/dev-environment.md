@@ -1,6 +1,6 @@
 # Development environment
 
-> **Experimental.** `devpilot env` is covered by unit and command-line tests only. The files it proposes have not been started with Docker or opened in a dev container by DevPilot's own tests. Read them before you use them. [How each capability was verified](verification-status.md) will list it once there is evidence.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** `devpilot env` is covered by unit and command-line tests that check the proposed files as text; none of them has been started with Docker or opened in a dev container, so read them before you use them. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 `devpilot env` proposes what a developer needs to run the project on their own computer. It works in any folder, set up for DevPilot or not.
 

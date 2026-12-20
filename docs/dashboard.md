@@ -43,11 +43,11 @@ The screenshots below are real. They were taken from the DevPilot engine running
 | Own skills and agents | Generated capabilities with version, status and how often they helped |
 | Design Studio | Only in projects that design first. Requirements and UI/UX design with version selector, status and approval; the prototype in a sandboxed frame with Desktop, Tablet and Mobile widths, Light and Dark, and a screen selector; screens with requirements, tasks and visual tests; components and tokens; coverage of screens, entities and endpoints |
 | Architecture Studio | Only in projects that design first. Architecture, data model and API with their versions; SVG diagrams as pictures and Mermaid drawn by the built-in renderer, with its source as text; decisions; entities and DTOs; endpoints with method, path, operationId, authentication and tasks |
-| Dependency graph, Knowledge | Experimental. The graph in numbers (elements and links by type), whether it is incomplete, unfinished tasks that build the same element, the tasks to re-check after a design revision, and the knowledge version with its stale facts. The commands for one ID (`devpilot impact`, `devpilot graph trace`) are named, not run |
-| Security findings | Experimental. Open, accepted and fixed findings with severity, remedy and acceptance end, and the last run of each scan |
-| Policies | Experimental. Only when a policy applies or was recorded: the organization and project policy, the security gate they set, their violations, and what the journal recorded |
-| Team | Experimental. Only when team coordination is on: the developers on the team branch, their workers and tasks, and the last synchronization |
-| Audit trail | Experimental. Whether the hash chain of the journal is intact, its entries and head hash |
+| Dependency graph, Knowledge | In development; Tested. The graph in numbers (elements and links by type), whether it is incomplete, unfinished tasks that build the same element, the tasks to re-check after a design revision, and the knowledge version with its stale facts. The commands for one ID (`devpilot impact`, `devpilot graph trace`) are named, not run |
+| Security findings | In development; Tested. Open, accepted and fixed findings with severity, remedy and acceptance end, and the last run of each scan |
+| Policies | In development; Tested. Only when a policy applies or was recorded: the organization and project policy, the security gate they set, their violations, and what the journal recorded |
+| Team | In development; Tested. Only when team coordination is on: the developers on the team branch, their workers and tasks, and the last synchronization |
+| Audit trail | In development; Tested. Whether the hash chain of the journal is intact, its entries and head hash |
 | Recent activity | The latest events from the journal |
 | Effort | Checks run, reused and not needed; invalidated results; pending regression checks; full, change-only and confirmation reviews; automatic continuations; times you had to ask to continue; time lost while work was ready |
 
