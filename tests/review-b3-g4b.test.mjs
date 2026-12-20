@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { makeProject, start, task, tempDir, write } from './helpers.mjs';
 import { authFindings, scanText } from '../src/lib/codescan.mjs';
 import { runScanner } from '../src/lib/scantools.mjs';
-import { askToAcceptSecurityRisk, assignFinding, defaultScanKinds, runScans, securityGate } from '../src/lib/security.mjs';
+import { askToAcceptSecurityRisk, assignFinding, countsAtGate, defaultScanKinds, holdsDelivery, runScans, securityGate } from '../src/lib/security.mjs';
 import { resolveApproval } from '../src/lib/approvals.mjs';
 import { scanModels } from '../src/lib/model-drift.mjs';
 import { designSystemReport } from '../src/lib/design-checks.mjs';
@@ -107,22 +107,23 @@ test('C4-11: a scanner that times out is stopped with the processes it started, 
 
 // ---- C2-14: a finding whose line was edited ----------------------------------------------------------------------------------
 
-test('C2-14: editing a flagged line keeps the owner and the accepted risk under the new ID, with a link both ways', async (t) => {
+test('C2-14: editing a flagged line keeps the owner under the new ID, with a link both ways; an accepted risk needs a new acceptance', async (t) => {
   const { ctx, root } = makeProject(t, { files: { 'src/db.js': 'export const f = (db, id, code) => { db.query("SELECT * FROM t WHERE id = " + id); return eval(code); };\n' }, settings: { policy: { version: 1, security: { scans: ['sast'] } } } });
   await runScans(ctx, { kinds: ['sast'], env: {} });
   const sql = Object.values(ctx.state.security).find((f) => f.rule === 'sql-concat');
   ctx.store.transact((d, emit) => assignFinding(ctx, d, emit, sql.id, 'Data team'));
   const a = ctx.store.transact((d, emit) => askToAcceptSecurityRisk(ctx, d, emit, sql.id, { reason: 'internal only', days: 10 }, { env: {} }));
   ctx.store.transact((d, emit) => resolveApproval(ctx, d, emit, a.id, 'approved', { source: 'user-prompt', text: `approve ${a.id}` }));
-  ctx.store.transact((d, emit) => securityGate(ctx, d, emit, { env: {} })); const until = ctx.state.security[sql.id].acceptance.until;
+  ctx.store.transact((d, emit) => securityGate(ctx, d, emit, { env: {} })); assert.equal(ctx.state.security[sql.id].status, 'accepted', 'accepted for the line the user saw');
   write(root, 'src/db.js', '// the query\nexport const f = (db, id) => db.query("SELECT * FROM t WHERE id = " + id);\n');
   const [r] = await runScans(ctx, { kinds: ['sast'], env: {} });
   assert.equal(r.moved, 1); assert.equal(r.found, 0); assert.equal(r.fixed, 1, 'the eval is really gone');
   const now = Object.values(ctx.state.security).find((f) => f.rule === 'sql-concat' && f.status !== 'fixed');
   assert.notEqual(now.id, sql.id); assert.equal(now.previous, sql.id); assert.equal(ctx.state.security[sql.id].movedTo, now.id);
-  assert.equal(now.owner, 'Data team'); assert.equal(now.status, 'accepted'); assert.equal(now.acceptance.until, until); assert.equal(now.acceptance.carriedFrom, sql.id);
+  assert.equal(now.owner, 'Data team'); assert.equal(now.status, 'open', 'the acceptance was typed for the earlier line'); assert.equal(now.acceptance, null);
+  assert.ok(now.history.some((h) => h.acceptanceNotCarried), 'the history says the acceptance was not carried');
   assert.equal(ctx.state.security[sql.id].status, 'fixed'); assert.ok(ctx.state.security[sql.id].history.some((h) => h.event === 'line changed; continues under a new ID'));
-  assert.equal(ctx.store.transact((d, emit) => securityGate(ctx, d, emit, { env: {} })).ok, true, 'the accepted risk still counts');
+  assert.equal(ctx.store.transact((d, emit) => securityGate(ctx, d, emit, { env: {} })).ok, false, 'the changed line holds delivery until it is fixed or accepted again');
 });
 
 // ---- C2-11, C2-12: arguments and exit codes --------------------------------------------------------------------------------
@@ -161,4 +162,13 @@ test('C2-17: impact with a requirement and an ID that is not one names that ID a
   ctx.store.transact((d) => { d.instructions['FR-1'] = { id: 'FR-1', type: 'requirement', status: 'active', text: 'Staff can request leave' }; });
   const r = cli(root, 'impact', 'FR-1', 'FR-9'); assert.equal(r.status, 1, r.stdout);
   assert.match(r.stderr, /FR-9 is not a requirement of this project/); assert.equal(ctx.store.recent(10).some((e) => e.type === 'requirements.impact'), false);
+});
+
+// ---- The gate fails closed ----------------------------------------------------------------------------------------------
+
+test('a finding of a kind the gate does not know holds delivery; only a code scan the policy does not require is advisory', () => {
+  const settings = { maxAllowedSeverity: 'medium', scans: ['dependencies', 'licences', 'secrets'] };
+  for (const kind of ['dependency', 'something-new', undefined, 'dependencies', 'secrets']) assert.equal(holdsDelivery({ kind, severity: 'critical' }, settings), true, String(kind));
+  for (const kind of ['sast', 'iac', 'config', 'auth', 'tools']) { assert.equal(countsAtGate(kind, settings), false, kind); assert.equal(countsAtGate(kind, { ...settings, scans: [...settings.scans, kind] }), true, kind); }
+  assert.equal(holdsDelivery({ kind: 'dependency', severity: 'low' }, settings), false, 'below the limit');
 });
