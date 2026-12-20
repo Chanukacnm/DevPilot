@@ -125,7 +125,7 @@ test('C1-8: the typed-only help names every kind the engine treats as typed only
   const ask = { approvals: [{ id: 'A-1', title: 'Run the migration', kind: 'migration', details: [] }] };
   const tip = flat(model.approvalNodes(ask, null, { typedOnly: Object.keys(TYPED_ONLY) })).find((n) => n.id === 'approvals/typed').tooltip;
   for (const words of ['the scope', 'designs', 'deployments', 'weaker policies', 'accepted security risks', 'destructive migrations', 'breaking API changes', 'extensions']) assert.ok(tip.includes(words), words);
-  assert.match(flat(model.approvalNodes(ask, null, { typedOnly: ['migration', 'some-new-kind'] })).find((n) => n.id === 'approvals/typed').tooltip, /destructive migrations and migration runs outside development and some new kind count only/);
+  assert.match(flat(model.approvalNodes(ask, null, { typedOnly: ['migration', 'some-new-kind'] })).find((n) => n.id === 'approvals/typed').tooltip, /destructive migrations, migration history changes and runs outside development and some new kind count only/);
   const docs = fs.readFileSync(path.join(repo, 'docs', 'vscode-extension.md'), 'utf8').split('\n').find((l) => l.startsWith('| Approvals'));
   for (const words of ['migration', 'breaking API changes', 'extensions']) assert.ok(docs.includes(words), `the docs name ${words}`);
 });

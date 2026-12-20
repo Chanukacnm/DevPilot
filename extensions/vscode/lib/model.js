@@ -244,7 +244,7 @@ function changeText(v) {
 /** The approval kinds that count only when the user types the answer. The service's own list wins when it gives one. */
 const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension'];
 /** How the help text names each typed-only kind. A kind it does not know is shown by its name. */
-const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations and migration runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions' };
+const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations, migration history changes and runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions' };
 const kindWords = (k) => (Object.hasOwn(KIND_WORDS, k) ? KIND_WORDS[k] : words(k).replaceAll('-', ' '));
 /** "a, b and c" */
 const joinWords = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
@@ -310,7 +310,7 @@ function graphNodes(_o, _design, v) {
   const k = g.knowledge;
   const recheck = list(g.recheck).map((r, i) => node(`impact/recheck/${i}`, `Design revision of ${clip(r.gate, 40)}`, { icon: 'warning', description: `${list(r.tasks).length} task(s) to re-check`, tooltip: `Approvals given for the earlier version: ${list(r.approvals).join(', ') || 'none'}`,
     children: list(r.tasks).map((t) => node(`impact/recheck/${i}/${clip(t.id, 40)}`, clip(t.id, 40), { icon: 'debug-restart', tooltip: clip(t.reason, 300), command: { id: 'devpilot.showDetails', args: [t.id] } })) }));
-  const conflicts = list(g.conflicts).map((c, i) => node(`impact/conflict/${i}`, list(c.tasks).map((x) => clip(x, 40)).join(' and '), { icon: 'git-compare', description: clip(c.shared, 120), tooltip: 'Unfinished tasks that build the same element and do not wait for each other.' }));
+  const conflicts = list(g.conflicts).map((c, i) => node(`impact/conflict/${i}`, list(c.tasks).map((x) => clip(x, 40)).join(' and '), { icon: 'git-compare', description: clip(c.shared, 120), tooltip: 'Unfinished tasks that each name the same design element and do not wait for each other. DevPilot runs them one after the other.' }));
   return [section('graph/nodes', 'Elements', counts('nodes', g.summary?.nodes), 'type-hierarchy', 'None yet'), { ...section('graph/edges', 'Links', counts('edges', g.summary?.edges), 'references', 'None yet'), expanded: false },
     ...(list(g.incomplete).length ? [node('graph/incomplete', 'The graph is incomplete', { icon: 'warning', tooltip: list(g.incomplete).join('\n'), description: 'impact is widened' })] : []),
     k ? node('graph/knowledge', `Knowledge version ${Number(k.version) || 0}: ${Number(k.facts) || 0} facts`, { icon: k.missing || k.damaged ? 'warning' : 'book', description: k.missing ? 'not built yet' : k.damaged ? 'damaged' : Number(k.stale) ? `${Number(k.stale)} stale` : '', tooltip: k.damaged ? clip(k.damaged, 200) : list(k.outdated).length ? `Inputs changed since for: ${list(k.outdated).join(', ')}` : '' }) : node('graph/knowledge', 'No knowledge yet', { icon: 'circle-slash' }),
