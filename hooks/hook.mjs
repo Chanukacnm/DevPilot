@@ -238,5 +238,8 @@ try {
   // An agent of the plugin whose step could not be checked does not change anything, unless the last saved summary shows
   // that DevPilot is not active here. Other tools and the user's own work go on.
   if (event === 'pre-tool' && root && !inactive(root) && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(e.tool_name)) deny(`DevPilot could not check this step (${clip(redact(err.message), 200)}). ${err.code === 'LOCKED' ? 'Try again in a moment.' : 'Stop and say so in one sentence. The user can run "devpilot doctor".'}`);
+  // An approval typed while DevPilot's state is locked (an extension run holds it) cannot be recorded. The prompt is held
+  // back with the reason, so the answer is not taken as given; the user types it again once the work is done.
+  else if (event === 'user-prompt' && err.code === 'LOCKED' && looksLikeAnswer(typed(e.prompt))) out({ decision: 'block', reason: 'DevPilot could not record this answer: its state is locked, for example while an extension runs. Nothing was approved or rejected. Type the answer again when that work is done.' });
   else process.exitCode = 1; // shown to the user, does not block
 }

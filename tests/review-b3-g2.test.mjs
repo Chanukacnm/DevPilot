@@ -40,7 +40,7 @@ if (t === 'claude') { fs.mkdirSync('.claude', { recursive: true }); fs.writeFile
 if (t === 'commit') { execFileSync('git', ['add', 'out']); execFileSync('git', ['commit', '-q', '-m', 'from the extension']); }
 if (t === 'snapshot') { const f = '.devpilot/state/snapshot.json'; const s = JSON.parse(fs.readFileSync(f, 'utf8')); s.state.meta.forged = true; fs.writeFileSync(f, JSON.stringify(s)); }
 if (t === 'journal') { const f = '.devpilot/state/journal.jsonl'; const lines = fs.readFileSync(f, 'utf8').split('\\n'); lines[0] = lines[0].replace(/"ts":"(\\d)/, (m, d) => '"ts":"' + (d === '1' ? '2' : '1')); fs.writeFileSync(f, lines.join('\\n')); }
-if (t === 'devpilot-work') { const { Store } = await import(${JSON.stringify(`file://${STORE.replace(/\\/g, '/')}`)}); new Store(process.cwd()).transact((d, emit) => { emit('note.added', { summary: 'DevPilot works at the same time' }); }); }
+if (t === 'devpilot-work') { const { Store } = await import(${JSON.stringify(`file://${STORE.replace(/\\/g, '/')}`)}); const s = new Store(process.cwd()); s.lockWaitMs = 300; s.transact((d, emit) => { emit('note.added', { summary: 'DevPilot works at the same time' }); }); }
 `;
 
 test('C3-5: a change to .git, .devpilot, .claude, an ignored file or a ref fails the run, disables the extension and withdraws its approval', (t) => {
@@ -60,20 +60,20 @@ test('C3-5: a change to .git, .devpilot, .claude, an ignored file or a ref fails
   }
 });
 
-test('C3-5: DevPilot writing its own journal while an extension runs, and a change inside "write", are not violations', (t) => {
+test('C3-5: while an extension runs, DevPilot holds its state: a write to it waits for the lock and is not taken for a violation', (t) => {
   const { root, ctx } = makeProject(t, { files: { '.gitignore': 'out/\n' } });
   install(root, PROTECTED_SCRIPT); approveAndEnable(ctx);
   const run = runExtension(ctx, 'gen', { target: 'devpilot-work' });
-  assert.equal(run.ok, true, JSON.stringify(run)); assert.deepEqual(run.outside, []);
-  assert.ok(ctx.store.recent(10).some((e) => e.type === 'note.added'));
+  assert.equal(run.ok, false, JSON.stringify(run)); assert.match(run.output, /State is locked/); assert.deepEqual(run.outside, []);
+  assert.ok(!ctx.store.recent(10).some((e) => e.type === 'note.added'), 'nothing was written while the extension ran');
   assert.equal(listExtensions(ctx)[0].enabled, true);
 });
 
 test('C3-5: with more protected files than can be compared, the extension is not started and says why', (t) => {
   const { root, ctx } = makeProject(t);
   install(root, PROTECTED_SCRIPT); approveAndEnable(ctx);
-  const dir = path.join(root, '.devpilot', 'evidence'); fs.mkdirSync(dir, { recursive: true });
-  for (let i = 0; i <= 20_000; i++) fs.writeFileSync(path.join(dir, `e${i}.log`), '');
+  const dir = path.join(root, '.devpilot', 'cache'); fs.mkdirSync(dir, { recursive: true });
+  for (let i = 0; i <= 20_000; i++) fs.writeFileSync(path.join(dir, `c${i}`), '');
   assert.throws(() => runExtension(ctx, 'gen'), /was not started: .*more than 20000 files/);
   assert.ok(!fs.existsSync(path.join(root, 'out')), 'nothing ran');
 });
