@@ -191,25 +191,144 @@ export function codeScan(text, lang) {
 
 // ---- runners that split one SQL file ----------------------------------------------------------------------------------------
 
-// The only runners that run the parts of one SQL file apart, with the markers each one reads. They are matched as the
-// runners match them: at the start of the line and with the case they use. Flyway, Prisma, Liquibase, golang-migrate
-// (which keeps the way back in a separate .down.sql file) and plain SQL runners execute the whole file, marker or not.
+// The only runners that run the parts of one SQL file apart, with the markers each one reads. A marker is a whole line
+// that starts with the runner's own comment prefix: goose and sql-migrate read "-- +goose " and "-- +migrate " (one space
+// after the dashes), dbmate reads "--", optional spaces and "migrate:down". The case is the one the runners document, and
+// goose takes no text after the marker. Where a runner version would also accept another form, that form is not
+// honoured here, so the statements after it count (the safe side). Flyway, Prisma, Liquibase, golang-migrate (which
+// keeps the way back in a separate .down.sql file) and plain SQL runners execute the whole file, marker or not.
 const RUNNERS = {
-  goose: { up: /^--[ \t]*\+goose[ \t]+Up(?:[ \t]|$)/, down: /^--[ \t]*\+goose[ \t]+Down(?:[ \t]|$)/ },
-  dbmate: { up: /^--[ \t]*migrate:up(?:[ \t]|$)/, down: /^--[ \t]*migrate:down(?:[ \t]|$)/ },
-  'sql-migrate': { up: /^--[ \t]*\+migrate[ \t]+Up(?:[ \t]|$)/, down: /^--[ \t]*\+migrate[ \t]+Down(?:[ \t]|$)/ },
+  goose: { up: /^-- \+goose [ \t]*Up[ \t\r]*$/, down: /^-- \+goose [ \t]*Down[ \t\r]*$/ },
+  dbmate: { up: /^--[ \t]*migrate:up(?:[ \t\r]|$)/, down: /^--[ \t]*migrate:down(?:[ \t\r]|$)/ },
+  'sql-migrate': { up: /^-- \+migrate [ \t]*Up(?:[ \t\r]|$)/, down: /^-- \+migrate [ \t]*Down(?:[ \t\r]|$)/ },
 };
-/** Project files that can show which of these runners a project uses. Looked for in the migration's folder and above. */
-const RUNNER_FILES = ['go.mod', 'package.json', 'Gemfile', 'Makefile', 'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml', 'dbconfig.yml', '.dbmate'];
-const RUNNER_TEXT = 'go.mod, package.json, Gemfile, Makefile, a compose file, .dbmate or dbconfig.yml';
-/** The runners one project file names. The words are specific enough that a mention is taken as use. */
-function runnersNamed(name, text) {
-  const s = String(text).slice(0, 512 * 1024); const out = [];
-  if (name === 'go.mod') { if (/github\.com\/pressly\/goose\b/.test(s)) out.push('goose'); if (/github\.com\/rubenv\/sql-migrate\b/.test(s)) out.push('sql-migrate'); if (/github\.com\/amacneil\/dbmate\b/.test(s)) out.push('dbmate'); return out; }
-  if (name === 'dbconfig.yml') return ['sql-migrate']; // the configuration file of sql-migrate
-  if (name === '.dbmate') return ['dbmate'];
-  if (/\bdbmate\b/.test(s)) out.push('dbmate');
-  if (name !== 'package.json' && name !== 'Gemfile') { if (/\bgoose\b/.test(s)) out.push('goose'); if (/\bsql-migrate\b/.test(s)) out.push('sql-migrate'); }
+
+// What shows that a project really uses one of these runners: a declared dependency, the runner's own configuration or
+// a command that runs it. A word in a comment, a description, an echo or any other text is no evidence. Without
+// evidence a down marker is not honoured, so a DROP after it needs the typed approval like any other.
+/** Project files read for that evidence, in the migration's folder and every folder above it. */
+const RUNNER_FILES = ['go.mod', 'package.json', 'Makefile', 'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml', 'dbconfig.yml'];
+const EVIDENCE = {
+  goose: 'go.mod requiring github.com/pressly/goose, or a Makefile recipe that runs goose',
+  dbmate: 'go.mod requiring github.com/amacneil/dbmate, dbmate in the dependencies or devDependencies of package.json, a compose service with the amacneil/dbmate image, or a Makefile recipe that runs dbmate',
+  'sql-migrate': 'go.mod requiring github.com/rubenv/sql-migrate, a dbconfig.yml environment with a sql-migrate dialect and a datasource, or a Makefile recipe that runs sql-migrate',
+};
+const GO_MODULES = { goose: 'github\\.com/pressly/goose', dbmate: 'github\\.com/amacneil/dbmate', 'sql-migrate': 'github\\.com/rubenv/sql-migrate' };
+const GO_REQUIRE = Object.entries(GO_MODULES).map(([name, m]) => [name, new RegExp(`^${m}(?:/v\\d+)?$`)]);
+const GO_TOOL = Object.entries(GO_MODULES).map(([name, m]) => [name, new RegExp(`^${m}(?:/v\\d+)?(?:/|$)`)]);
+const SQL_MIGRATE_DIALECTS = new Set(['sqlite3', 'postgres', 'mysql', 'mssql', 'oci8', 'godror', 'snowflake']);
+const linesOf = (s) => s.split('\n').map((l) => l.replace(/\r$/, ''));
+const unquote = (v) => v.replace(/^(["'])(.*)\1$/, '$2');
+
+/** go.mod: a direct requirement (not marked indirect) of the runner's module, or a Go 1.24 tool directive for it. */
+function goModRunners(s) {
+  const out = []; let block = null;
+  for (const raw of linesOf(s)) {
+    const at = raw.indexOf('//'); const comment = at < 0 ? '' : raw.slice(at + 2); const line = (at < 0 ? raw : raw.slice(0, at)).trim();
+    if (!line) continue;
+    let verb = block; let rest = line;
+    if (block) { if (line === ')') { block = null; continue; } }
+    else { const m = /^([a-z]+)[ \t]*(\(?)[ \t]*(.*)$/.exec(line); if (!m) continue; if (m[2]) { block = m[1]; if (!m[3]) continue; } verb = m[1]; rest = m[3]; }
+    const p = unquote(rest.split(/[ \t]+/)[0] ?? '');
+    if (verb === 'require' && !/^[ \t]*indirect\b/.test(comment)) { for (const [name, re] of GO_REQUIRE) if (re.test(p)) out.push(name); }
+    else if (verb === 'tool') { for (const [name, re] of GO_TOOL) if (re.test(p)) out.push(name); }
+  }
+  return out;
+}
+
+/** package.json: dbmate in dependencies or devDependencies. Text that does not parse as JSON shows nothing. */
+function packageRunners(s) {
+  let j; try { j = JSON.parse(s.replace(/^\uFEFF/, '')); } catch { return []; }
+  const has = (k) => !!j && typeof j[k] === 'object' && j[k] !== null && !Array.isArray(j[k]) && Object.hasOwn(j[k], 'dbmate') && typeof j[k].dbmate === 'string';
+  return has('dependencies') || has('devDependencies') ? ['dbmate'] : [];
+}
+
+/** YAML lines with comment lines and the contents of block scalars (`key: |` or `key: >`) left out. */
+function yamlLines(s) {
+  const out = []; let scalar = -1;
+  for (const line of linesOf(s)) {
+    const indent = /^[ ]*/.exec(line)[0].length;
+    if (scalar >= 0) { if (!line.trim() || indent > scalar) continue; scalar = -1; }
+    if (/^[ \t]*#/.test(line) || !line.trim()) continue;
+    if (/(?::|^[ \t]*-)[ \t]*[|>][-+0-9]*[ \t]*(?:#.*)?$/.test(line)) scalar = indent;
+    out.push(line);
+  }
+  return out;
+}
+
+/** A compose file: a service whose image is amacneil/dbmate, from any registry, with any tag or digest. */
+function composeRunners(s) {
+  for (const line of yamlLines(s)) {
+    const m = /^[ \t]*(?:-[ \t]+)?image[ \t]*:[ \t]*(["']?)([^\s"'#]+)\1[ \t]*(?:#.*)?$/.exec(line); if (!m) continue;
+    const repo = m[2].replace(/@.*$/, '').replace(/:[^/:]*$/, '');
+    if (/(?:^|\/)amacneil\/dbmate$/.test(repo)) return ['dbmate'];
+  }
+  return [];
+}
+
+/** dbconfig.yml in the shape sql-migrate reads: a top-level environment with a known dialect and a datasource. */
+function dbconfigRunners(s) {
+  let env = false; let dialect = false; let source = false;
+  for (const line of yamlLines(s)) {
+    const m = /^([ \t]*)([A-Za-z0-9_.-]+)[ \t]*:(?:[ \t]+(.*?))?[ \t]*$/.exec(line.replace(/[ \t]+#.*$/, '')); if (!m) continue;
+    const value = unquote(m[3] ?? '');
+    if (!m[1]) { env = !value; dialect = false; source = false; continue; }
+    if (!env) continue;
+    if (m[2] === 'dialect' && SQL_MIGRATE_DIALECTS.has(value)) dialect = true;
+    if (m[2] === 'datasource' && value) source = true;
+    if (dialect && source) return ['sql-migrate'];
+  }
+  return [];
+}
+
+// A recipe command that runs a runner: its first word, after make's @, - and + prefixes, after variable assignments
+// such as GOOSE_DRIVER=postgres and after one "cd <folder> &&". The runner may be named by a path (./bin/goose).
+const ASSIGN_VALUE = String.raw`(?:"[^"]*"|'[^']*'|\$\$?(?:\([^)\s]*\)|\{[^}\s]*\}|[A-Za-z_][A-Za-z0-9_]*)|[^\s"'\`$;&|<>()])*`;
+const RECIPE_RUN = new RegExp(String.raw`^(?:cd[ \t]+[^\s;&|"'\`]+[ \t]*&&[ \t]*)?(?:[A-Za-z_][A-Za-z0-9_]*=${ASSIGN_VALUE}[ \t]+)*(?:[^\s="'\`;&|]*/)?(goose|dbmate|sql-migrate)(?:[ \t]|$)`);
+const MAKE_MODIFIERS = String.raw`^[ \t]*(?:(?:export|override|private)[ \t]+)*`;
+const MAKE_ASSIGN = new RegExp(String.raw`${MAKE_MODIFIERS}[^\s:#=]+[ \t]*(?::{1,3}=|\?=|\+=|!=|=)`);
+const MAKE_DEFINE = new RegExp(String.raw`${MAKE_MODIFIERS}define\b`);
+/** Makefile: a recipe line (tab-led, inside a rule) whose command runs the runner. Comments and variables do not count. */
+function makeRunners(s) {
+  const out = new Set(); let rule = false; let cont = false; let define = false;
+  for (const line of linesOf(s)) {
+    // The body of a define block is a variable's value, whatever it looks like.
+    if (define) { if (/^[ \t]*endef\b/.test(line)) define = false; continue; }
+    // A line continued from the one before belongs to it: a variable value, a comment or the rest of a command.
+    const continued = cont; cont = /(?:^|[^\\])(?:\\\\)*\\$/.test(line); if (continued) continue;
+    if (MAKE_DEFINE.test(line)) { define = true; rule = false; cont = false; continue; }
+    if (line.startsWith('\t')) { if (rule) { const m = RECIPE_RUN.exec(line.slice(1).replace(/^[ \t@+-]*/, '')); if (m) out.add(m[1]); } continue; }
+    if (!line.trim() || /^[ \t]*#/.test(line)) continue; // blank and comment lines do not end a recipe
+    rule = !MAKE_ASSIGN.test(line) && !/^[ \t]*(?:define|endef|ifn?eq|ifn?def|else|endif|include|-include|sinclude|vpath|export|unexport)\b/.test(line) && /^[^\s#][^#]*?:/.test(line);
+  }
+  return [...out];
+}
+
+/** The runners one project file shows the project uses. */
+function runnersUsed(name, text) {
+  const s = String(text).slice(0, 512 * 1024);
+  if (name === 'go.mod') return goModRunners(s);
+  if (name === 'package.json') return packageRunners(s);
+  if (name === 'Makefile') return makeRunners(s);
+  if (name === 'dbconfig.yml') return dbconfigRunners(s);
+  return composeRunners(s);
+}
+
+/** For each line of SQL text, whether it starts outside a string, quoted name, block comment or dollar-quoted body. */
+function topLevelLines(text) {
+  const s = String(text); const n = s.length; const out = [true]; let i = 0;
+  while (i < n) {
+    const c = s[i]; let e = -1;
+    if (c === '\n') { out.push(true); i++; continue; }
+    if (c === '-' && s[i + 1] === '-') { const j = s.indexOf('\n', i); i = j < 0 ? n : j; continue; }
+    if (c === '/' && s[i + 1] === '*') { const j = s.indexOf('*/', i + 2); e = j < 0 ? n : j + 2; }
+    else if (c === "'") { let j = i + 1; for (;;) { const k = s.indexOf("'", j); if (k < 0) { j = n; break; } if (s[k + 1] === "'") { j = k + 2; continue; } j = k + 1; break; } e = j; }
+    else if (c === '"' || c === '`' || c === '[') { const k = s.indexOf(c === '[' ? ']' : c, i + 1); e = k < 0 ? n : k + 1; }
+    else if (c === '$') { DOLLAR.lastIndex = i; const m = DOLLAR.exec(s); if (m) { const k = s.indexOf(m[0], DOLLAR.lastIndex); e = k < 0 ? n : k + m[0].length; } }
+    if (e < 0) { i++; continue; }
+    for (let k = i; k < e; k++) if (s.charCodeAt(k) === 10) out.push(false);
+    i = e;
+  }
   return out;
 }
 /**
@@ -220,23 +339,33 @@ export function runnerFinder(read) {
   const seen = new Map();
   const at = (dir) => {
     if (seen.has(dir)) return seen.get(dir); const found = new Set();
-    for (const name of RUNNER_FILES) { const text = read(dir ? `${dir}/${name}` : name); if (text != null) for (const r of runnersNamed(name, text)) found.add(r); }
+    for (const name of RUNNER_FILES) { const text = read(dir ? `${dir}/${name}` : name); if (text != null) for (const r of runnersUsed(name, text)) found.add(r); }
     seen.set(dir, found); return found;
   };
   return (file) => { const out = new Set(); let dir = path.posix.dirname(toPosix(file)); for (let k = 0; k < 16; k++) { for (const r of at(dir === '.' ? '' : dir)) out.add(r); if (dir === '.' || dir === '/' || !dir) break; dir = path.posix.dirname(dir); } return [...out]; };
+}
+/**
+ * Runners that the project used already at the base and still uses: evidence added in the same change as a migration does
+ * not count, so a change cannot make its own down marker count by naming a runner. Without a base, only `now` is read.
+ */
+export function runnersBoth(now, before) {
+  if (!before) return now;
+  return (file) => { const was = new Set(before(file)); return now(file).filter((r) => was.has(r)); };
 }
 const TOOL_NAMES = { prisma: 'Prisma', 'golang-migrate': 'golang-migrate', flyway: 'Flyway', liquibase: 'Liquibase', sql: 'a plain SQL runner' };
 /**
  * The part (up or down) of each line of a SQL migration. A marker counts only for a generic SQL folder whose project
  * shows that it uses that runner (`runners`), and a down marker only after an up marker, as those runners require.
+ * A marker line that starts inside a string, quoted name, block comment or dollar-quoted body is no marker here.
  * Every other marker hides nothing: what follows it runs with the file. Such markers are returned with the reason.
  */
 function sqlSections(lines, tool, runners = []) {
-  let cur = 'up'; let up = false; const ignored = [];
+  let cur = 'up'; let up = false; const ignored = []; const top = topLevelLines(lines.join('\n'));
   const part = lines.map((l, i) => {
+    if (!top[i]) return cur;
     for (const [name, m] of Object.entries(RUNNERS)) {
       const isUp = m.up.test(l); const isDown = !isUp && m.down.test(l); if (!isUp && !isDown) continue;
-      if (tool !== 'sql' || !runners.includes(name)) { if (isDown) ignored.push({ line: i + 1, runner: name, why: tool !== 'sql' ? `${TOOL_NAMES[tool] ?? tool} runs the whole file, so the ${name} "down" marker on line ${i + 1} does not stop the statements after it` : `nothing in the project (${RUNNER_TEXT}) shows that it uses ${name}, so the "down" marker on line ${i + 1} is counted as a comment and the statements after it as part of the migration` }); break; }
+      if (tool !== 'sql' || !runners.includes(name)) { if (isDown) ignored.push({ line: i + 1, runner: name, why: tool !== 'sql' ? `${TOOL_NAMES[tool] ?? tool} runs the whole file, so the ${name} "down" marker on line ${i + 1} does not stop the statements after it` : `nothing in the project (${EVIDENCE[name]}, in the migration's folder or above) shows that it uses ${name}, so the "down" marker on line ${i + 1} is counted as a comment and the statements after it as part of the migration` }); break; }
       if (isUp) up = true; if (up) cur = isUp ? 'up' : 'down'; break;
     }
     return cur;
@@ -416,7 +545,7 @@ export function pendingMigrations(ctx, { base = null } = {}) {
   let changed;
   if (b.commit) changed = uniq([...ctx.git.zlist(['diff', '--relative', '--name-only', '--no-renames', '-z', b.commit]), ...ctx.git.zlist(['ls-files', '-z', '--others', '--exclude-standard'])].map(toPosix));
   else changed = files;
-  const entries = []; const runners = runnerFinder((f) => readText(ctx.root, f));
+  const entries = []; const runners = runnersBoth(runnerFinder((f) => readText(ctx.root, f)), b.commit ? runnerFinder((f) => ctx.git.fileAt(b.commit, `./${f}`)) : null);
   for (const f of changed) {
     const cls = classifyMigration(f, extra); if (!cls) continue;
     const exists = fs.existsSync(path.join(ctx.root, f)); const now = exists ? readText(ctx.root, f) : null;
@@ -431,8 +560,10 @@ export function changedMigrations(ctx, base, head) {
   const extra = ctx.config?.migrations?.paths ?? []; const list = ctx.git.changedBetween(base, head).filter((f) => classifyMigration(f, extra));
   if (!list.length) return [];
   const tree = ctx.git.zlist(['ls-tree', '-r', '-z', '--name-only', head]).map(toPosix); const inTree = new Set(tree);
-  // The project files are read as they are in the delivered commit, like the migrations themselves.
-  const runners = runnerFinder((f) => (inTree.has(f) ? ctx.git.fileAt(head, f) : null));
+  // The project files are read as they are in the delivered commit, like the migrations themselves, and a runner counts
+  // only when the base used it too.
+  const before = new Set(ctx.git.zlist(['ls-tree', '-r', '-z', '--name-only', base]).map(toPosix));
+  const runners = runnersBoth(runnerFinder((f) => (inTree.has(f) ? ctx.git.fileAt(head, f) : null)), runnerFinder((f) => (before.has(f) ? ctx.git.fileAt(base, f) : null)));
   return list.map((f) => entryOf(f, classifyMigration(f, extra), { now: ctx.git.fileAt(head, f), before: ctx.git.fileAt(base, f) }, tree, runners(f))).filter(Boolean);
 }
 
