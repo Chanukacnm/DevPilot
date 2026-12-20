@@ -34,14 +34,14 @@ devpilot knowledge refresh    derive again what changed, and record a new versio
 
 Counts are only taken from the code or from reports a tool wrote. Nothing is estimated.
 
-When the project is set up, DevPilot records the same classification with what it detected, and the planning stages (discovery, stack, architecture, data model and plan) get a "What DevPilot found in the project" section in their packet. The packet says that the code wins where the two differ.
+When the project is set up, DevPilot records the same classification with what it detected, and the planning stages (discovery, stack, architecture, data model, database, domain model, API design, deployment and plan) get a "What DevPilot found in the project" section in their packet. The packet says that the code wins where the two differ.
 
 ### Kept current automatically
 
 The model is refreshed without being asked:
 
 - **At session start**, from the hook, with a budget of one second. A start after a compaction does not refresh.
-- **Before a planning stage** (discovery, stack, architecture, data model, plan), when an agent can be started.
+- **Before a planning stage** (discovery, stack, architecture, data model, database, domain model, API design, deployment and plan), when an agent can be started.
 
 Only what is stale is derived again. Checking the recorded evidence comes first, and it always finishes. What the check found is kept: the size and time of each file it hashed, and for a file whose content changed its new hash in `.devpilot/knowledge/seen.json` (the facts themselves stay stale until they are derived again). So when the check alone used the whole budget, the next refresh checks quickly and goes on to derive. After the check, each part of the model gets its share of the time; a part that would run past the budget is left for the next refresh, and its earlier facts stay recorded and are shown as stale, never as current. Listing the project's files waits for the next refresh too when the time is up. Unless the check saved progress, the first part with work always finishes. Either way every refresh makes progress. When another refresh is already running, this one is skipped instead of waiting. An automatic refresh never fails the session or the stage: an error is recorded and the work goes on.
 

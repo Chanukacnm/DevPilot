@@ -9,7 +9,7 @@ The VS Code sidebar and the dashboard showed the overview and the design only. S
 - The status service (`src/dashboard/server.mjs`) answers a new read-only `GET /api/views`, built by `src/dashboard/views.mjs`: `typedOnly` (the approval kinds that only a typed answer gives), `security`, `team` (null when team coordination is off), `policies`, `audit`, `graph` (the summary of the cached graph, without its nodes and edges) and `tests` (the latest result of each check). Each part is bounded, clipped and redacted, and a part that fails is `{ error }` without failing the others.
 - `GET /artifact/<id>/<version>/<file>.mmd?view=svg` answers the drawing of that hash-checked file by the built-in renderer (`src/lib/diagram.mjs`) as `image/svg+xml`, or `text/plain` with the reason and the source when it cannot be drawn. It carries the same sandbox policy as every artifact. Without the query, and for any other file, nothing changes.
 - `/api/design` adds, for each version, `changes` (files and JSON IDs added, removed or changed since the version before; null for the first) and, for each artifact, `review` (the latest round of its gate's design review). Neither holds file contents or hashes.
-- The extension reads `/api/views` on each overview and shows eight new views. Its one new command, `devpilot.showImpact`, asks for an ID or path and runs the existing read-only `devpilot impact`.
+- The extension reads `/api/views` on each overview and shows eight new views. Its one new command, `devpilot.showImpact`, asks for an ID or path and runs `devpilot impact`. It changes no code or plan; for a requirement ID it records the impact assessment in the journal, and it may refresh the project knowledge first.
 
 ## Consequences
 
