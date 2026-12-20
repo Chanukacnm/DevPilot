@@ -12,6 +12,9 @@ import { makeProject, start, task } from './helpers.mjs';
 import { overview } from '../src/lib/report.mjs';
 import { startDashboard } from '../src/dashboard/server.mjs';
 import { TYPED_ONLY } from '../src/lib/approvals.mjs';
+import { testsView } from '../src/dashboard/views.mjs';
+import { createContext } from '../src/lib/context.mjs';
+import { runChecks, selectChecks } from '../src/lib/testing.mjs';
 
 const require = createRequire(import.meta.url);
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -29,13 +32,15 @@ const ids = (nodes) => flat(nodes).map((n) => n.id);
 
 const VIEWS = {
   typedOnly: Object.keys(TYPED_ONLY),
-  security: { counts: { open: 1, accepted: 1, fixed: 2 }, limit: 'medium', scans: [{ kind: 'dependencies', at: '2026-12-01T10:00:00.000Z', complete: true, findings: 1 }, { kind: 'licences', at: null }, { kind: 'secrets', at: '2026-12-01T10:00:00.000Z', complete: false, findings: 0, summary: '1 file not read' }],
+  security: { counts: { open: 1, review: 0, accepted: 1, fixed: 2 }, limit: 'medium', blocking: 1, requiredScans: [], scans: [{ kind: 'dependencies', at: '2026-12-01T10:00:00.000Z', complete: true, findings: 1 }, { kind: 'licences', at: null }, { kind: 'secrets', at: '2026-12-01T10:00:00.000Z', complete: false, findings: 0, summary: '1 file not read' }],
     findings: [{ id: 'SEC-1', kind: 'secrets', severity: 'critical', title: 'Key in config', status: 'open', above: true, remediation: 'Rotate it' }, { id: 'SEC-2', kind: 'dependencies', severity: 'high', title: 'Old package', status: 'accepted', above: false, until: '2027-01-31T00:00:00.000Z', approval: 'A-9' }] },
   team: { synced: '2026-12-01T10:00:00.000Z', developer: 'ana', members: [{ developer: 'ana', workers: 2, items: ['T1'], active: true }, { developer: 'ben', workers: 0, items: [], active: false }], conflicts: ['T3'], handedToMe: ['T4'], error: null },
   policies: { any: true, organization: { file: 'org.json', revision: 'r7', readable: true }, project: null, settings: { maxAllowedSeverity: 'high', allowRiskAcceptance: true, maxAcceptanceDays: 30, scans: ['secrets'] }, violations: [{ code: 'WEAKER_THAN_RECORDED', field: 'security.maxAllowedSeverity', message: 'It was medium and is now high' }], recorded: { at: '2026-12-01T09:00:00.000Z', approval: null, current: false } },
   audit: { ok: true, entries: 40, hashed: 40, head: '0123456789abcdef', breaks: 0, torn: false },
   graph: { builtAt: 'x', summary: { nodes: { task: 3, screen: 2 }, edges: { builds: 4 } }, incomplete: ['No knowledge yet'], truncated: false, conflicts: [{ tasks: ['T1', 'T2'], shared: 'entity:E-1' }], recheck: [{ gate: 'design', approvals: ['A-2'], tasks: [{ id: 'T1', reason: 'screen:S-1 <- task:T1' }], artifacts: [] }], knowledge: { version: 2, facts: 12, stale: 1, outdated: [], missing: false, damaged: null } },
-  tests: [{ unit: 'unit:tests', state: 'FAILED', item: 'T1', at: '2026-12-01T10:00:00.000Z', counts: { passed: 3, failed: 1 }, flaky: true, failureClass: 'timeout' }, { unit: 'unit:lint', state: 'PASSED', item: null, at: null, counts: null }],
+  // Shaped exactly as testsView gives the engine's records; the test 'the latest results fixture has the shape...' checks it.
+  tests: [{ unit: 'unit:tests', state: 'FAILED', item: 'T1', at: '2026-12-01T10:00:00.000Z', counts: { passed: 3, failed: 1 }, flaky: false, outcome: 'failed-after-retry', failureClass: 'runtime-limit', failureReason: 'stopped after its time limit', attempts: 2, elapsedMs: 61_500 },
+    { unit: 'unit:lint', state: 'PASSED', item: null, at: null, counts: null, flaky: false, outcome: 'passed', failureClass: null, failureReason: null, attempts: null, elapsedMs: 800 }],
 };
 const OVERVIEW = {
   approvals: [{ id: 'A-1', title: 'Approve the scope', kind: 'scope', details: ['3 tasks'] }, { id: 'A-2', title: 'Use PostgreSQL?', kind: 'decision', details: [] }],
@@ -67,11 +72,11 @@ test('each section shows the engine\'s data: approvals marked typed-only, plan b
   assert.deepEqual(model.TYPED_KINDS, Object.keys(TYPED_ONLY)); assert.match(flat(model.approvalNodes(OVERVIEW, null, { typedOnly: ['decision'] })).find((n) => n.id === 'approvals/A-2').description, /typed answer only/);
   const plan = flat(model.planNodes(OVERVIEW)); assert.equal(plan.find((n) => n.id === 'plan/ws/api').description, '1 of 2 done'); assert.ok(plan.some((n) => n.id === 'plan/ws/default')); assert.equal(plan.find((n) => n.id === 'plan/stage/plan').description, 'running');
   assert.deepEqual(plan.find((n) => n.id === 'plan/task/T2').command, { id: 'devpilot.showDetails', args: ['T2'] }); assert.deepEqual(plan.filter((n) => n.id.startsWith('plan/phase/')).map((n) => n.description), ['1 of 3 (33 %)']);
-  const tst = flat(model.testingNodes(OVERVIEW, null, VIEWS)); assert.equal(tst.find((n) => n.id === 'testing/unit/unit:tests').description, 'failed · 3 passed, 1 failed · flaky · timeout failure');
+  const tst = flat(model.testingNodes(OVERVIEW, null, VIEWS)); assert.equal(tst.find((n) => n.id === 'testing/unit/unit:tests').description, 'failed · 3 passed, 1 failed · runtime limit failure · 2 attempts · 62 s'); assert.equal(tst.find((n) => n.id === 'testing/unit/unit:lint').description, 'passed · 0.8 s');
   assert.equal(tst.find((n) => n.id === 'testing/ci/CI-1').description, 'infrastructure · open'); assert.ok(tst.some((n) => n.label === 're-test of T2')); assert.equal(tst.find((n) => n.id === 'testing/summary').label, '5 checks run · 2 reused · 1 not needed');
   const g = flat(model.graphNodes(OVERVIEW, null, VIEWS)); assert.equal(g.find((n) => n.id === 'graph/nodes/task').description, '3'); assert.equal(g.find((n) => n.id === 'impact/conflict/0').label, 'T1 and T2');
   assert.deepEqual(g.find((n) => n.id === 'impact/recheck/0/T1').command, { id: 'devpilot.showDetails', args: ['T1'] }); assert.match(g.find((n) => n.id === 'graph/knowledge').label, /version 2: 12 facts/); assert.deepEqual(g.find((n) => n.id === 'impact/ask').command, { id: 'devpilot.showImpact', args: [] });
-  const s = flat(model.securityNodes(OVERVIEW, null, VIEWS)); assert.equal(s.find((n) => n.id === 'security/counts').label, '1 open · 1 accepted · 2 fixed'); assert.match(s.find((n) => n.id === 'security/finding/SEC-1').description, /critical · open · above the policy limit/);
+  const s = flat(model.securityNodes(OVERVIEW, null, VIEWS)); assert.equal(s.find((n) => n.id === 'security/counts').label, '1 open · 0 waiting for a re-review · 1 accepted · 2 fixed'); assert.equal(s.find((n) => n.id === 'security/counts').icon, 'shield'); assert.match(s.find((n) => n.id === 'security/finding/SEC-1').description, /critical · open · above the policy limit/);
   assert.match(s.find((n) => n.id === 'security/finding/SEC-2').description, /accepted until 2027-01-31/); assert.match(s.find((n) => n.id === 'security/finding/SEC-1').tooltip, /only by your typed answer/); assert.equal(s.find((n) => n.id === 'security/scan/licences').description, 'never run');
   const team = flat(model.teamNodes(OVERVIEW, null, VIEWS)); assert.equal(team.find((n) => n.id === 'team/me').label, 'You: ana'); assert.equal(team.find((n) => n.id === 'team/member/ben').description, 'not active'); assert.ok(team.some((n) => n.id === 'team/conflicts'));
   const p = flat(model.policyNodes(OVERVIEW, null, VIEWS)); assert.equal(p.find((n) => n.id === 'policy/org').label, 'Organization policy: org.json'); assert.equal(p.find((n) => n.id === 'policy/gate').label, 'Security gate: above high holds delivery'); assert.equal(p.find((n) => n.id === 'policy/recorded').description, 'differs from the policy now'); assert.equal(p.filter((n) => n.id.startsWith('policy/violation/')).length, 1);
@@ -112,10 +117,10 @@ test('the package declares each new view, the team view only when team coordinat
   for (const [fn, id] of Object.entries(SECTIONS)) assert.ok(source.includes(`'${id}': model.${fn}`), `${id} is drawn by ${fn}`);
   assert.match(source, /this\.build\(c\.overview, c\.design, c\.views\)/);
   const impact = source.slice(source.indexOf("async 'devpilot.showImpact'"), source.indexOf("async 'devpilot.showDetails'"));
-  assert.match(impact, /showInputBox/); assert.match(impact, /cliToOutput\(\['impact', what\.trim\(\)\]/); assert.doesNotMatch(impact, /approve|reject|createTerminal|inClaude|writeText/);
-  const re = new RegExp(/const IMPACT_RE = (\/.*\/);/.exec(source)[1].slice(1, -1));
-  for (const ok of ['FR-1', 'API-2', 'src/app.js', 'T1.2']) assert.ok(re.test(ok), ok);
-  for (const bad of ['-x', '--json', '../secret', 'a/../b', '/etc/passwd', 'a b', 'C:\\x', '', 'x'.repeat(201), 'a;rm', '$(x)']) assert.ok(!re.test(bad), bad);
+  assert.match(impact, /showInputBox/); assert.doesNotMatch(impact, /approve|reject|createTerminal|inClaude|writeText/);
+  assert.match(impact, /cliToOutput\(\['impact', target\]/);
+  for (const ok of ['FR-1', 'API-2', 'src/app.js', 'T1.2', 'src\\app.js']) assert.ok(model.impactTarget(ok), ok);
+  for (const bad of ['-x', '--json', '../secret', 'a/../b', '/etc/passwd', 'a b', 'C:\\x', '', 'x'.repeat(201), 'a;rm', '$(x)']) assert.equal(model.impactTarget(bad), null, bad);
 });
 
 test('the connection reads /api/views from the real status service, and the sections draw from it', async (t) => {
@@ -129,4 +134,14 @@ test('the connection reads /api/views from the real status service, and the sect
   assert.equal(flat(model.teamNodes(c.overview, c.design, c.views))[0].id, 'team/off'); assert.ok(flat(model.policyNodes(c.overview, c.design, c.views)).some((n) => n.label === 'No organization policy'));
   assert.equal(flat(model.planNodes(c.overview)).find((n) => n.id === 'plan/task/T1').label, 'T1 Add T1'); assert.equal(overview(ctx).tasks.length, 1);
   dash.close(); assert.ok(await until(() => c.state === 'disconnected')); assert.equal(c.views, null, 'a closed service leaves no old views on show');
+});
+
+test('the latest results fixture has the shape testsView gives the records the engine writes', async (t) => {
+  const { root } = makeProject(t, { files: { 'check.mjs': "process.exit(process.argv[2] === 'pass' ? 0 : 1);\n" } });
+  const raw = JSON.parse(fs.readFileSync(path.join(root, '.devpilot', 'config.json'), 'utf8'));
+  raw.tests = { units: [{ id: 'unit:lint', command: ['node', 'check.mjs', 'pass'] }] }; fs.writeFileSync(path.join(root, '.devpilot', 'config.json'), JSON.stringify(raw));
+  const ctx = createContext(root, { session: 'session-1' }); await runChecks(ctx, { dir: root, selection: selectChecks(ctx, { dir: root, changed: [], named: ['unit:lint'] }) });
+  const real = testsView(ctx.state); assert.equal(real.length, 1);
+  for (const x of VIEWS.tests) assert.deepEqual(Object.keys(x).sort(), Object.keys(real[0]).sort(), x.unit);
+  assert.equal(flat(model.testingNodes(OVERVIEW, null, { tests: real })).find((n) => n.id === 'testing/unit/unit:lint').icon, 'pass');
 });

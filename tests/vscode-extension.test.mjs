@@ -218,9 +218,10 @@ test('the Design Studio tree is built from the status service\'s real design ans
   await c.connect(); assert.ok(await until(() => c.design && Object.keys(c.design.docs).length === 4), 'the design and its four named files arrive');
   assert.deepEqual(Object.keys(c.design.docs).sort(), ['api/1/api/openapi.json', 'data/1/models.json', 'ui-design/1/components.json', 'ui-design/1/screens.json']);
   const nodes = model.designNodes(c.overview, c.design); const all = flat(nodes); const by = (id) => all.find((n) => n.id === id);
-  assert.deepEqual(nodes.map((n) => n.id), ['design/coverage', 'design/requirements', 'design/ui', 'design/system', 'design/architecture', 'design/data', 'design/api']);
-  assert.deepEqual(nodes.slice(1).map((n) => n.label), ['Requirements (PRD)', 'UI/UX Designs', 'Design System', 'Architecture', 'Data Model', 'API']);
-  for (const n of nodes.slice(1)) { assert.equal(n.description, 'v1 · draft'); assert.equal(n.contextValue, 'artifact'); }
+  assert.deepEqual(nodes.map((n) => n.id), ['design/coverage', 'design/requirements', 'design/ui', 'design/system', 'design/architecture', 'design/data', 'design/api', 'design/deployment']);
+  assert.deepEqual(nodes.slice(1).map((n) => n.label), ['Requirements (PRD)', 'UI/UX Designs', 'Design System', 'Architecture', 'Data Model', 'API', 'Deployment']);
+  for (const n of nodes.slice(1, -1)) { assert.equal(n.description, 'v1 · draft'); assert.equal(n.contextValue, 'artifact'); }
+  assert.equal(by('design/deployment').description, 'not designed yet', 'no deployment design stored in this project');
   assert.match(by('design/coverage').label, /2 of 2 screens planned, 0 verified/);
   const s1 = by('design/screen/S-1'); assert.equal(s1.label, 'S-1 My requests'); assert.match(s1.description, /^FR-1 · T1 /); assert.match(s1.tooltip, /Route \/leave/); assert.match(s1.tooltip, /No visual test yet/);
   assert.deepEqual(s1.command, { id: 'devpilot.openArtifact', args: ['ui-design', 1, 'prototype/index.html', 'S-1'] });

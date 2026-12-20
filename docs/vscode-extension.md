@@ -72,17 +72,17 @@ The status bar item on the left shows the state of the project, for example `Dev
 | Overview | Project and run state, verified tasks of the approved scope, active, ready, waiting and blocked tasks, workers in use, verified commits, release readiness, the coordinating session and what the work waits for |
 | Needs You | Approvals and decisions waiting for you, and open blockers with the recommended way out |
 | Agents, Tasks and Tests | Running agents, every task with its state, review cycles with open and fixed findings, and test figures |
-| Approvals (collapsed) | Approvals waiting for your answer, each with its kind. Scope, designs, deployments, weaker policies and accepted security risks are marked **typed answer only**: only an answer you type in Claude Code counts for them. Clicking copies the text |
+| Approvals (collapsed) | Approvals waiting for your answer, each with its kind. The scope, designs, deployments, weaker policies, accepted security risks, destructive migrations and migration runs outside development, breaking API changes and extensions are marked **typed answer only**: only an answer you type in Claude Code counts for them. The list comes from the status service; its help text names the kinds it gives. Clicking copies the text |
 | Implementation Plan (collapsed) | The planning stages with their state, the tasks grouped by workstream, and progress by phase |
-| Testing (collapsed) | Checks run, reused and not needed, failing checks, regression checks still pending, the latest result of each check (with a flaky mark or a failure class where the result has one), and CI failures with their class |
+| Testing (collapsed) | Checks run, reused and not needed, failing checks, regression checks still pending, the latest result of each check as the engine recorded it (its failure class, a flaky mark, "passed on a retry" instead of a plain pass, the number of attempts when it was retried, and the time all attempts took), and CI failures with their class |
 | Dependency Graph and Impact (collapsed) | The graph's elements and links in numbers, whether it is incomplete, the knowledge version, the tasks to re-check after a design revision, and unfinished tasks that build the same element. **Show the impact of an ID or file…** asks for one and runs `devpilot impact` into the DevPilot output |
-| Security Findings (collapsed) | Open, accepted and fixed findings, each open or accepted finding with its severity and remedy, and the last run of each scan |
+| Security Findings (collapsed) | Open findings, findings waiting for a re-review, accepted and fixed ones, and how many hold delivery: a finding the scan no longer reports still holds delivery until its fix has been re-reviewed. Each finding that is not fixed with its severity and remedy, the required scans that are missing or incomplete, and the last run of each scan. The pass icon only shows when no finding holds delivery |
 | Team (collapsed; only when team coordination is on) | Who is on the team branch, their workers and tasks, and when it was last synchronized |
-| Policies (collapsed) | The organization and project policy files, the security gate they set, their violations, and whether the journal recorded the policy that applies now |
+| Policies (collapsed) | The organization and project policy files, the security gate they set, the violations that hold delivery as `devpilot policy check` counts them (including architecture boundaries, fixture names, branch and commit names, and a policy weaker than the recorded one), and whether the journal recorded the policy that applies now. The project files are checked again when they change; a check that takes long runs at most every 30 seconds |
 | Deployment Readiness (collapsed) | The readiness state reached and each state's recorded evidence. Nothing here deploys |
 | Queue and Pull Requests (collapsed) | Pull requests with review and checks, and the tasks queued for the next one |
 | Skills and Agents (collapsed) | Skills, agents and scripts that DevPilot generated for the project |
-| Design Studio (collapsed; only in projects that design first) | Requirements, screens, design system, architecture, data model and API with versions, change summaries, review findings and approvals. See [Design Studio](#design-studio) |
+| Design Studio (collapsed; only in projects that design first) | Requirements, screens, design system, architecture, data model, API and deployment design with versions, change summaries, review findings and approvals. See [Design Studio](#design-studio) |
 
 > **Experimental.** The views from Approvals to Deployment Readiness, the change summaries and the drawn diagrams are covered by Node tests of their data and their safety only. They have not been seen in a real VS Code window yet: the window tests in `extensions/vscode/itest` include a first check of the Approvals and Security Findings views, and have not been run.
 
@@ -111,7 +111,7 @@ All are in the Command Palette under **DevPilot:**. The ones that start work ope
 | Check Setup | Finds Claude Code and the plugin and runs `devpilot doctor`. The result is in the **DevPilot** output |
 | Install Claude Code Plugin | Installs the plugin from a folder you choose, in a terminal, after you confirm |
 | Open Design Preview | Opens a stored design artifact in a preview panel. Without arguments it asks which one |
-| Show the Impact of an ID or File | Asks for one ID (such as `FR-1`, `S-2` or `T3`) or a project path, then runs the plugin's `devpilot impact` and shows the answer in the DevPilot output. It may refresh the project knowledge; it changes no plan, task or approval. Input that could be read as an option is refused |
+| Show the Impact of an ID or File | Asks for one ID (such as `FR-1`, `S-2` or `T3`) or a project path, then runs the plugin's `devpilot impact` and shows the answer in the DevPilot output. A Windows path such as `src\app.js` is read as `src/app.js`. The command may refresh the project knowledge, and for a requirement ID it records the assessment in the journal; it changes no plan, task or approval. Input that could be read as an option, an absolute path and `..` are refused |
 
 Clicking a task, blocker or queued item shows its details. Clicking a pull request opens it, for https links only. Clicking an approval copies its text.
 
@@ -127,8 +127,11 @@ In a project that designs first ([design first](design-studio.md)), the **Design
 | Architecture | `ARCHITECTURE.md`, `TECH_STACK.md`, the diagrams and each ADR. A Mermaid diagram (`.mmd`) opens drawn; see below |
 | Data Model | Entities E-n and DTOs D-n with their tasks, the ER diagram and `DATABASE_DESIGN.md` |
 | API | Endpoints API-n with method and path, `openapi.json` and `API_CONTRACTS.md` |
+| Deployment | `deployment/DEPLOYMENT.md` and `deployment/deployment.json` |
 
-Each of Requirements, UI/UX Designs, Architecture, Data Model and API also has:
+A version built on an older version of an artifact it depends on is marked **stale**, for example `v1 · approved · stale`, and its tooltip says which, for example `Built on an older requirements: v2 is newer`.
+
+Each of Requirements, UI/UX Designs, Architecture, Data Model, API and Deployment also has:
 
 - **Versions**: every stored version, newest first, with its status. Its tooltip is the change summary since the version before, for example `Since v1: files added screens.json; changed prototype/index.html. IDs added S-3; removed S-2.`, and the summary the engine stored with it. The IDs are those defined in the version's JSON files (screens, components, entities, DTOs and OpenAPI operations); an ID whose definition changed counts as changed. A version whose files are no longer as recorded is not compared, and says so.
 - **The design review**: the review stage of its gate (requirements, UI/UX design or architecture review), how many rounds it took, and the findings of its latest round with what was expected, what was found and the correction. Remarks the review let pass for the next stage are in its tooltip.

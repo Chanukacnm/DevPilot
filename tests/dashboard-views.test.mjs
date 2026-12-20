@@ -6,6 +6,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { makeProject, start, task, write } from './helpers.mjs';
+import { createContext } from '../src/lib/context.mjs';
+import { runChecks, selectChecks } from '../src/lib/testing.mjs';
 import { snapshotArtifact } from '../src/lib/artifacts.mjs';
 import { ARTIFACT_CSP, startDashboard } from '../src/dashboard/server.mjs';
 import { extraViews, graphSummary, policyView, securityView, teamView, testsView } from '../src/dashboard/views.mjs';
@@ -25,7 +27,7 @@ test('/api/views is empty-safe: a project without findings, team, policies or re
   const { ctx } = makeProject(t); start(ctx, [task('T1')]); const dash = await startDashboard(ctx, { port: 0 }); t.after(() => dash.close());
   const before = journalSize(ctx); const r = await raw(dash.port, '/api/views'); assert.equal(r.status, 200); assert.match(r.headers['content-type'], /^application\/json/); assert.match(r.headers['content-security-policy'], /frame-ancestors 'none'/);
   const v = JSON.parse(r.body);
-  assert.deepEqual(v.typedOnly, Object.keys(TYPED_ONLY)); assert.deepEqual(v.security.counts, { open: 0, accepted: 0, fixed: 0 }); assert.deepEqual(v.security.findings, []); assert.deepEqual(v.security.scans.map((x) => [x.kind, x.at]), SCAN_KINDS.map((k) => [k, null]), 'every scan kind the security module knows, none run yet');
+  assert.deepEqual(v.typedOnly, Object.keys(TYPED_ONLY)); assert.deepEqual(v.security.counts, { open: 0, review: 0, accepted: 0, fixed: 0 }); assert.equal(v.security.blocking, 0); assert.deepEqual(v.security.findings, []); assert.deepEqual(v.security.scans.map((x) => [x.kind, x.at]), SCAN_KINDS.map((k) => [k, null]), 'every scan kind the security module knows, none run yet');
   assert.equal(v.team, null, 'team coordination is off'); assert.equal(v.policies.any, false); assert.equal(v.policies.organization, null); assert.deepEqual(v.policies.violations, []); assert.equal(v.policies.settings.maxAllowedSeverity, 'medium');
   assert.equal(v.audit.ok, true); assert.ok(v.audit.entries > 0); assert.match(v.audit.head, /^[0-9a-f]{16}$/); assert.deepEqual(v.tests, []);
   assert.ok(v.graph === null || typeof v.graph.summary === 'object'); assert.ok(!('nodes' in (v.graph ?? {})), 'the graph comes without its nodes and edges');
@@ -36,24 +38,35 @@ test('/api/views is empty-safe: a project without findings, team, policies or re
   const { key } = JSON.parse(fs.readFileSync(path.join(ctx.root, '.devpilot', 'dashboard.json'), 'utf8')); assert.ok(!r.body.toString().includes(key), 'never the key');
 });
 
+// Two checks the engine runs and records itself: one fails on a missing service after a retry, one passes.
+const CHECK = "const ok = process.argv[2] === 'pass'; if (ok) console.log('ok'); else console.error('Error: connect ECONNREFUSED 127.0.0.1:5432'); process.exit(ok ? 0 : 1);\n";
+async function recordedChecks(root) {
+  const raw = JSON.parse(fs.readFileSync(path.join(root, '.devpilot', 'config.json'), 'utf8'));
+  raw.tests = { units: [{ id: 'unit:tests', command: ['node', 'check.mjs', 'fail'] }, { id: 'unit:lint', command: ['node', 'check.mjs', 'pass'] }] }; raw.reliability = { ...(raw.reliability ?? {}), retryDelaySeconds: 0 };
+  fs.writeFileSync(path.join(root, '.devpilot', 'config.json'), JSON.stringify(raw));
+  const ctx = createContext(root, { session: 'session-1' });
+  for (const unit of ['unit:tests', 'unit:lint']) await runChecks(ctx, { dir: root, selection: selectChecks(ctx, { dir: root, changed: [], named: [unit] }) });
+  return ctx;
+}
+
 test('/api/views shows recorded findings, scans, results and the recorded policy, clipped and without secrets', async (t) => {
-  const { ctx } = makeProject(t); start(ctx, [task('T1')]);
+  const made = makeProject(t, { files: { 'check.mjs': CHECK } }); start(made.ctx, [task('T1')]); const ctx = await recordedChecks(made.root);
   ctx.store.transact((d) => {
     d.security['SEC-aaaaaaaaaaaa'] = { id: 'SEC-aaaaaaaaaaaa', kind: 'secrets', severity: 'critical', title: `Key in config ${'x'.repeat(400)}`, status: 'open', remediation: 'Remove it and rotate', evidence: 'src/a.js:3' };
     d.security['SEC-bbbbbbbbbbbb'] = { id: 'SEC-bbbbbbbbbbbb', kind: 'dependencies', severity: 'low', title: 'Old package', status: 'open', remediation: 'Update it' };
-    d.security['SEC-cccccccccccc'] = { id: 'SEC-cccccccccccc', kind: 'dependencies', severity: 'high', title: 'Known flaw', status: 'accepted', acceptance: { until: '2027-01-31T00:00:00.000Z', approval: 'A-9', reason: 'no fix yet' } };
+    d.security['SEC-cccccccccccc'] = { id: 'SEC-cccccccccccc', kind: 'dependencies', severity: 'high', title: 'Known flaw', status: 'accepted', acceptance: { at: new Date(ctx.now()).toISOString(), until: new Date(ctx.now() + 30 * 86_400_000).toISOString(), days: 30, severity: 'high', approval: 'A-9', reason: 'no fix yet' } };
     d.security['SEC-dddddddddddd'] = { id: 'SEC-dddddddddddd', kind: 'licences', severity: 'medium', title: 'Fixed one', status: 'fixed' };
     d.meta.securityScans = { secrets: { kind: 'secrets', at: '2026-12-01T10:00:00.000Z', complete: false, summary: '3 file(s) read, 1 larger than 1 MB not read', findings: 1 } };
-    d.evidence['E-90'] = { id: 'E-90', n: 90, unit: 'unit:tests', item: 'T1', status: 'FAILED', state: 'FAILED', counts: { passed: 3, failed: 1 }, flaky: true, failureClass: 'timeout', endedAt: '2026-12-01T10:00:00.000Z' };
-    d.evidence['E-91'] = { id: 'E-91', n: 91, unit: 'unit:lint', item: null, status: 'PASSED', state: 'PASSED', endedAt: '2026-12-01T10:01:00.000Z' };
     d.meta.policy = { hash: 'not-the-current-one', at: '2026-12-01T09:00:00.000Z', approval: 'A-3', effective: {} };
   });
   const dash = await startDashboard(ctx, { port: 0 }); t.after(() => dash.close());
   const v = JSON.parse((await raw(dash.port, '/api/views')).body);
-  assert.deepEqual(v.security.counts, { open: 2, accepted: 1, fixed: 1 }); assert.deepEqual(v.security.findings.map((f) => [f.id, f.status, f.above]), [['SEC-aaaaaaaaaaaa', 'open', true], ['SEC-cccccccccccc', 'accepted', false], ['SEC-bbbbbbbbbbbb', 'open', false]]);
-  assert.ok(v.security.findings[0].title.length <= 200); assert.equal(v.security.findings[1].until, '2027-01-31T00:00:00.000Z'); assert.equal(v.security.findings[1].approval, 'A-9');
+  assert.deepEqual(v.security.counts, { open: 2, review: 0, accepted: 1, fixed: 1 }); assert.equal(v.security.blocking, 1, 'the critical one; the accepted risk is still valid'); assert.deepEqual(v.security.findings.map((f) => [f.id, f.status, f.above]), [['SEC-aaaaaaaaaaaa', 'open', true], ['SEC-cccccccccccc', 'accepted', false], ['SEC-bbbbbbbbbbbb', 'open', false]]);
+  assert.ok(v.security.findings[0].title.length <= 200); assert.match(v.security.findings[1].until, /^\d{4}-\d\d-\d\dT/); assert.equal(v.security.findings[1].approval, 'A-9');
   assert.deepEqual(v.security.scans.find((x) => x.kind === 'secrets'), { kind: 'secrets', at: '2026-12-01T10:00:00.000Z', complete: false, findings: 1, summary: '3 file(s) read, 1 larger than 1 MB not read' });
-  assert.deepEqual(v.tests.map((e) => [e.unit, e.state, e.flaky, e.failureClass]), [['unit:lint', 'PASSED', undefined, undefined], ['unit:tests', 'FAILED', true, 'timeout']]);
+  // The results as the engine recorded them: its failure class and its attempts, read from its own fields.
+  assert.deepEqual(v.tests.map((e) => [e.unit, e.state, e.flaky, e.failureClass, e.outcome, e.attempts]), [['unit:lint', 'PASSED', false, null, 'passed', null], ['unit:tests', 'FAILED', false, 'external-service', 'failed-after-retry', 2]]);
+  for (const e of v.tests) assert.ok(Number.isInteger(e.elapsedMs), e.unit);
   assert.deepEqual(v.policies.recorded, { at: '2026-12-01T09:00:00.000Z', approval: 'A-3', current: false });
 });
 
@@ -62,13 +75,13 @@ test('each part of the views stands alone: the team only when it is on, and a br
   const on = teamView({ team: { enabled: true, developer: 'ana' } }, { meta: { team: { at: '2026-12-01T10:00:00.000Z', members: [{ developer: 'ana', workers: 2, items: ['T1'], active: true }, { developer: 'ben', workers: '3', items: 'T2', active: 0 }], conflicts: ['T3'], handedToMe: ['T4'], error: null } } });
   assert.deepEqual(on.members, [{ developer: 'ana', workers: 2, items: ['T1'], active: true }, { developer: 'ben', workers: 3, items: [], active: false }]); assert.deepEqual(on.conflicts, ['T3']); assert.equal(on.synced, '2026-12-01T10:00:00.000Z');
   assert.deepEqual(teamView({ team: { enabled: true, developer: 'ana' } }, { meta: {} }).members, [], 'on, but never synchronized');
-  assert.deepEqual(securityView({ meta: {} }, null).counts, { open: 0, accepted: 0, fixed: 0 }); assert.deepEqual(testsView({}), []);
+  assert.deepEqual(securityView({ meta: {} }, null).counts, { open: 0, review: 0, accepted: 0, fixed: 0 }); assert.deepEqual(testsView({}), []);
   assert.equal(graphSummary(null), null); assert.deepEqual(graphSummary({ error: 'boom' }), { error: 'boom' });
   const g = graphSummary({ builtAt: 'x', summary: { nodes: { task: 2 }, edges: {} }, incomplete: ['no knowledge'], nodes: [{ id: 'task:T1' }], edges: [{}], conflicts: [{ tasks: ['T1', 'T2'], shared: 'entity:E-1' }], recheck: { design: { gate: 'design', artifacts: [{ id: 'ui-design', from: 1, to: 2, changed: ['S-1'] }], approvals: ['A-2'], tasks: [{ id: 'T1', reason: 'screen:S-1 <- task:T1' }] } }, knowledge: { version: 3, facts: 10, stale: ['f1'], outdated: [], missing: false } });
   assert.ok(!('nodes' in g) && !('edges' in g)); assert.deepEqual(g.recheck[0].tasks.map((x) => x.id), ['T1']); assert.equal(g.knowledge.stale, 1); assert.deepEqual(g.conflicts, [{ tasks: ['T1', 'T2'], shared: 'entity:E-1' }]);
   const { ctx } = makeProject(t);
   const org = path.join(ctx.root, 'org-policy.json'); fs.writeFileSync(org, '{ not json');
-  const p = policyView(ctx.config, ctx.state, { env: { DEVPILOT_ORG_POLICY: org } }); assert.equal(p.any, true); assert.equal(p.organization.file, 'org-policy.json'); assert.equal(p.organization.readable, false); assert.ok(p.violations.some((x) => x.code === 'ORGANIZATION_POLICY_UNREADABLE'));
+  const p = policyView(ctx, ctx.state, { env: { DEVPILOT_ORG_POLICY: org } }); assert.equal(p.any, true); assert.equal(p.organization.file, 'org-policy.json'); assert.equal(p.organization.readable, false); assert.ok(p.violations.some((x) => x.code === 'ORGANIZATION_POLICY_UNREADABLE'));
   const broken = extraViews({ ...ctx, get state() { throw new Error('the state is damaged'); } });
   assert.deepEqual(broken, { error: 'the state is damaged' });
 });
@@ -139,16 +152,12 @@ test('IDs of JSON design files are found in lists and OpenAPI operations, and th
 test('the dashboard draws the new cards from /api/views only, and they hold no control', async (t) => {
   const { ctx } = makeProject(t); start(ctx, [task('T1')]); const dash = await startDashboard(ctx, { port: 0 }); t.after(() => dash.close());
   const page = (await raw(dash.port, '/')).body.toString(); const script = page.split('<script>')[1].split('</script>')[0];
-  for (const title of ['Dependency graph', 'Knowledge', 'Security findings', 'Policies', 'Team', 'Audit trail', 'Deployment readiness']) assert.ok(script.includes(`card('${title}'`), title);
-  assert.match(script, /fetch\('\/api\/views'\)/); assert.match(script, /loadViews\(\); if \(data\.design\?\.enabled\)/);
   // Read only: no form, no other method than GET, no request that is not a GET of the page's own answers, and no input.
   assert.doesNotMatch(page, /<form|<input|<textarea|method:|'POST'|"POST"|\/stop|X-DevPilot-Key|innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   for (const [, url] of script.matchAll(/fetch\(([^)]*)\)/g)) assert.match(url, /^(?:'\/api\/(?:design|views)'|k|drawn)$/, url);
-  const more = script.slice(script.indexOf('function drawMore'), script.indexOf('const live ='));
-  assert.doesNotMatch(more, /el\('button'|onclick|onchange|addEventListener/, 'the new cards hold no control');
-  assert.match(more, /if \(!v \|\| v\.error\) \{ more\.replaceChildren\(\); return; \}/, 'nothing is shown without an answer');
-  assert.match(more, /const teamCard = t \? card\('Team'/, 'the team card only when team coordination is on');
-  assert.match(more, /const showPolicies = p && \(p\.error \|\| p\.any \|\| arr\(p\.violations\)\.length \|\| p\.recorded\)/, 'the policies card only with a policy');
+  // Which cards are drawn and what they show (nothing without an answer, the team card only with team coordination, the
+  // policies card only with a policy, no control in any of them, and the views read again on every update) is tested by
+  // running the page's own drawing code: tests/review-b3-g3.test.mjs.
   // Mermaid is drawn by the server and shown through <img>; the source stays beside it as text.
   assert.match(script, /el\('img', \{ src: drawn,/); assert.match(script, /`\$\{aurl\(id, v, f\.path\)\}\?view=svg`/); assert.match(script, /Mermaid source/);
 });
