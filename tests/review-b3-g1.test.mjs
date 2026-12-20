@@ -55,24 +55,26 @@ test('C3-1: the runner is read from the project, and a file without that evidenc
   assert.ok(reason, JSON.stringify(r.gate.reasons)); assert.match(reason.text, /drops a table/); assert.match(reason.text, /nothing in the project .* shows that it uses goose/);
   assert.match(checkText(r, ctx.state), /down-part.*nothing in the project/);
   const a = authorizeMigration(ctx, { file: 'migrations/002_cleanup.sql' }); assert.ok(a.details.some((x) => /"down" marker on line 3/.test(x)), a.details.join('\n'));
-  // go.mod requiring goose: the down part is the way back.
+  // go.mod requiring goose, added in the same change: no evidence yet. Once the base has it, the down part is the way back.
   write(root, 'go.mod', 'module example.invalid/app\n\ngo 1.22\n\nrequire github.com/pressly/goose/v3 v3.20.0\n');
+  r = checkMigrations(ctx); assert.equal(r.gate.ok, false, 'evidence added with the migration does not count');
+  git(root, 'add', 'go.mod'); git(root, 'commit', '-q', '-m', 'Use goose');
   r = checkMigrations(ctx); assert.equal(r.gate.ok, true, JSON.stringify(r.gate.reasons));
   assert.equal(listMigrations(ctx).migrations.find((m) => m.file === 'migrations/002_cleanup.sql').destructive, false);
-  // A dbmate project: package.json names it, and the dbmate markers count.
+  // A dbmate project: package.json declares it as a dev dependency, and the dbmate markers count.
   const { ctx: c2, root: r2 } = makeProject(t, { files: { 'package.json': '{"name":"x","type":"module","devDependencies":{"dbmate":"^2.0.0"}}\n' } });
   write(r2, 'db/migrations/20240101_x.sql', '-- migrate:up\nSELECT 1;\n-- migrate:down\nDROP TABLE users;\n'); write(r2, 'db/migrations/20240102_y.sql', GOOSE);
   const list = Object.fromEntries(listMigrations(c2).migrations.map((m) => [m.file, m.destructive]));
   assert.deepEqual(list, { 'db/migrations/20240101_x.sql': false, 'db/migrations/20240102_y.sql': true });
 });
 
-test('C3-1: for delivery, the runner evidence is read from the delivered commit', (t) => {
+test('C3-1: for delivery, the runner evidence is read from the delivered commit and must be in its base too', (t) => {
   const { ctx, root } = makeProject(t);
   const base = git(root, 'rev-parse', 'HEAD'); write(root, 'migrations/002_cleanup.sql', GOOSE); git(root, 'add', '.'); git(root, 'commit', '-q', '-m', 'cleanup'); const head = git(root, 'rev-parse', 'HEAD');
   write(root, 'go.mod', 'module x\n\nrequire github.com/pressly/goose/v3 v3.20.0\n'); // in the working folder only, not delivered
   assert.equal(changedMigrations(ctx, base, head)[0].analysis.destructive, true);
   git(root, 'add', '.'); git(root, 'commit', '-q', '-m', 'goose'); const head2 = git(root, 'rev-parse', 'HEAD');
-  assert.equal(changedMigrations(ctx, base, head2)[0].analysis.destructive, false);
+  assert.equal(changedMigrations(ctx, base, head2)[0].analysis.destructive, true, 'goose was named within the delivered change, not in its base');
 });
 
 // ---- C3-2 / C1-1: every approval kind maps to a decision ----------------------------------------------------------------
@@ -210,10 +212,11 @@ test('C3-10/C4-4: a naming pattern that can backtrack for ever is refused before
   const ctx = { config: { delivery: { routes: [] } }, git: null };
   const t0 = Date.now(); const out = namingViolations(ctx, d, { commit: [evil] }); const ms = Date.now() - t0;
   assert.ok(ms < 500, `took ${ms} ms`);
-  assert.equal(out.length, 1); assert.equal(out[0].code, 'POLICY_PATTERN_INVALID'); assert.match(out[0].message, /repeats a group that itself repeats[\s\S]*catastrophic backtracking/);
-  for (const p of ['(a|ab)*c', '.*.*x', '((a+))+', '\\w+\\d+$', 'x'.repeat(201)]) assert.ok(unsafePattern(p), p);
-  for (const p of ['^T-\\d+: .+$', '^(feat|fix)(\\([a-z]+\\))?: .+', '^feature/[a-z0-9-]+$', '^(?<t>T-\\d+): \\S', '^[A-Z]+-\\d+:\\s*\\S+', '\\s*\\S+\\s*x']) assert.equal(unsafePattern(p), null, `${p}: two opposite classes cannot share a character`);
-  for (const p of ['\\w+\\w+\\w+x', '\\s*\\s+x']) assert.ok(unsafePattern(p), `${p}: parts that overlap are refused`);
+  assert.equal(out.length, 1); assert.equal(out[0].code, 'POLICY_PATTERN_INVALID'); assert.match(out[0].message, /repeats a group that has alternatives, or in which every part is optional or repeated[\s\S]*catastrophic backtracking/);
+  for (const p of ['(a|ab)*c', '((a+))+', '(\\d*)*x', 'x'.repeat(201)]) assert.ok(unsafePattern(p), p);
+  for (const p of ['^T-\\d+: .+$', '^(feat|fix)(\\([a-z]+\\))?: .+', '^feature/[a-z0-9-]+$', '^(?<t>T-\\d+): \\S', '^[A-Z]+-\\d+:\\s*\\S+', '\\s*\\S+\\s*x']) assert.equal(unsafePattern(p), null, p);
+  // Repeated parts in a row are not refused by the static check (re-review of C3-10/C4-4): the time limit of every match bounds them.
+  for (const p of ['\\w+\\w+\\w+x', '\\s*\\s+x', '.*.*x', '\\w+\\d+$']) { assert.equal(unsafePattern(p), null, p); const t = performance.now(); const r = namingViolations(ctx, d, { commit: [p] }); assert.ok(performance.now() - t < 1000, p); assert.ok(['COMMIT_NAME', 'POLICY_PATTERN_TIMEOUT'].includes(r[0]?.code), p); }
   { const t = performance.now(); new RegExp('^[A-Z]+-\\d+:\\s*\\S+x', 'u').test('a b '.repeat(50)); assert.ok(performance.now() - t < 100, 'an accepted pair of opposite classes stays fast'); }
   // A safe pattern still decides as before.
   assert.equal(namingViolations(ctx, d, { commit: ['^T-\\d+: .+$'] }).length, 0); assert.equal(namingViolations(ctx, d, { commit: ['^X-'] })[0].code, 'COMMIT_NAME');
