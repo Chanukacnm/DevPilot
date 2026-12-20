@@ -15,6 +15,10 @@ devpilot contract features              the states of each full-stack feature
 
 Exit codes: **1** when any part found drift (an undefined call, a model problem, an unapproved breaking change, a feature layer without a task), otherwise **3** when a part that applies was not checked, otherwise **0**. Drift wins over "not checked". `devpilot contract routes` behaves as `devpilot contract` did before. Add `--json` for the full result.
 
+**Without an approved API contract** (`api/openapi.json` of an approved API version), the parts that compare with it are **not checked**, and the command exits **3**, whichever of them was asked for: `devpilot contract`, `contract routes`, `contract calls`, and `contract breaking --against <file>` (the file is then not read). Not checked is never a pass, so a project without an API contract does not get 0 from these. The parts that need something else do not apply when it is missing, and then do not change the exit code: `models` without an approved `models.json`, `calls` when the contract has no operations or no call has a literal path, `breaking` without `--against` when fewer than two versions were approved.
+
+`--against` needs a file that exists; without a value, or with a file that does not exist, the command prints its syntax and exits 2.
+
 ## The data model against the schema and the types
 
 Each entity and DTO of `models.json` is looked for by name (`LeaveRequest` matches `leave_requests`, `LeaveRequests` and `leaveRequest`), and each of its fields by name (`startDate` matches `start_date`; a field with `references` also matches `ownerId` or a relation field `owner`).
@@ -32,7 +36,7 @@ Reported:
 - **optional mismatch** (low): a required field that the database allows to be empty;
 - **duplicate** or **conflicting** definitions: one model defined more than once in the same kind of declaration, the same or with different fields. A TypeScript type and a Python model of one DTO are the two sides of the API and are not a duplicate.
 
-Without an approved `models.json` the check does not apply. Without a database schema in a form it reads, the database is **not checked** and the command exits 3 unless another part drifted. Mongoose schemas and Drizzle tables are found and named as not checked. Only declarations with the name of an entity or DTO are compared, and a model built at run time is not seen.
+Without an approved `models.json` the check does not apply. Without a database schema in a form it reads, the database is **not checked** and the command exits 3 unless another part drifted. Mongoose schemas and Drizzle tables are found and named as not checked. Comments are left out before reading, so an apostrophe or a bracket in a comment changes nothing. The reading of each file is bounded to a few times its length: a file with unclosed or deeply nested blocks beyond that is named as partly not read. Only declarations with the name of an entity or DTO are compared, and a model built at run time is not seen.
 
 ## The code's own API calls
 

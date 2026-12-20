@@ -73,7 +73,10 @@ export function databases(root, files) {
   return [...out].map(([engine, why]) => ({ engine, why }));
 }
 
-// The local service of each engine. Passwords are never written: compose reads them from the developer's own .env.
+// The local service of each engine. Passwords are never written: compose reads them from the developer's own .env. Each
+// service gets memory and CPU limits (mem_limit, cpus), so the file passes DevPilot's own container rule (container-no-limits)
+// and a local database cannot take the whole computer. SQL Server needs at least 2 GB.
+const LIMITS = { postgres: '1g', mysql: '1g', mongodb: '1g', sqlserver: '2g', redis: '256m' };
 const SERVICES = {
   postgres: { name: 'db', port: 5432, env: ['POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB'], yaml: ['image: postgres:16-alpine', 'environment:', '  POSTGRES_USER: ${POSTGRES_USER:-app}', '  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your .env}', '  POSTGRES_DB: ${POSTGRES_DB:-app_development}', 'ports:', '  - "127.0.0.1:5432:5432"', 'volumes:', '  - db-data:/var/lib/postgresql/data', 'healthcheck:', '  test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-app}"]', '  interval: 5s', '  retries: 10'] },
   mysql: { name: 'db', port: 3306, env: ['MYSQL_ROOT_PASSWORD', 'MYSQL_DATABASE'], yaml: ['image: mysql:8.4', 'environment:', '  MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in your .env}', '  MYSQL_DATABASE: ${MYSQL_DATABASE:-app_development}', 'ports:', '  - "127.0.0.1:3306:3306"', 'volumes:', '  - db-data:/var/lib/mysql'] },
@@ -88,7 +91,7 @@ function composeText(engines) {
   const lines = ['# Local services for development only, proposed by "devpilot env". Ports are bound to this computer.', '# Values come from your own .env file, which is never committed. Start with: docker compose up -d', 'services:'];
   for (const e of list) {
     const s = SERVICES[e]; let name = s.name; if (names.has(name)) name = `${s.name}-${e}`; names.set(name, e);
-    lines.push(`  ${name}:`, ...s.yaml.map((l) => `    ${l}`)); for (const l of s.yaml) { const v = /^ {2}- ([\w-]+-data):/.exec(l); if (v) volumes.push(v[1]); }
+    lines.push(`  ${name}:`, ...s.yaml.map((l) => `    ${l}`), `    mem_limit: ${LIMITS[e]}`, '    cpus: "1.0"'); for (const l of s.yaml) { const v = /^ {2}- ([\w-]+-data):/.exec(l); if (v) volumes.push(v[1]); }
   }
   if (volumes.length) lines.push('volumes:', ...uniq(volumes).map((v) => `  ${v}:`));
   return `${lines.join('\n')}\n`;

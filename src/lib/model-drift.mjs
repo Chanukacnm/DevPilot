@@ -21,10 +21,35 @@ export const TYPE_KINDS = { typescript: 'TypeScript', python: 'Python dataclass 
 const read = (dir, f) => { try { const p = path.join(dir, f); const st = fs.statSync(p); return st.isFile() && st.size <= MAX_FILE ? fs.readFileSync(p, 'utf8') : ''; } catch { return ''; } };
 /** Line numbers by binary search over the line starts, so a file with many declarations stays linear. */
 const lineFinder = (text) => { const starts = [0]; for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1); return (at) => { let lo = 0; let hi = starts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= at) lo = mid; else hi = mid - 1; } return lo + 1; }; };
-/** The text between a bracket at `open` and its partner, skipping quoted text. null when it is not closed. */
-function block(text, open, pair = '{}') {
+/**
+ * Comments replaced by spaces, newlines kept, so positions and line numbers stay the same. An apostrophe in a comment ("the
+ * user's record") would otherwise be read as the start of a quoted text and swallow the declarations after it. 'js' removes
+ * // and /* *\/ comments (also used for Prisma), 'sql' removes -- and /* *\/ comments. Quoted text is kept; in 'js' a ' or
+ * " quote ends at the end of its line, as it does in the language. One pass, so linear.
+ */
+export function stripComments(text, style = 'js') {
+  const out = []; let from = 0; let quote = null; const n = text.length;
+  const blank = (a, b) => { out.push(text.slice(from, a), text.slice(a, b).replace(/[^\n]/g, ' ')); from = b; };
+  for (let i = 0; i < n; i++) {
+    const ch = text[i];
+    if (quote) { if (ch === '\\' && style === 'js') i += 1; else if (ch === quote || (ch === '\n' && style === 'js' && quote !== '`')) quote = null; continue; }
+    if (ch === '"' || ch === "'" || (ch === '`' && style === 'js')) { quote = ch; continue; }
+    const next = text[i + 1];
+    if ((style === 'js' && ch === '/' && next === '/') || (style === 'sql' && ch === '-' && next === '-')) { let e = text.indexOf('\n', i); if (e < 0) e = n; blank(i, e); i = e - 1; continue; }
+    if (ch === '/' && next === '*') { let e = text.indexOf('*/', i + 2); e = e < 0 ? n : e + 2; blank(i, e); i = e - 1; }
+  }
+  out.push(text.slice(from)); return out.join('');
+}
+/**
+ * How much block() may read in one file: a few times its length. Each declaration's block is read once in a normal file;
+ * unclosed or deeply nested heads in a hostile file would otherwise read the rest of the file once per head.
+ */
+const budgetFor = (text) => ({ left: Math.max(MAX_BLOCK, 4 * text.length), out: false });
+/** The text between a bracket at `open` and its partner, skipping quoted text. null when it is not closed or the budget is spent. */
+function block(text, open, pair = '{}', budget = null) {
   const [o, c] = pair; let depth = 0; let quote = null;
   for (let i = open; i < text.length && i - open < MAX_BLOCK; i++) {
+    if (budget && --budget.left < 0) { budget.out = true; return null; }
     const ch = text[i];
     if (quote) { if (ch === '\\') i += 1; else if (ch === quote) quote = null; continue; }
     if (ch === '"' || ch === "'" || ch === '`') quote = ch;
@@ -90,13 +115,13 @@ const fits = (a, b, types = false) => (types && [a, b].includes('time') && [a, b
 
 // ---- parsers ---------------------------------------------------------------------------------------------------------
 
-function prisma(text, file) {
+function prisma(text, file, budget = budgetFor(text)) {
   const out = []; const at = lineFinder(text);
   const enums = new Set([...text.matchAll(/^[ \t]*enum[ \t]+(\w+)[ \t]*\{/gm)].map((m) => nameKey(m[1])));
   const models = [...text.matchAll(/^[ \t]*(?:model|type|view)[ \t]+(\w+)[ \t]*\{/gm)];
   const names = new Set(models.map((m) => nameKey(m[1])));
   for (const m of models) {
-    const b = block(text, m.index + m[0].length - 1); if (!b) continue; const fields = []; let table = null;
+    const b = block(text, m.index + m[0].length - 1, '{}', budget); if (!b) continue; const fields = []; let table = null;
     for (const raw of b.body.split('\n')) {
       const l = raw.trim(); const map = /^@@map\([ \t]*["']([^"']+)["']/.exec(l); if (map) { table = map[1]; continue; }
       const f = /^(\w+)[ \t]+(\w+)(\[\])?(\?)?/.exec(l); if (!f || l.startsWith('//') || l.startsWith('@')) continue;
@@ -113,40 +138,47 @@ function sqlColumn(def) {
   const rest = d.slice(m[0].length);
   return { name: unquote(m[1]), type: /^(?:\([^)]*\))?\[\]/.test(rest) ? `${m[2]}[]` : m[2], optional: !/\bnot[ \t\r\n]+null\b|\bprimary[ \t\r\n]+key\b/i.test(rest) };
 }
-/** CREATE, ALTER and DROP TABLE in order. `tables` carries the state from earlier files. */
-function sql(text, file, tables) {
-  const at = lineFinder(text); const events = [];
+/** CREATE, ALTER and DROP TABLE in order. `tables` carries the state from earlier files; each table keeps its fields in a Map by nameKey. */
+function sql(text, file, tables, budget = budgetFor(text)) {
+  const at = lineFinder(text); const events = []; let semi = -2;
   for (const m of text.matchAll(/\bcreate[ \t]+(?:(?:global[ \t]+|local[ \t]+)?(?:temporary|temp)[ \t]+)?table[ \t]+(?:if[ \t]+not[ \t]+exists[ \t]+)?([\w$."`[\]]+)/gi)) events.push({ at: m.index, kind: 'create', name: lastPart(m[1]), end: m.index + m[0].length });
   for (const m of text.matchAll(/\balter[ \t]+table[ \t]+(?:if[ \t]+exists[ \t]+)?(?:only[ \t]+)?([\w$."`[\]]+)/gi)) events.push({ at: m.index, kind: 'alter', name: lastPart(m[1]), end: m.index + m[0].length });
   for (const m of text.matchAll(/\bdrop[ \t]+table[ \t]+(?:if[ \t]+exists[ \t]+)?([\w$."`[\]]+)/gi)) events.push({ at: m.index, kind: 'drop', name: lastPart(m[1]) });
-  for (const e of events.sort((a, b) => a.at - b.at)) {
+  events.sort((a, b) => a.at - b.at);
+  for (const [n, e] of events.entries()) {
     const key = nameKey(e.name);
     if (e.kind === 'drop') { tables.delete(key); continue; }
     if (e.kind === 'create') {
-      const open = skipSpace(text, e.end); if (text[open] !== '(') continue; const b = block(text, open, '()'); if (!b) continue;
-      tables.set(key, { name: e.name, kind: 'sql', file, line: at(e.at), fields: topLevel(b.body).map(sqlColumn).filter(Boolean) }); continue;
+      const open = skipSpace(text, e.end); if (text[open] !== '(') continue; const b = block(text, open, '()', budget); if (!b) continue;
+      const fields = new Map(); for (const c of topLevel(b.body).map(sqlColumn).filter(Boolean)) if (!fields.has(nameKey(c.name))) fields.set(nameKey(c.name), c);
+      tables.set(key, { name: e.name, kind: 'sql', file, line: at(e.at), fields }); continue;
     }
-    const t = tables.get(key); if (!t) continue; const semi = text.indexOf(';', e.end); const stmt = text.slice(e.end, semi < 0 ? Math.min(text.length, e.end + 20000) : semi);
+    const t = tables.get(key); if (!t) continue;
+    // The statement ends at its semicolon, and never reaches into the next table statement. The next semicolon is looked up
+    // once for all the statements before it, so a file without semicolons is still read once.
+    if (semi !== -1 && semi < e.end) semi = text.indexOf(';', e.end);
+    const stop = Math.min(semi < 0 ? e.end + 20000 : semi, events[n + 1]?.at ?? text.length, text.length); const stmt = text.slice(e.end, Math.max(e.end, stop));
     for (const clause of topLevel(stmt)) {
-      const add = /^add[ \t]+(?:column[ \t]+)?(?:if[ \t]+not[ \t]+exists[ \t]+)?(.*)$/is.exec(clause); if (add) { const c = sqlColumn(add[1]); if (c) t.fields = [...t.fields.filter((f) => nameKey(f.name) !== nameKey(c.name)), c]; continue; }
-      const drop = /^drop[ \t]+(?:column[ \t]+)?(?:if[ \t]+exists[ \t]+)?([`"[]?[\w$]+[`"\]]?)/i.exec(clause); if (drop && !/^drop[ \t]+(?:constraint|index|primary|foreign)\b/i.test(clause)) { t.fields = t.fields.filter((f) => nameKey(f.name) !== nameKey(unquote(drop[1]))); continue; }
-      const ren = /^rename[ \t]+(?:column[ \t]+)?([`"[]?[\w$]+[`"\]]?)[ \t]+to[ \t]+([`"[]?[\w$]+[`"\]]?)/i.exec(clause); if (ren) { for (const f of t.fields) if (nameKey(f.name) === nameKey(unquote(ren[1]))) f.name = unquote(ren[2]); continue; }
-      const type = /^alter[ \t]+(?:column[ \t]+)?([`"[]?[\w$]+[`"\]]?)[ \t]+(?:set[ \t]+data[ \t]+)?type[ \t]+([A-Za-z]\w*)/i.exec(clause); if (type) for (const f of t.fields) if (nameKey(f.name) === nameKey(unquote(type[1]))) f.type = type[2];
+      const add = /^add[ \t]+(?:column[ \t]+)?(?:if[ \t]+not[ \t]+exists[ \t]+)?(.*)$/is.exec(clause); if (add) { const c = sqlColumn(add[1]); if (c) { t.fields.delete(nameKey(c.name)); t.fields.set(nameKey(c.name), c); } continue; }
+      const drop = /^drop[ \t]+(?:column[ \t]+)?(?:if[ \t]+exists[ \t]+)?([`"[]?[\w$]+[`"\]]?)/i.exec(clause); if (drop && !/^drop[ \t]+(?:constraint|index|primary|foreign)\b/i.test(clause)) { t.fields.delete(nameKey(unquote(drop[1]))); continue; }
+      const ren = /^rename[ \t]+(?:column[ \t]+)?([`"[]?[\w$]+[`"\]]?)[ \t]+to[ \t]+([`"[]?[\w$]+[`"\]]?)/i.exec(clause); if (ren) { const f = t.fields.get(nameKey(unquote(ren[1]))); if (f) { t.fields.delete(nameKey(f.name)); f.name = unquote(ren[2]); t.fields.set(nameKey(f.name), f); } continue; }
+      const type = /^alter[ \t]+(?:column[ \t]+)?([`"[]?[\w$]+[`"\]]?)[ \t]+(?:set[ \t]+data[ \t]+)?type[ \t]+([A-Za-z]\w*)/i.exec(clause); if (type) { const f = t.fields.get(nameKey(unquote(type[1]))); if (f) f.type = type[2]; }
     }
   }
 }
 
 const RELATION = /^(?:ManyToOne|OneToOne|OneToMany|ManyToMany)$/;
-function typeorm(text, file) {
+function typeorm(text, file, budget = budgetFor(text)) {
   const out = []; const at = lineFinder(text);
   for (const m of text.matchAll(/@Entity[ \t]*\(/g)) {
-    const args = block(text, m.index + m[0].length - 1, '()'); const table = args ? /^[ \t]*['"`]([^'"`]+)|name[ \t]*:[ \t]*['"`]([^'"`]+)/.exec(args.body) : null;
+    budget.left -= 2000; if (budget.left < 0) { budget.out = true; break; } // the class is looked for in the next 2,000 characters
+    const args = block(text, m.index + m[0].length - 1, '()', budget); const table = args ? /^[ \t]*['"`]([^'"`]+)|name[ \t]*:[ \t]*['"`]([^'"`]+)/.exec(args.body) : null;
     const cls = /\bclass[ \t]+(\w+)[^{]{0,300}\{/.exec(text.slice(args?.end ?? m.index, (args?.end ?? m.index) + 2000)); if (!cls) continue;
-    const open = (args?.end ?? m.index) + cls.index + cls[0].length - 1; const b = block(text, open); if (!b) continue; const fields = [];
+    const open = (args?.end ?? m.index) + cls.index + cls[0].length - 1; const b = block(text, open, '{}', budget); if (!b) continue; const fields = [];
     for (const d of b.body.matchAll(/@(\w+)[ \t]*\(/g)) {
       const isCol = /Column$/.test(d[1]); if (!isCol && !RELATION.test(d[1])) continue;
-      const call = block(b.body, d.index + d[0].length - 1, '()'); if (!call) continue; let i = skipSpace(b.body, call.end + 1);
-      while (b.body[i] === '@') { const next = /^@\w+[ \t]*\(/.exec(b.body.slice(i, i + 200)); if (!next) break; const c = block(b.body, i + next[0].length - 1, '()'); if (!c) break; i = skipSpace(b.body, c.end + 1); }
+      const call = block(b.body, d.index + d[0].length - 1, '()', budget); if (!call) continue; let i = skipSpace(b.body, call.end + 1);
+      while (b.body[i] === '@') { const next = /^@\w+[ \t]*\(/.exec(b.body.slice(i, i + 200)); if (!next) break; const c = block(b.body, i + next[0].length - 1, '()', budget); if (!c) break; i = skipSpace(b.body, c.end + 1); }
       const p = /^(?:(?:public|private|protected|readonly|declare)[ \t]+)*(\w+)([?!])?[ \t]*:[ \t]*([^;=\n]+)/.exec(b.body.slice(i, i + 400)); if (!p) continue;
       const opt = /nullable[ \t]*:[ \t]*true/.test(call.body) || p[2] === '?';
       fields.push({ name: p[1], type: /type[ \t]*:[ \t]*['"]([\w ]+)['"]/.exec(call.body)?.[1] ?? (/^[ \t]*['"]([\w ]+)['"]/.exec(call.body)?.[1]) ?? p[3].trim(), optional: opt, relation: !isCol });
@@ -165,11 +197,11 @@ function sequelizeFields(body) {
   }
   return fields;
 }
-function sequelize(text, file) {
+function sequelize(text, file, budget = budgetFor(text)) {
   if (!/\b(?:DataTypes|Sequelize)\.\w+/.test(text)) return [];
   const out = []; const at = lineFinder(text);
-  for (const m of text.matchAll(/\.define[ \t]*\([ \t]*['"`](\w+)['"`][ \t]*,[ \t]*\{/g)) { const b = block(text, m.index + m[0].length - 1); const fields = b ? sequelizeFields(b.body) : []; if (fields.length) out.push({ name: m[1], kind: 'sequelize', file, line: at(m.index), fields }); }
-  for (const m of text.matchAll(/\b(\w+)\.init[ \t]*\([ \t]*\{/g)) { const b = block(text, m.index + m[0].length - 1); const fields = b ? sequelizeFields(b.body) : []; if (fields.length) out.push({ name: m[1], kind: 'sequelize', file, line: at(m.index), fields }); }
+  for (const m of text.matchAll(/\.define[ \t]*\([ \t]*['"`](\w+)['"`][ \t]*,[ \t]*\{/g)) { const b = block(text, m.index + m[0].length - 1, '{}', budget); const fields = b ? sequelizeFields(b.body) : []; if (fields.length) out.push({ name: m[1], kind: 'sequelize', file, line: at(m.index), fields }); }
+  for (const m of text.matchAll(/\b(\w+)\.init[ \t]*\([ \t]*\{/g)) { const b = block(text, m.index + m[0].length - 1, '{}', budget); const fields = b ? sequelizeFields(b.body) : []; if (fields.length) out.push({ name: m[1], kind: 'sequelize', file, line: at(m.index), fields }); }
   return out;
 }
 
@@ -205,11 +237,14 @@ function python(text, file) {
   return out;
 }
 
-function typescript(text, file) {
+function typescript(text, file, budget = budgetFor(text)) {
   const out = []; const at = lineFinder(text);
-  const heads = [...[...text.matchAll(/\binterface[ \t]+(?=(\w+))\1([^{\n;]*)\{/g)].filter((m) => /^(?:[ \t]*<[^>]*>)?(?:[ \t]+extends\b.*)?[ \t]*$/.test(m[2])), ...text.matchAll(/\btype[ \t]+(\w+)(?:<[^>=\n]*>)?[ \t]*=[ \t]*\{/g)];
+  // Every repetition is bounded, so a head that never reaches its "{" costs at most a few hundred characters.
+  const heads = [...[...text.matchAll(/\binterface[ \t]+(?=(\w+))\1([^{\n;]{0,300})\{/g)].filter((m) => /^(?:[ \t]*<[^>]*>)?(?:[ \t]+extends\b.*)?[ \t]*$/.test(m[2])), ...text.matchAll(/\btype[ \t]+(\w+)(?:<[^>=\n]{0,300}>)?[ \t]*=[ \t]*\{/g)].sort((a, b) => a.index - b.index);
+  let inside = -1; // the end of the last declaration read: a head inside it is part of its body, not a declaration
   for (const m of heads) {
-    const b = block(text, m.index + m[0].length - 1); if (!b) continue; const fields = [];
+    if (m.index < inside) continue;
+    const b = block(text, m.index + m[0].length - 1, '{}', budget); if (!b) continue; inside = b.end; const fields = [];
     for (const member of topLevel(b.body, ';,\n')) {
       const f = /^(?:readonly[ \t]+)?['"]?([\w$]+)['"]?(\?)?[ \t]*:([\s\S]*)$/.exec(member); if (!f || /^\s*\(/.test(f[3])) continue;
       fields.push({ name: f[1], type: f[3].trim().replace(/[;,]$/, ''), optional: !!f[2] || /\|[ \t]*(?:undefined|null)\b/.test(f[3]) });
@@ -225,18 +260,21 @@ export function scanModels(dir, files) {
   const database = []; const types = []; const unsupported = new Set(); const tables = new Map(); const used = new Set();
   for (const f of list) {
     const ext = PRISMA.test(f) ? 'prisma' : SQL.test(f) ? 'sql' : JS.test(f) ? 'js' : PY.test(f) ? 'py' : null; if (!ext) continue;
-    const t = read(dir, f); if (!t) continue; const before = database.length + types.length + tables.size;
-    if (ext === 'prisma') database.push(...prisma(t, f));
-    else if (ext === 'sql') sql(t, f, tables);
+    const raw = read(dir, f); if (!raw) continue; const before = database.length + types.length + tables.size;
+    // Comments go first, so that an apostrophe or a bracket in one does not change what is read; positions stay the same.
+    const t = ext === 'py' ? raw : stripComments(raw, ext === 'sql' ? 'sql' : 'js'); const budget = budgetFor(t);
+    if (ext === 'prisma') database.push(...prisma(t, f, budget));
+    else if (ext === 'sql') sql(t, f, tables, budget);
     else if (ext === 'js') {
-      if (/@Entity[ \t]*\(/.test(t)) database.push(...typeorm(t, f)); database.push(...sequelize(t, f));
-      if (TS.test(f)) for (const x of typescript(t, f)) types.push({ ...x, layer: FRONTEND.test(f) ? 'frontend' : 'backend' });
+      if (/@Entity[ \t]*\(/.test(t)) database.push(...typeorm(t, f, budget)); database.push(...sequelize(t, f, budget));
+      if (TS.test(f)) for (const x of typescript(t, f, budget)) types.push({ ...x, layer: FRONTEND.test(f) ? 'frontend' : 'backend' });
       if (/\bnew[ \t]+(?:mongoose\.)?Schema[ \t]*\(/.test(t)) unsupported.add('Mongoose schemas');
       if (/\b(?:pgTable|mysqlTable|sqliteTable)[ \t]*\(/.test(t)) unsupported.add('Drizzle tables');
     } else for (const x of python(t, f)) (x.kind === 'python' ? types : database).push(x.kind === 'python' ? { ...x, layer: 'backend' } : x);
+    if (budget.out) unsupported.add(`Some declarations in ${f}, which has more unclosed or nested blocks than this scan reads,`);
     if (database.length + types.length + tables.size > before) used.add(f);
   }
-  database.push(...tables.values()); for (const x of tables.values()) used.add(x.file);
+  for (const x of tables.values()) { database.push({ ...x, fields: [...x.fields.values()] }); used.add(x.file); }
   return { database, types, unsupported: [...unsupported], files: [...used] };
 }
 

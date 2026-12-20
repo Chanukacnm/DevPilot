@@ -186,7 +186,7 @@ export function breakingStatus(root, d) {
  * a newer recorded version that is not approved yet, else the working copy when it differs. null when there is none.
  */
 export function proposedChange(root, d = null, { against = null } = {}) {
-  const v = contractVersions(root); if (!v.approved) return against ? { applies: false, reason: 'there is no approved API contract to compare with' } : null;
+  const v = contractVersions(root); if (!v.approved) return against ? { applies: true, checked: false, reason: `there is no approved API contract to compare ${against.label ?? against.path} with, so it was not read` } : null;
   const a = loadVersion(root, v.approved); if (a.reason) return { applies: true, checked: false, reason: a.reason };
   const w = against || v.pending ? null : workingCopy(root);
   const b = against ? loadFile(against.path, against.label ?? against.path) : v.pending ? loadVersion(root, v.pending) : w && (w.reason || w.hash !== a.hash) ? w : null;

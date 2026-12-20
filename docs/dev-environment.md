@@ -12,7 +12,7 @@ devpilot env --write    create the proposed files that do not exist yet
 ## What it proposes
 
 - **`.env.example`**: the names of the environment variables the code reads, each with the files that read it, and no values. Copy it to `.env` and fill it in. Names are found in JavaScript, TypeScript, Python, Ruby, C#, Go, Rust, Java and PHP code. Variables set by the machine or a CI service, such as `PATH` or `HOME`, are left out.
-- **`docker-compose.yml`**: a local database for the clients the project depends on: PostgreSQL, MySQL, MongoDB, SQL Server or Redis. Ports are bound to this computer only. Passwords are never written: the file requires them from your `.env`. The SQL Server image needs you to accept its licence yourself.
+- **`docker-compose.yml`**: a local database for the clients the project depends on: PostgreSQL, MySQL, MongoDB, SQL Server or Redis. Ports are bound to this computer only. Each service has memory and CPU limits (`mem_limit`, `cpus`; 2 GB for SQL Server, which needs it), so the file passes DevPilot's own `container-no-limits` rule; raise them in the file if your data needs more. Passwords are never written: the file requires them from your `.env`. The SQL Server image needs you to accept its licence yourself.
 - **`.devcontainer/devcontainer.json`**: a dev container for the detected language, which runs the install command of the project's lock file when it is created.
 - **`DEVELOPMENT.md`** (or `docs/development.md` when there is a `docs` folder): the steps, including the migration command of the detected tool.
 - **`.gitignore`**, only when there is none, with `.env` in it. An existing `.gitignore` that does not exclude `.env` is reported, not changed.

@@ -91,17 +91,19 @@ export function designSystemReport({ screens = [], components = [], tokens = {} 
   for (const st of states) if (!attr(html, 'data-state', st)) problems.push(`No element of the prototype shows the declared state "${st}" (data-state="${st}")`);
   if (!/prefers-color-scheme/i.test(html)) problems.push('The prototype does not follow prefers-color-scheme');
   if (!/hashchange/.test(html) || !/theme/.test(html)) problems.push('The prototype does not switch theme and screen from the address fragment (#theme=dark&screen=S-n, read on hashchange)');
-  if (!/<meta\b[^>]*\bname\s*=\s*["']?viewport/i.test(html)) problems.push('The prototype has no viewport meta tag');
+  // Inside a tag the attributes are read up to the next "<" or ">", so each search stops at the next tag and the time stays
+  // linear even when a tag is never closed.
+  if (!/<meta\b[^<>]{0,2000}\bname\s{0,20}=\s{0,20}["']?viewport/i.test(html)) problems.push('The prototype has no viewport meta tag');
   if (!/@media[^{]{0,200}width/i.test(html)) problems.push('The prototype has no width media query, so its layout does not respond to the device');
-  if (!/<html\b[^>]*\blang\s*=/i.test(html)) problems.push('The prototype does not give its language (<html lang="...">)');
+  if (!/<html\b[^<>]{0,2000}\blang\s{0,20}=/i.test(html)) problems.push('The prototype does not give its language (<html lang="...">)');
   if (/<(?:form|input|select|textarea)\b/i.test(html)) {
     for (const st of FORM_STATES) if (!attr(html, 'data-form-state', st)) problems.push(`The forms of the prototype do not show the "${st}" validation state (data-form-state="${st}")`);
     if (!/aria-invalid/i.test(html)) problems.push('No field of the prototype is marked aria-invalid in its invalid state');
   }
   // Labels: an aria-label, an aria-labelledby, a <label for> with the field's id, or a <label> around it.
-  const ids = new Set([...html.matchAll(/<label\b[^>]*\bfor\s*=\s*["']([^"']{1,120})["']/gi)].map((m) => m[1]));
+  const ids = new Set([...html.matchAll(/<label\b[^<>]{0,2000}\bfor\s{0,20}=\s{0,20}["']([^"']{1,120})["']/gi)].map((m) => m[1]));
   let unlabelled = 0; let fields = 0;
-  for (const m of html.matchAll(/<(input|select|textarea)\b([^>]{0,2000})>/gi)) {
+  for (const m of html.matchAll(/<(input|select|textarea)\b([^<>]{0,2000})>/gi)) {
     if (fields++ > 500) break; const a = m[2];
     if (m[1].toLowerCase() === 'input' && /\btype\s*=\s*["']?(?:hidden|submit|button|reset|image)\b/i.test(a)) continue;
     const id = /\bid\s*=\s*["']([^"']{1,120})["']/i.exec(a)?.[1]; const before = html.slice(Math.max(0, m.index - 4000), m.index);
@@ -109,7 +111,7 @@ export function designSystemReport({ screens = [], components = [], tokens = {} 
     unlabelled++;
   }
   if (unlabelled) problems.push(`${unlabelled} field(s) of the prototype have no label`);
-  const noAlt = [...html.matchAll(/<img\b([^>]{0,2000})>/gi)].filter((m) => !/\balt\s*=/i.test(m[1])).length;
+  const noAlt = [...html.matchAll(/<img\b([^<>]{0,2000})>/gi)].filter((m) => !/\balt\s*=/i.test(m[1])).length;
   if (noAlt) problems.push(`${noAlt} image(s) of the prototype have no alt text`);
   if (/Prototype with made-up data/i.test(html)) passed.push('made-up data banner'); else problems.push('The prototype does not show the banner "Prototype with made-up data"');
   if (!problems.some((p) => /label|alt text|lang/.test(p))) passed.push('labels, alt text and language');

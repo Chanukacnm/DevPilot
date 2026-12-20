@@ -32,7 +32,7 @@ import { doctor } from '../src/lib/doctor.mjs';
 import { exportAudit, verifyChain, verifyText } from '../src/lib/audit.mjs';
 import { auditDependencies, auditText, checkLicences, inventory, licencePolicy, licenceReport, writeSbom } from '../src/lib/supply.mjs';
 import { askToAcceptPolicy, checkPolicy, loadPolicies, policyText, violationText } from '../src/lib/policy.mjs';
-import { SCAN_KINDS, askToAcceptSecurityRisk, assignFinding, runScans, securityGate, securityText } from '../src/lib/security.mjs';
+import { SCAN_KINDS, askToAcceptSecurityRisk, assignFinding, defaultScanKinds, runScans, securityGate, securityText } from '../src/lib/security.mjs';
 import { generatePipelines, pipelineText, writePipelines } from '../src/lib/cicd.mjs';
 import { ciText, ciView } from '../src/lib/ci-failures.mjs';
 import { checkDeployment, phaseText, readinessText, requestDeploymentApproval } from '../src/lib/readiness.mjs';
@@ -45,7 +45,7 @@ import { authorizeMigration, checkMigrations, checkText, listMigrations, migrati
 import { devEnvText, planDevEnv, writeDevEnv } from '../src/lib/devenv.mjs';
 import { isRequirement, journalImpact, requirementImpact, requirementImpactText } from '../src/lib/change-impact.mjs';
 import { migrateConfig, migrationText } from '../src/lib/migrate.mjs';
-import { listTemplates, templateText, useTemplate } from '../src/lib/templates.mjs';
+import { checkWorkflow, listTemplates, switchWorkflow, templateText, useTemplate } from '../src/lib/templates.mjs';
 import { disableChanged, disableExtension, enableExtension, extensionText, listExtensions, runExtension, templateFiles } from '../src/lib/extensions.mjs';
 
 const [, , command = 'help', ...rest] = process.argv;
@@ -68,6 +68,8 @@ const project = () => { const root = findRoot(process.env.CLAUDE_PROJECT_DIR && 
 /** Active by itself only the first time. What the user turned off stays off until they turn it on. */
 const ensureActive = (ctx) => { const a = ctx.state.meta.activation; if (a?.status === 'INACTIVE') fail('INACTIVE', 'DevPilot was turned off for this project. The user can turn it on with /devpilot:activate.'); if (a?.status !== 'ACTIVE') activate(ctx); };
 const need = (v, what) => v || fail('USAGE', `${what} is missing. See: devpilot help`);
+/** The value of a flag that needs one. Given without a value (or empty), it is a usage error with the command's syntax. */
+const valueOf = (name, syntax) => { if (!(name in flags)) return ''; const v = str(flags[name]); if (!v.trim() || many(flags[name]).length !== [flags[name]].flat().length) fail('USAGE', `--${name} needs a value. Use: ${syntax}`); return v; };
 const item = (d, id) => d.items[id] ?? fail('UNKNOWN_TASK', `There is no task ${id}.`);
 /** The tasks that really get built under a story or epic, or the task itself. */
 const below = (d, i) => leaves(d.items).filter((l) => ancestors(d.items, l).some((n) => n.id === i.id));
@@ -178,7 +180,9 @@ const commands = {
     // Migration of an older configuration format: a dry run unless --write. The result is validated before anything is saved.
     if (words[0] === 'migrate') { const root = findRoot(process.cwd()) ?? fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet.'); const m = migrateConfig(readJson(configFile(root))); if (m.steps.length) normaliseConfig(m.raw); if (flags.write && m.steps.length) { writeJson(configFile(root), m.raw); const c = createContext(root); if (c.store.exists) c.store.transact((d, emit) => emit('config.migrated', { summary: `The configuration was migrated from format ${m.from} to ${m.to}`, steps: m.steps })); } return show(m, `${migrationText(m)}${m.steps.length ? (flags.write ? '\nSaved, and recorded in the journal.' : '\nDry run: nothing was changed. Save it with: devpilot config migrate --write') : ''}`); }
     const ctx = project(); const raw = readJson(configFile(ctx.root)); if (!words.length) return print(JSON.stringify(flags.effective ? ctx.config : raw, null, 2));
-    const [key, ...v] = words; if (key === 'set') { const [k, ...val] = v; const parts = need(k, 'A setting').split('.'); if (parts.some((p) => ['__proto__', 'constructor', 'prototype'].includes(p))) fail('BAD_CONFIG', 'That is not a setting.'); let t = raw; for (const p of parts.slice(0, -1)) t = t[p] ??= {}; let value = val.join(' '); try { value = JSON.parse(value); } catch { /* plain text */ } t[parts.at(-1)] = value; saveConfig(ctx.root, raw); ctx.store.transact((d, emit) => { emit('config.changed', { summary: `${k} was changed` }); if (k === 'design.lifecycle') workflowStages(createContext(ctx.root), d, emit); afterPlanning(createContext(ctx.root), d, emit); }); return print(`${k} = ${JSON.stringify(value)}. If this changes an approved policy, a new approval is requested.`); }
+    const [key, ...v] = words; if (key === 'set') { const [k, ...val] = v; const parts = need(k, 'A setting').split('.'); if (parts.some((p) => ['__proto__', 'constructor', 'prototype'].includes(p))) fail('BAD_CONFIG', 'That is not a setting.'); let t = raw; for (const p of parts.slice(0, -1)) t = t[p] ??= {}; let value = val.join(' '); try { value = JSON.parse(value); } catch { /* plain text */ } t[parts.at(-1)] = value; saveConfig(ctx.root, raw); let kept = false; ctx.store.transact((d, emit) => { emit('config.changed', { summary: `${k} was changed` }); if (k === 'design.lifecycle') kept = !workflowStages(createContext(ctx.root), d, emit); afterPlanning(createContext(ctx.root), d, emit); });
+      // The lifecycle shapes the planning stages, which are made once: after planning began they stay as they are.
+      return print(`${k} = ${JSON.stringify(value)}.${kept ? ' Planning had begun, so its stages stay as they are: the new lifecycle takes effect only for a new plan ("devpilot plan again").' : ''} If this changes an approved policy, a new approval is requested.`); }
     return print(JSON.stringify(key.split('.').reduce((o, k) => o?.[k], ctx.config), null, 2));
   },
   async mode() {
@@ -194,15 +198,15 @@ const commands = {
     need(sub === 'set', '"set <workflow>", "recommend [--goal text]" or "show"'); const name = need(words[1], 'A workflow');
     const ctx = project(); const { raw, changes } = withWorkflow(readJson(configFile(ctx.root)), name);
     // Never pretend: the team workflow needs coordination that is on and a remote that exists.
-    if (name === 'team' && ctx.git.try(['remote', 'get-url', ctx.config.team.remote]) === null) fail('WORKFLOW_NEEDS', `The workflow "team" needs the Git remote "${ctx.config.team.remote}" (team.remote), which this repository does not have. Nothing was changed.`);
-    saveConfig(ctx.root, raw); const c = createContext(ctx.root); const said = changes.map((x) => `${x.key}: ${JSON.stringify(x.from)} → ${JSON.stringify(x.to)}`);
+    checkWorkflow(ctx, name); const said = changes.map((x) => `${x.key}: ${JSON.stringify(x.from)} → ${JSON.stringify(x.to)}`);
     if (name === 'recovery') {
+      saveConfig(ctx.root, raw); const c = createContext(ctx.root);
       claimCoordinator(c, { takeover: !!flags.takeover }); c.store.transact((d, emit) => emit('config.changed', { summary: 'Recovery: nothing new starts until the user resumes' })); setRun(c, 'paused', 'recovery');
       const checks = await doctor(c, {}); reconcile(c);
       return print(`Recovery. Nothing new starts until you resume.\n\nChecks:\n${checks.map((x) => `${x.ok === true ? 'ok     ' : x.ok === false ? 'PROBLEM' : 'note   '} ${x.name}: ${x.text}`).join('\n')}\n\nAfter reconciling:\n${statusText(c)}\n\nWhen you are ready, resume with /devpilot:resume (devpilot resume). It returns to the workflow ${c.config.recoveryFrom}.`);
     }
-    let restaged = false; c.store.transact((d, emit) => { emit('config.changed', { summary: `workflow was changed to ${name}` }); restaged = workflowStages(c, d, emit); afterPlanning(c, d, emit); });
-    return print(`Workflow: ${name}. ${WORKFLOWS[name].summary}.${said.length ? `\nAlso set: ${said.join('; ')}` : ''}${restaged ? '\nThe planning stages follow it.' : Object.keys(c.state.stages).length ? '\nPlanning had begun, so its stages stay. "devpilot plan again" plans with the new workflow.' : ''}\nIf this changes an approved policy, a new approval is requested.`);
+    const done = switchWorkflow(ctx, raw, `workflow was changed to ${name}`);
+    return print(`Workflow: ${name}. ${WORKFLOWS[name].summary}.${said.length ? `\nAlso set: ${said.join('; ')}` : ''}${done.note ? `\n${done.note}` : ''}\nIf this changes an approved policy, a new approval is requested.`);
   },
   profile() {
     if (words[0] === 'check') { const p = loadProfile(need(words[1], 'A profile')); return print(`${p.name}: valid`); }
@@ -214,15 +218,15 @@ const commands = {
   template() {
     const ctx = project(); const sub = words[0] ?? 'list'; const extra = templateFiles(ctx);
     if (sub === 'list' || sub === 'check') { const all = listTemplates(ctx, { extra }); show({ builtIn: all.builtIn, project: all.project }, templateText(all)); if (sub === 'check' && all.project.some((t) => t.errors.length)) process.exitCode = 1; return undefined; }
-    if (sub === 'show') { const all = listTemplates(ctx, { extra }); const t = [...all.builtIn, ...all.project].find((x) => x.name === words[1]) ?? fail('UNKNOWN_TEMPLATE', `There is no template "${words[1] ?? ''}". See: devpilot template list`); return json(t); }
-    if (sub === 'apply') { const r = useTemplate(ctx, need(words[1], 'A template name'), { extra }); if (r.errors.length) fail('BAD_TEMPLATE', `The template is not applied. Nothing was changed:\n- ${r.errors.join('\n- ')}`); ctx.store.transact((d, emit) => afterPlanning(createContext(ctx.root), d, emit)); return print(`The template ${words[1]} is applied${r.changes.length ? `: ${r.changes.map((c) => `${c.key} = ${JSON.stringify(c.to)}`).join(', ')}` : '. No setting changed'}. If this changes an approved policy, a new approval is requested.`); }
+    if (sub === 'show') { const all = listTemplates(ctx, { extra }); const name = need(words[1], 'A template name'); const t = [...all.builtIn, ...all.project].find((x) => x.name === name) ?? fail('UNKNOWN_TEMPLATE', `There is no template "${name}". See: devpilot template list`); return json(t); }
+    if (sub === 'apply') { const r = useTemplate(ctx, need(words[1], 'A template name'), { extra }); if (r.errors.length) fail('BAD_TEMPLATE', `The template is not applied. Nothing was changed:\n- ${r.errors.join('\n- ')}`); return print(`The template ${words[1]} is applied${r.changes.length ? `: ${r.changes.map((c) => `${c.key} = ${JSON.stringify(c.to)}`).join(', ')}` : '. No setting changed'}.${r.note ? ` ${r.note}` : ''} If this changes an approved policy, a new approval is requested.`); }
     return fail('USAGE', 'Use: devpilot template [list] | check | show <name> | apply <name>');
   },
   // Local extensions (experimental). Each stays disabled until the user types an approval of its current hash.
   extension() {
     const ctx = project(); const [sub = 'list', id] = words;
     if (sub === 'list') { const l = ctx.store.transact((d, emit) => { disableChanged(ctx, d, emit); return listExtensions(ctx, d); }); return show(l.map(({ dir, ...x }) => x), extensionText(l)); }
-    if (sub === 'enable') { const r = enableExtension(ctx, need(id, 'An extension ID')); return print(r.approval ? `Waiting for the user: ${r.approval.id}. ${r.approval.title}. Only a typed answer counts: approve ${r.approval.id}` : r.enabled ? `Extension ${id} is enabled` : `Extension ${id} stays disabled: ${r.steps?.find((x) => !x.ok)?.error ?? 'see devpilot extension list'}`); }
+    if (sub === 'enable') { const r = enableExtension(ctx, need(id, 'An extension ID')); return print(r.approval ? `Waiting for the user: ${r.approval.id}. ${r.approval.title}. Only a typed answer counts: approve ${r.approval.id}${r.next ? `\n${r.next}` : ''}` : r.enabled ? `Extension ${id} is enabled` : `Extension ${id} stays disabled: ${r.steps?.find((x) => !x.ok)?.error ?? 'see devpilot extension list'}`); }
     if (sub === 'disable' || sub === 'remove') { disableExtension(ctx, need(id, 'An extension ID'), { remove: sub === 'remove' }); return print(`Extension ${id} is ${sub === 'remove' ? 'removed. Its folder is left as it is' : 'disabled'}`); }
     if (sub === 'run') { const inputs = Object.fromEntries(many(flags.input).map((x) => { const i = String(x).indexOf('='); return i > 0 ? [String(x).slice(0, i), String(x).slice(i + 1)] : fail('USAGE', 'Give inputs as --input name=value'); })); const r = runExtension(ctx, need(id, 'An extension ID'), inputs); show(r, `${r.output}${r.output ? '\n' : ''}Extension ${id}: ${r.ok ? 'ok' : r.error}${r.outside.length ? `. It changed files outside its permission and is disabled: ${r.outside.join(', ')}` : ''}`); if (!r.ok) process.exitCode = 1; return undefined; }
     return fail('USAGE', 'Use: devpilot extension [list] | enable <id> | disable <id> | remove <id> | run <id> [--input name=value]');
@@ -250,14 +254,20 @@ const commands = {
   async security() {
     const sub = words[0] ?? 'status'; const ctx = project();
     if (sub === 'scan') {
+      const syntax = `devpilot security scan [--only ${SCAN_KINDS.join(',')}] [--all] [--allow-build-tools]`;
+      valueOf('only', syntax); if (flags.all !== undefined && flags.all !== true) fail('USAGE', `--all takes no value. Use: ${syntax}`);
       const kinds = many(flags.only).flatMap((x) => String(x).split(',')).map((x) => x.trim()).filter(Boolean); const bad = kinds.filter((k) => !SCAN_KINDS.includes(k)); if (bad.length) fail('USAGE', `Unknown scan: ${bad.join(', ')}. Use: ${SCAN_KINDS.join(', ')}`);
-      const r = await runScans(ctx, { kinds: kinds.length ? kinds : SCAN_KINDS, audit: { allowBuildTools: flags['allow-build-tools'] === true } }); const g = ctx.store.transact((d, emit) => securityGate(ctx, d, emit));
-      show({ scans: r, gate: g }, `${r.map((x) => `${x.kind}: ${x.findings} finding(s), ${x.found} new, ${x.fixed} fixed${x.complete ? '' : ', INCOMPLETE'}`).join('\n')}\n\n${securityText(ctx.state, g)}`); if (!g.ok) process.exitCode = 1; return undefined;
+      if (flags.only !== undefined && !kinds.length) fail('USAGE', `--only needs at least one scan. Use: ${syntax}`);
+      if (kinds.length && flags.all) fail('USAGE', `Give --only or --all, not both. Use: ${syntax}`);
+      // Without --only or --all: the scans from before the code scans were added, and every scan the policy requires.
+      const run = kinds.length ? kinds : flags.all ? SCAN_KINDS : defaultScanKinds(ctx); const left = SCAN_KINDS.filter((k) => !run.includes(k));
+      const r = await runScans(ctx, { kinds: run, audit: { allowBuildTools: flags['allow-build-tools'] === true } }); const g = ctx.store.transact((d, emit) => securityGate(ctx, d, emit));
+      show({ scans: r, gate: g, notRun: left }, `${r.map((x) => `${x.kind}: ${x.findings} finding(s), ${x.found} new, ${x.fixed} fixed${x.moved ? `, ${x.moved} continued under a new ID (line changed)` : ''}${x.complete ? '' : ', INCOMPLETE'}`).join('\n')}${left.length && !kinds.length ? `\nNot run: ${left.join(', ')}. The policy does not require them; run them with --all or --only <kinds>` : ''}\n\n${securityText(ctx.state, g)}`); if (!g.ok) process.exitCode = 1; return undefined;
     }
     if (sub === 'accept') { const id = need(words[1], 'A finding ID'); const a = ctx.store.transact((d, emit) => askToAcceptSecurityRisk(ctx, d, emit, id, { reason: str(flags.reason), days: flags.days === undefined ? null : Number(str(flags.days)) })); return print(`Waiting for the user: ${a.id}. Answer: approve ${a.id}. Until the user answers, ${id} still blocks delivery.`); }
     if (sub === 'status' || sub === 'list') { const g = ctx.store.transact((d, emit) => securityGate(ctx, d, emit)); show({ findings: Object.values(ctx.state.security), scans: ctx.state.meta.securityScans ?? {}, gate: g }, securityText(ctx.state, g)); if (!g.ok) process.exitCode = 1; return undefined; }
     if (sub === 'assign') { const id = need(words[1], 'A finding ID'); const f = ctx.store.transact((d, emit) => assignFinding(ctx, d, emit, id, str(flags.owner))); return print(`${f.id} is owned by ${f.owner}.`); }
-    return fail('USAGE', `Use: devpilot security [status]   or: devpilot security scan [--only ${SCAN_KINDS.join(',')}] [--allow-build-tools]   or: devpilot security accept <ID> --reason <why> [--days n]   or: devpilot security assign <ID> --owner <name>`);
+    return fail('USAGE', `Use: devpilot security [status]   or: devpilot security scan [--only ${SCAN_KINDS.join(',')} | --all] [--allow-build-tools]   or: devpilot security accept <ID> --reason <why> [--days n]   or: devpilot security assign <ID> --owner <name>`);
   },
   // The hash chain of the state journal. Both only read the journal: a break is reported, never repaired.
   audit() {
@@ -289,11 +299,14 @@ const commands = {
   // The code against the approved contracts. Exit 1 on drift or an unapproved breaking API change; 3 when a part was not checked, which is never a pass.
   contract() {
     const root = findRoot(process.cwd()) ?? process.cwd(); const git = new Git(root); const files = git.isRepo() ? git.zlist(['ls-files', '-z', '--cached', '--others', '--exclude-standard']).filter((f) => !f.startsWith('.devpilot/')) : [];
-    const sub = words[0] ?? 'all'; if (sub !== 'all' && !PARTS.includes(sub)) fail('USAGE', `Use: devpilot contract [${PARTS.join('|')}] [--against openapi.json] [--ask]`);
-    if (sub === 'routes') { const r = contractDrift(root, { files }); show(r, contractText(r)); if (!r.checked) process.exitCode = 3; else if (r.drift.length || r.missing.length) process.exitCode = 1; return; }
+    const syntax = `devpilot contract [${PARTS.join('|')}] [--against openapi.json] [--ask]`;
+    const sub = words[0] ?? 'all'; if ((sub !== 'all' && !PARTS.includes(sub)) || words.length > 1) fail('USAGE', `Use: ${syntax}`);
+    // --against names the newer contract to compare with: it must be given with a file that exists, or nothing is compared.
+    const againstFile = valueOf('against', syntax); if (againstFile && !fs.existsSync(path.resolve(againstFile))) fail('USAGE', `${againstFile} does not exist, so it could not be compared. Use: ${syntax}`);
+    if (sub === 'routes') { const r = contractDrift(root, { files }); show(r, contractText(r)); process.exitCode = crossLayerExit({ routes: r }) || undefined; return; }
     let ctx = null; try { const found = findRoot(process.cwd()); ctx = found ? createContext(found) : null; if (ctx && (!ctx.store.exists || foreignState(ctx))) ctx = null; } catch { ctx = null; } // without a set-up project only the files are compared
     if (sub === 'features' && !ctx) project();
-    const against = str(flags.against) ? { path: path.resolve(str(flags.against)), label: str(flags.against) } : null;
+    const against = againstFile ? { path: path.resolve(againstFile), label: againstFile } : null;
     const r = crossLayer(root, { files, state: ctx?.state ?? null, live: ['github', 'azure-devops'].includes(ctx?.config.delivery?.provider), against, parts: sub === 'all' ? PARTS : [sub] });
     if (flags.ask) {
       const b = [r.breaking?.proposed, r.breaking?.approved].find((x) => x?.checked && x.open); if (!b) fail('NOT_BREAKING', 'There is no unapproved breaking API change to ask about.');
@@ -311,7 +324,7 @@ const commands = {
   },
   // Migration governance. Reads files and Git only, never a database: "verify" runs the configured command, nothing else.
   async migrations() {
-    const ctx = project(); const sub = words[0] ?? 'show'; const base = str(flags.base) || null;
+    const ctx = project(); const sub = words[0] ?? 'show'; const base = valueOf('base', 'devpilot migrations check [--base <ref>]   or: devpilot migrations authorize <file> | --run [--base <ref>]   or: devpilot migrations verify [--base <ref>]') || null;
     if (sub === 'show' || sub === 'list') { const r = listMigrations(ctx); return show(r, migrationsListText(r)); }
     if (sub === 'check') { const r = checkMigrations(ctx, { base }); show(r, checkText(r, ctx.state)); if (!r.gate.ok) process.exitCode = 1; return undefined; }
     if (sub === 'authorize') { const a = authorizeMigration(ctx, { file: words[1] ?? null, run: flags.run === true, base }); return print(`Waiting for the user: ${a.id}. ${a.title}. Only a typed answer counts: approve ${a.id}`); }
@@ -320,13 +333,18 @@ const commands = {
   },
   // The local development environment. A dry run unless --write, which only creates files that do not exist.
   env() {
+    if (words.length) fail('USAGE', `"${words[0]}" is not part of this command. Use: devpilot env [--write] [--json]`);
     const found = findRoot(process.cwd()); const root = found ?? process.cwd(); const git = new Git(root);
     const plan = planDevEnv(root, { git: git.isRepo() ? git : null }); const written = flags.write ? writeDevEnv(root, plan) : null;
     show({ ...plan, written }, devEnvText(plan, written));
   },
   impact() {
     const ctx = project(); need(words.length, 'An ID or a file'); const k = refreshKnowledge(ctx); const g = dependencyGraph(ctx, { knowledge: k });
-    if (words.every((w) => isRequirement(g, ctx.state, w))) { const a = requirementImpact(ctx, ctx.state, words, { graph: g }); const recorded = journalImpact(ctx, a); return show({ ...a, recorded }, `${requirementImpactText(a)}${recorded ? '' : '\nNot recorded in the journal: the state was busy.'}`); }
+    const reqs = words.filter((w) => isRequirement(g, ctx.state, w));
+    // A mix of requirements and other words would silently become the general impact of everything named, and a mistyped
+    // requirement ID would widen it to every task. Name the words that are not requirements instead.
+    if (reqs.length && reqs.length < words.length) { const other = words.filter((w) => !reqs.includes(w)); fail('NOT_A_REQUIREMENT', `${other.join(', ')} ${other.length > 1 ? 'are not requirements' : 'is not a requirement'} of this project, so the impact of ${reqs.join(', ')} was not worked out or recorded. Check the ID (devpilot registry lists them), or ask about requirements and about files or other IDs in separate commands.`); }
+    if (reqs.length) { const a = requirementImpact(ctx, ctx.state, words, { graph: g }); const recorded = journalImpact(ctx, a); return show({ ...a, recorded }, `${requirementImpactText(a)}${recorded ? '' : '\nNot recorded in the journal: the state was busy.'}`); }
     const r = impactOf(g, words); show(r, impactText(r));
   },
   log() { const ctx = project(); print(ctx.store.recent(Number(words[0]) || 30).map((e) => `${e.ts.slice(0, 19).replace('T', ' ')}  ${e.summary ?? e.type}`).join('\n')); },
@@ -345,13 +363,14 @@ Monitoring  dashboard [stop], team [sync | handoff <task> <developer>]
 Knowledge   knowledge [refresh], graph [trace <requirement>], impact <ID or file>... (experimental; an unmapped file widens the answer)
             impact <requirement>...: what a change of the requirement reaches (tasks, findings, tests, approvals, delivery); recorded in the journal
 Security    sbom [--format cyclonedx|spdx] [--out file], licenses [--deny id,...], audit-deps [--allow-build-tools] (exit 1 findings, 3 not fully scanned)
-            security [status], security scan [--only kinds] [--allow-build-tools], security accept <ID> --reason "..." [--days n] (exit 1 while delivery is held)
-            security assign <ID> --owner <name> (experimental: code, container, configuration, auth and external tool scans)
+            security [status], security scan [--only kinds | --all] [--allow-build-tools] (default: dependencies, licences, secrets and the scans the policy requires)
+            security accept <ID> --reason "..." [--days n] (exit 1 while delivery is held), security assign <ID> --owner <name>
+            (experimental: the code, container, configuration, auth and external tool scans; they hold delivery only when the policy requires them)
 Policy      policy [show], policy check (exit 1 on a violation), policy accept
 Templates   template [list] | check | show <name> | apply <name>, config migrate [--write] (dry run by default)
 Extensions  extension [list] | enable <id> | disable <id> | remove <id> | run <id> [--input name=value] (experimental)
 Audit       audit verify [--anchor <hash>] (exit 1 on a break), audit export [--since ISO] [--out file]
-CI/CD       ci generate [--provider github|azure] [--write] (dry run by default; never overwrites), ci failures, contract [routes|calls|models|breaking|features] [--against openapi.json] [--ask] (exit 1 drift, 3 not checked; experimental)
+CI/CD       ci generate [--provider github|azure] [--write] (dry run by default; never overwrites), ci failures, contract [routes|calls|models|breaking|features] [--against openapi.json] [--ask] (exit 1 drift; 3 when a part that applies was not checked, or no part applies, e.g. without an approved API contract; experimental)
 Readiness   readiness [show], readiness authorize [--environment name], readiness check deployed|verified (runs the configured command; exit 1 when not confirmed)
 Migrations  migrations [show], migrations check [--base ref] (exit 1 while delivery is held), migrations authorize <file> | --run, migrations verify (experimental)
 Dev env     env [--write] (dry run by default; only creates missing files, installs and starts nothing; experimental)

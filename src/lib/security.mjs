@@ -27,6 +27,12 @@ import { authFindings, authMark, codeScan, isTestPath, treeMark } from './codesc
 import { runTools, toolFindings } from './scantools.mjs';
 
 export const SCAN_KINDS = ['dependencies', 'licences', 'secrets', 'sast', 'iac', 'config', 'auth', 'tools'];
+/**
+ * The scans a plain "devpilot security scan" runs and whose findings always count at the delivery gate: the three it had
+ * before the code scans were added. The other kinds run, and hold delivery, only when the policy requires them
+ * (policy.security.scans); without that they run on request (--only, --all) and their findings are reported, not gated.
+ */
+export const DEFAULT_SCAN_KINDS = ['dependencies', 'licences', 'secrets'];
 /** Scans of the code: out of date once the checked-out commit changes. The built-in ones run again by themselves at delivery. */
 export const CODE_KINDS = ['sast', 'iac', 'config', 'auth', 'tools'];
 const BUILT_IN = ['sast', 'iac', 'config', 'auth'];
@@ -45,6 +51,16 @@ const HISTORY = 50;
 export const withLimits = (loaded) => ({ ...loaded.settings, acceptanceDays: valueAt(loaded.effective, 'security.acceptanceDays') ?? {} });
 /** The longest time a risk of this severity may be accepted. A severity the tool did not give counts as critical. */
 export const acceptanceLimit = (settings, severity) => Math.min(settings.maxAcceptanceDays, settings.acceptanceDays?.[SEVERITY[severity] === undefined ? 'critical' : severity] ?? Infinity);
+
+/** The kinds whose findings count at the gate: the default ones and every kind the policy requires. */
+export const gatedKinds = (settings) => new Set([...DEFAULT_SCAN_KINDS, ...(settings?.scans ?? [])]);
+/** Does this finding hold delivery under these gate settings? Its kind must count (gatedKinds) and its severity block. */
+export const holdsDelivery = (f, settings) => gatedKinds(settings).has(f.kind) && blocksAt(f, settings.maxAllowedSeverity);
+/** What a plain "devpilot security scan" runs: the default kinds and the ones the policy requires, in SCAN_KINDS order. */
+export function defaultScanKinds(ctx, { env = process.env } = {}) {
+  const want = gatedKinds(loadPolicies({ config: ctx.config, env }).settings);
+  return SCAN_KINDS.filter((k) => want.has(k));
+}
 
 /** The stable ID of a finding: a hash of the tool, the package or rule, and the location. */
 export const securityId = (tool, subject, location) => `SEC-${sha256(`${tool}\0${subject}\0${location}`).slice(0, 12)}`;
@@ -135,28 +151,76 @@ const liveTask = (d, f) => { const it = f.task ? d.items?.[f.task] : null; retur
 /** Is the verified fix task's commit part of the checked-out code, which is what the scans read? */
 const fixInHead = (ctx, it) => { if (!it.commit) return false; try { const h = ctx.git.head(); return !!h && (h === it.commit || ctx.git.isAncestor(it.commit, h)); } catch { return false; } };
 
+// A code finding's ID hashes its line, so editing the line gives a new ID. These kinds have a rule, a file and a line, and
+// a new finding that takes the place of an earlier one of the same rule in the same file continues it (see pairMoves).
+const MOVE_KINDS = new Set(['sast', 'iac', 'config', 'tools']); const MOVE_LINES = 10;
+
+/**
+ * Pairs each new finding with the earlier open or accepted finding it replaces: same kind, tool, rule and file, and the
+ * earlier one covered by this scan but no longer reported. One gone and one new in a file and rule are a pair wherever the
+ * line is; with more, the nearest ones within MOVE_LINES lines are paired. Returns a map from the new ID to the earlier record.
+ */
+function pairMoves(d, kind, fresh, seen, covered) {
+  const out = new Map(); if (!MOVE_KINDS.has(kind) || !fresh.length) return out;
+  const key = (f) => `${f.tool}\0${f.rule}\0${f.file}`; const gone = new Map(); const news = new Map();
+  for (const cur of Object.values(d.security)) {
+    if (cur.kind !== kind || seen.has(cur.id) || !['open', 'accepted'].includes(cur.status) || !cur.file || !cur.rule || !covered.has(cur.scope)) continue;
+    gone.set(key(cur), [...(gone.get(key(cur)) ?? []), cur]);
+  }
+  for (const f of fresh) if (f.file && f.rule && gone.has(key(f))) news.set(key(f), [...(news.get(key(f)) ?? []), f]);
+  for (const [k, list] of news) {
+    const olds = gone.get(k);
+    if (list.length === 1 && olds.length === 1) { out.set(list[0].id, olds[0]); continue; }
+    const pairs = []; for (const n of list) for (const o of olds) { const far = Math.abs((Number(n.line) || 0) - (Number(o.line) || 0)); if (far <= MOVE_LINES) pairs.push([far, n, o]); }
+    pairs.sort((a, b) => a[0] - b[0] || (Number(a[1].line) || 0) - (Number(b[1].line) || 0) || (a[2].id < b[2].id ? -1 : 1));
+    const usedNew = new Set(); const usedOld = new Set();
+    for (const [, n, o] of pairs) { if (usedNew.has(n.id) || usedOld.has(o.id)) continue; usedNew.add(n.id); usedOld.add(o.id); out.set(n.id, o); }
+  }
+  return out;
+}
+
 /**
  * Records the result of one scan. New findings are opened, findings seen again are updated, and an earlier finding of
  * this kind that the scan covered but did not report is marked fixed, with the scan as evidence. One that has a fix task
  * waits for that task's independent re-review instead ("fix-review"). At most MAX_PER_SCAN findings of one scan are kept;
  * a scan with more is recorded as incomplete and marks nothing fixed.
+ *
+ * A code finding whose line was edited gets a new ID. When it takes the place of an earlier open or accepted finding
+ * (pairMoves), the new one continues it: it keeps the owner, the fix task and, when its severity did not rise, the accepted
+ * risk with its original expiry. Both records name each other (previous, movedTo), and the earlier one is closed as moved,
+ * not as fixed.
  */
 export function recordScan(ctx, d, emit, kind, result, { mark = null } = {}) {
   if (!SCAN_KINDS.includes(kind)) fail('USAGE', `Unknown scan "${kind}". Use one of: ${SCAN_KINDS.join(', ')}.`);
   const at = nowIso(ctx.now()); let commit = null; try { commit = ctx.git.head() ?? null; } catch { /* not a repository */ }
-  const seen = new Set(); const counts = { found: 0, reopened: 0, fixed: 0, review: 0 };
+  const seen = new Set(); const counts = { found: 0, reopened: 0, fixed: 0, review: 0, moved: 0 }; const fresh = [];
   const capped = result.findings.length > MAX_PER_SCAN;
   if (capped) result = { ...result, findings: result.findings.slice(0, MAX_PER_SCAN), covered: { has: () => false }, complete: false, summary: `${result.summary}; ${result.findings.length} findings, only the first ${MAX_PER_SCAN} recorded` };
   for (const f of result.findings) {
     if (seen.has(f.id)) continue; seen.add(f.id);
     const cur = d.security[f.id];
-    if (!cur) { d.security[f.id] = { ...f, component: f.component ?? f.subject, owner: ownerOf(f), ownerSource: 'default', status: 'open', firstSeen: at, lastSeen: at, acceptance: null, history: [{ at, event: 'found', commit }] }; counts.found++; emit('security.found', { summary: `${f.id} [${f.severity}] ${f.title}` }); continue; }
+    if (!cur) { fresh.push(f); continue; }
     Object.assign(cur, { severity: f.severity, title: f.title, evidence: f.evidence, remediation: f.remediation, subject: f.subject, lastSeen: at }, f.line !== undefined ? { line: f.line } : {}, f.cwe !== undefined ? { cwe: f.cwe } : {}, f.component ? { component: f.component } : {});
     cur.owner ??= ownerOf(cur);
     if (cur.status === 'fixed' || cur.status === 'fix-review') { cur.status = 'open'; cur.acceptance = null; cur.fixedAt = null; cur.closure = null; note(cur, at, 'reported again', { commit }); counts.reopened++; emit('security.reopened', { summary: `${cur.id} is reported again: ${cur.title}` }); }
     // Its fix task was verified and is in the code that was scanned, and the problem is still there: that fix did not work.
     const it = liveTask(d, cur);
     if (it && isVerified(it) && fixInHead(ctx, it)) { note(cur, at, 'still reported after its fix task was verified', { task: it.id, commit }); cur.task = null; emit('security.fix-failed', { summary: `${cur.id} is still reported after ${it.id} was verified` }); }
+  }
+  const moves = pairMoves(d, kind, fresh, seen, result.covered);
+  for (const f of fresh) {
+    const rec = d.security[f.id] = { ...f, component: f.component ?? f.subject, owner: ownerOf(f), ownerSource: 'default', status: 'open', firstSeen: at, lastSeen: at, acceptance: null, history: [{ at, event: 'found', commit }] };
+    const prev = moves.get(f.id);
+    if (!prev) { counts.found++; emit('security.found', { summary: `${f.id} [${f.severity}] ${f.title}` }); continue; }
+    const carried = ['owner']; Object.assign(rec, { owner: ownerOf(prev), ownerSource: prev.ownerSource ?? 'default', previous: prev.id, firstSeen: prev.firstSeen ?? at });
+    const it = liveTask(d, prev);
+    if (it) { Object.assign(rec, { task: it.id, tasks: prev.tasks ?? [it.id] }, prev.tasksExhausted ? { tasksExhausted: prev.tasksExhausted } : {}); it.security = rec.id; prev.task = null; carried.push(`fix task ${it.id}`); }
+    // An accepted risk goes with it only while the severity is not higher than the one the user accepted, and keeps its expiry.
+    if (prev.status === 'accepted' && prev.acceptance && severityRank(f.severity) <= severityRank(prev.acceptance.severity)) { Object.assign(rec, { status: 'accepted', acceptance: { ...prev.acceptance, carriedFrom: prev.id }, acceptances: prev.acceptances ?? [] }); carried.push(`accepted risk until ${prev.acceptance.until}`); }
+    note(rec, at, 'continues an earlier finding whose line changed', { from: prev.id, carried, commit });
+    Object.assign(prev, { status: 'fixed', fixedAt: at, movedTo: rec.id, fixEvidence: `The ${kind} scan of ${at} reports the same rule in ${prev.file} as ${rec.id}: the line changed, and the finding continues under that ID` });
+    note(prev, at, 'line changed; continues under a new ID', { to: rec.id, commit }); counts.moved++;
+    emit('security.moved', { summary: `${prev.id} continues as ${rec.id} after its line changed (${prev.file}); kept: ${carried.join(', ')}` });
   }
   for (const cur of Object.values(d.security)) {
     if (cur.kind !== kind || seen.has(cur.id) || cur.status === 'fixed' || cur.status === 'fix-review' || !result.covered.has(cur.scope)) continue;
@@ -172,7 +236,7 @@ export function recordScan(ctx, d, emit, kind, result, { mark = null } = {}) {
     note(cur, at, 'fixed', { commit }); counts.fixed++; emit('security.fixed', { summary: `${cur.id} is fixed: ${cur.fixEvidence}` });
   }
   d.meta.securityScans = { ...(d.meta.securityScans ?? {}), [kind]: { kind, at, commit, complete: !!result.complete, mark, summary: clip(result.summary, 500), findings: seen.size } };
-  emit('security.scanned', { summary: `${kind} scan: ${seen.size} finding(s), ${counts.found} new, ${counts.fixed} fixed${counts.review ? `, ${counts.review} waiting for a re-review` : ''}${result.complete ? '' : '. Incomplete: '}${result.complete ? '' : clip(result.summary, 200)}` });
+  emit('security.scanned', { summary: `${kind} scan: ${seen.size} finding(s), ${counts.found} new, ${counts.fixed} fixed${counts.moved ? `, ${counts.moved} continued under a new ID` : ''}${counts.review ? `, ${counts.review} waiting for a re-review` : ''}${result.complete ? '' : '. Incomplete: '}${result.complete ? '' : clip(result.summary, 200)}` });
   settleFixReviews(ctx, d, emit);
   return { kind, ...counts, findings: seen.size, complete: !!result.complete };
 }
@@ -238,13 +302,13 @@ const planPath = (f) => /^(?:[\\/]|[A-Za-z]:)|(?:^|[\\/])\.\.(?:[\\/]|$)|^\.(?:g
 
 /**
  * Adds a fix task to the plan for each finding that blocks delivery and has none: open, not validly accepted, above the
- * policy's limit. Also when its earlier task was verified without the re-review its closing needs. Only in a project with
+ * policy's limit, of a kind that counts at the gate (gatedKinds). Also when its earlier task was verified without the re-review its closing needs. Only in a project with
  * a plan, and at most MAX_TASKS tasks for one finding. New tasks need the user's scope approval, like any new task.
  */
 export function planFixTasks(ctx, d, emit, settings) {
   if (!Object.keys(d.items ?? {}).length) return [];
   const added = []; const box = (d.meta.securityTasks ??= { seq: 0 }); const now = ctx.now();
-  const due = Object.values(d.security).filter((f) => ['open', 'fix-review'].includes(f.status) && blocksAt(f, settings.maxAllowedSeverity) && !acceptanceValid(f, settings, now)).sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || (a.id < b.id ? -1 : 1));
+  const due = Object.values(d.security).filter((f) => ['open', 'fix-review'].includes(f.status) && holdsDelivery(f, settings) && !acceptanceValid(f, settings, now)).sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || (a.id < b.id ? -1 : 1));
   for (const f of due) {
     const it = liveTask(d, f);
     if (it && !(f.status === 'fix-review' && isVerified(it) && f.closure?.problem)) continue;
@@ -344,7 +408,7 @@ export function applyAcceptances(ctx, d, emit, settings) {
 }
 
 /** Is an acceptance valid now? It ends at its expiry, at the policy's current limit for its severity, or when the severity rose. */
-function acceptanceValid(f, settings, now) {
+export function acceptanceValid(f, settings, now) {
   const a = f.acceptance; if (!a || f.status !== 'accepted' || !settings.allowRiskAcceptance) return false;
   const until = Math.min(Date.parse(a.until), Date.parse(a.at) + acceptanceLimit(settings, a.severity) * DAY);
   return now < until && severityRank(f.severity) <= severityRank(a.severity);
@@ -383,12 +447,14 @@ export function securityGate(ctx, d, emit, { env = process.env } = {}) {
     if (CODE_KINDS.includes(k) && scan.mark) { const cur = k === 'auth' ? (auth ??= authMark(ctx.root, ctx.git)) : (tree ??= treeMark(ctx.git)); if (cur !== scan.mark) reasons.push({ code: 'SCAN_OUTDATED', text: `The code${k === 'auth' ? ' or the approved API contract' : ''} changed after the last ${k} scan (${scan.at})`, remedy: `devpilot security scan --only ${k}` }); }
   }
   const pending = new Set(Object.values(d.approvals).filter((a) => a.kind === 'accept-security-risk' && a.status === 'pending').map((a) => a.decision));
-  const blocking = Object.values(d.security).filter((f) => f.status !== 'fixed' && !acceptanceValid(f, s, now) && blocksAt(f, s.maxAllowedSeverity)).sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || (a.id < b.id ? -1 : 1));
+  const unsettled = Object.values(d.security).filter((f) => f.status !== 'fixed' && !acceptanceValid(f, s, now) && blocksAt(f, s.maxAllowedSeverity)).sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || (a.id < b.id ? -1 : 1));
+  // A finding of a scan the policy does not require is reported, not gated: running a scan on request never holds delivery.
+  const counted = gatedKinds(s); const blocking = unsettled.filter((f) => counted.has(f.kind)); const advisory = unsettled.filter((f) => !counted.has(f.kind));
   for (const f of blocking) {
     const review = f.status === 'fix-review' ? `. The scan no longer reports it; it closes after ${f.task ?? 'its fix task'} has an independent re-review by the security reviewer and a regression test${f.closure?.problem ? ` (now: ${f.closure.problem})` : ''}` : f.task ? `. Fix task: ${f.task}` : '';
     reasons.push({ code: f.status === 'fix-review' ? 'FIX_REVIEW' : 'FINDING', finding: f.id, text: `${f.id} [${f.severity}] ${f.title}${review}${pending.has(f.id) ? '. An acceptance is asked for and not answered yet, which is not a fix' : ''}`, remedy: f.status === 'fix-review' ? `Let ${f.task ?? 'the fix task'} finish its reviews; DevPilot closes the finding when they are complete` : f.remediation });
   }
-  return { ok: reasons.length === 0, reasons, blocking: blocking.map((f) => f.id), settings: s };
+  return { ok: reasons.length === 0, reasons, blocking: blocking.map((f) => f.id), advisory: advisory.map((f) => f.id), settings: s };
 }
 
 /**
@@ -419,9 +485,11 @@ export function securityText(d, gate) {
   const scans = d.meta.securityScans ?? {};
   const lines = [`Scans: ${SCAN_KINDS.map((k) => (scans[k] ? `${k} ${scans[k].at.slice(0, 16).replace('T', ' ')}${scans[k].complete ? '' : ' (incomplete)'}` : `${k} never`)).join(', ')}`];
   for (const k of SCAN_KINDS.filter((x) => scans[x] && (!scans[x].complete || /not run|not checked/.test(scans[x].summary)))) lines.push(`  ${k}: ${scans[k].summary}`);
-  lines.push(`Findings: ${by('open').length} open, ${by('fix-review').length} waiting for a re-review, ${by('accepted').length} accepted, ${by('fixed').length} fixed`);
-  const state = (f) => (f.status === 'accepted' ? `ACCEPTED until ${f.acceptance.until.slice(0, 10)} (${f.acceptance.approval}) ` : f.status === 'fix-review' ? 'NO LONGER REPORTED, waiting for the re-review ' : '');
+  const moved = by('fixed').filter((f) => f.movedTo).length;
+  lines.push(`Findings: ${by('open').length} open, ${by('fix-review').length} waiting for a re-review, ${by('accepted').length} accepted, ${by('fixed').length - moved} fixed${moved ? `, ${moved} continued under a new ID after their line changed` : ''}`);
+  const advisory = new Set(gate?.advisory ?? []);
+  const state = (f) => (advisory.has(f.id) ? `NOT GATED (the policy does not require the ${f.kind} scan) ` : '') + (f.status === 'accepted' ? `ACCEPTED until ${f.acceptance.until.slice(0, 10)} (${f.acceptance.approval}) ` : f.status === 'fix-review' ? 'NO LONGER REPORTED, waiting for the re-review ' : '');
   for (const f of [...by('open'), ...by('fix-review'), ...by('accepted')].sort((a, b) => severityRank(b.severity) - severityRank(a.severity))) lines.push(`  ${f.id} [${f.severity}] ${state(f)}${f.title}\n    Owner: ${ownerOf(f)}${f.task ? `. Fix task: ${f.task}` : ''}${f.cwe ? `. ${f.cwe}` : ''}\n    Evidence: ${f.evidence}\n    Remedy: ${f.remediation}`);
-  if (gate) lines.push(gate.ok ? 'Delivery gate: passes' : `Delivery gate: HOLDS delivery\n${gate.reasons.map((r) => `  - ${r.text}\n    Remedy: ${r.remedy}`).join('\n')}`);
+  if (gate) lines.push(`${gate.ok ? 'Delivery gate: passes' : `Delivery gate: HOLDS delivery\n${gate.reasons.map((r) => `  - ${r.text}\n    Remedy: ${r.remedy}`).join('\n')}`}${gate.advisory?.length ? `\n  ${gate.advisory.length} finding(s) above the limit come from scans the policy does not require, so they do not hold delivery: ${gate.advisory.join(', ')}. Require a scan with policy.security.scans to gate it` : ''}`);
   return lines.join('\n');
 }

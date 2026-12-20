@@ -234,7 +234,7 @@ test('a policy that requires the new scans holds delivery until they are recorde
 
 test('the policy limits an acceptance by severity, and an expired acceptance reopens the finding', async (t) => {
   let time = Date.parse('2026-06-01T10:00:00Z');
-  const { ctx } = makeProject(t, { now: () => time, files: { 'src/a.js': 'exec("rm -rf " + dir);\n' }, settings: { policy: { version: 1, security: { acceptanceDays: { high: 5 } } } } });
+  const { ctx } = makeProject(t, { now: () => time, files: { 'src/a.js': 'exec("rm -rf " + dir);\n' }, settings: { policy: { version: 1, security: { scans: ['sast'], acceptanceDays: { high: 5 } } } } });
   await runScans(ctx, { kinds: ['sast'], env: {} });
   const id = Object.keys(ctx.state.security)[0]; const gate = () => ctx.store.transact((d, emit) => securityGate(ctx, d, emit, { env: {} }));
   assert.throws(() => ctx.store.transact((d, emit) => askToAcceptSecurityRisk(ctx, d, emit, id, { reason: 'not reachable', days: 10 }, { env: {} })), /from 1 to 5, the policy's limit for high findings/);
@@ -248,8 +248,11 @@ test('the policy limits an acceptance by severity, and an expired acceptance reo
   assert.equal(ctx.state.security[id].status, 'open'); assert.ok(ctx.state.security[id].acceptances[0].ended, 'the history says when it ended');
 });
 
+// The code scans hold delivery only when the policy requires them (SAST below); without that they are reported, not gated.
+const SAST = { policy: { version: 1, security: { scans: ['sast'] } } };
+
 test('devpilot security assign and scan --only sast work from the command line', (t) => {
-  const { root } = makeProject(t, { files: { 'src/a.js': 'exec("rm -rf " + dir);\n' } });
+  const { root } = makeProject(t, { files: { 'src/a.js': 'exec("rm -rf " + dir);\n' }, settings: SAST });
   const env = { ...process.env }; delete env.DEVPILOT_ORG_POLICY;
   const run = (...args) => spawnSync(process.execPath, [CLI, ...args], { cwd: root, encoding: 'utf8', env, windowsHide: true });
   const scan = run('security', 'scan', '--only', 'sast'); assert.equal(scan.status, 1, scan.stderr); assert.match(scan.stdout, /sast: 1 finding\(s\), 1 new/); assert.match(scan.stdout, /Owner: builder/); assert.match(scan.stdout, /CWE-78/);
@@ -266,7 +269,7 @@ const SQL_BAD = "export const find = (db, name) => db.query(\"SELECT * FROM user
 const SQL_GOOD = "export const find = (db, name) => db.query('SELECT * FROM users WHERE name = ?', [name]);\n";
 
 test('finding lifecycle: an owner, a fix task in the plan, an independent re-review by the security reviewer and a regression test close it', async (t) => {
-  const { ctx } = makeProject(t, { files: { 'src/db.js': SQL_BAD }, settings: { review: { cycles: 3 } } });
+  const { ctx } = makeProject(t, { files: { 'src/db.js': SQL_BAD }, settings: { review: { cycles: 3 }, ...SAST } });
   start(ctx, [task('T1')]);
   await runScans(ctx, { kinds: ['sast'], env: {} });
   const [f] = Object.values(ctx.state.security);
@@ -296,7 +299,7 @@ test('finding lifecycle: an owner, a fix task in the plan, an independent re-rev
 
 /** A project with a plan and one SQL finding with its fix task, and a way to write what the engine would record. */
 async function managed(t) {
-  const { ctx, root } = makeProject(t, { files: { 'src/db.js': SQL_BAD } });
+  const { ctx, root } = makeProject(t, { files: { 'src/db.js': SQL_BAD }, settings: SAST });
   start(ctx, [task('T1')]); await runScans(ctx, { kinds: ['sast'], env: {} });
   const id = Object.keys(ctx.state.security)[0];
   const record = ({ files = ['src/db.js', 'tests/db.test.mjs'], reviewer = 'agent-s', agent = 'security-reviewer', verdict = 'pass', sameTree = true, task: it = 'SEC-FIX-1' } = {}) => ctx.store.transact((d) => {
@@ -349,7 +352,7 @@ test('a fix task verified without the security re-review gets a new attempt, up 
 
 test('an expired acceptance reopens the finding and puts a fix task in the plan; an unknown finding cannot be assigned', async (t) => {
   let time = Date.parse('2026-06-01T10:00:00Z');
-  const { ctx } = makeProject(t, { now: () => time, files: { 'src/db.js': SQL_BAD } });
+  const { ctx } = makeProject(t, { now: () => time, files: { 'src/db.js': SQL_BAD }, settings: SAST });
   await runScans(ctx, { kinds: ['sast'], env: {} });
   const id = Object.keys(ctx.state.security)[0]; assert.equal(ctx.state.security[id].task, undefined, 'no plan, so no fix task');
   const a = ctx.store.transact((d, emit) => askToAcceptSecurityRisk(ctx, d, emit, id, { reason: 'internal tool only', days: 3 }, { env: {} }));

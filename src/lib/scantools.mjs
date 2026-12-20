@@ -4,9 +4,10 @@
 // JSON report is read; secret values are never kept (gitleaks runs with --redact, and every text is redacted again).
 import fs from 'node:fs';
 import os from 'node:os';
+import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { clip, sha256, shortId, toPosix } from './util.mjs';
-import { findTool, runTool } from './supply.mjs';
+import { findTool } from './supply.mjs';
 import { redactLine } from './codescan.mjs';
 
 export const TOOL_NAMES = ['semgrep', 'trivy', 'checkov', 'gitleaks'];
@@ -16,6 +17,33 @@ const level = (s) => ({ critical: 'critical', error: 'high', high: 'high', warni
 const cweOf = (v) => { const m = /CWE-\d{1,5}/i.exec(Array.isArray(v) ? v.join(' ') : String(v ?? '')); return m ? m[0].toUpperCase() : null; };
 // A path inside the project: tools give it relative, absolute, or (checkov) with a leading slash for the scanned folder.
 const rel = (root, f) => { const p = toPosix(String(f ?? '')).replace(/^\.\//, ''); const r = toPosix(path.resolve(root)); const inRoot = process.platform === 'win32' ? p.toLowerCase().startsWith(`${r.toLowerCase()}/`) : p.startsWith(`${r}/`); return inRoot ? p.slice(r.length + 1) : p.replace(/^\/+/, ''); };
+
+const OUTPUT = 32 * 1024 * 1024;
+/** Stops a process and everything it started. Never throws: a stop that cannot start leaves the grace timer to end the wait. */
+function stopTree(child) {
+  if (!child.pid) return;
+  if (process.platform === 'win32') { try { spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => { try { child.kill(); } catch { /* gone */ } }); } catch { try { child.kill(); } catch { /* gone */ } } }
+  else { try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* gone */ } } }
+}
+
+/**
+ * Runs a scanner without a shell, with an argument list and a time limit. semgrep, checkov and others start processes of
+ * their own, which keep the output open after the scanner itself is stopped. On time-out the whole process tree is
+ * stopped (taskkill /T, or the process group elsewhere), and after `graceMs` the result is "timed out" even if the
+ * output never closes, so the time limit always ends the wait.
+ */
+export function runScanner(cmd, args, { cwd, timeout = 300_000, graceMs = 5000 } = {}) {
+  return new Promise((resolve) => {
+    let out = ''; let err = ''; let timedOut = false; let settled = false; let grace = null; let child;
+    const done = (x) => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(grace); try { child?.stdout?.destroy(); child?.stderr?.destroy(); } catch { /* closed */ } resolve({ stdout: out, stderr: err, timedOut, ...x }); };
+    try { child = spawn(cmd, args, { cwd, shell: false, windowsHide: true, detached: process.platform !== 'win32', env: { ...process.env, NO_COLOR: '1' } }); } catch (e) { resolve({ code: null, stdout: '', stderr: '', error: e.code ?? e.message }); return; }
+    const timer = setTimeout(() => { timedOut = true; stopTree(child); grace = setTimeout(() => done({ code: null }), graceMs); }, timeout);
+    child.stdout.on('data', (d) => { if (out.length < OUTPUT) out += d; });
+    child.stderr.on('data', (d) => { if (err.length < 1024 * 1024) err += d; });
+    child.on('error', (e) => done({ code: null, error: e.code ?? e.message }));
+    child.on('close', (code) => done({ code }));
+  });
+}
 
 /** How each tool is started, and how its report becomes { rule, file, line, severity, cwe, title, snippet }. */
 const TOOLS = {
@@ -47,7 +75,7 @@ const TOOLS = {
  * Runs the installed tools. Inject `run` and `which` to test it without them. Returns { tools: [{ tool, status, reason,
  * findings }], complete, summary }: status is scanned, not-run (not installed or no local configuration), failed or timed-out.
  */
-export async function runTools(root, { run = runTool, which = findTool, only = TOOL_NAMES, timeout = 300_000 } = {}) {
+export async function runTools(root, { run = runScanner, which = findTool, only = TOOL_NAMES, timeout = 300_000 } = {}) {
   const tools = [];
   for (const name of TOOL_NAMES.filter((t) => only.includes(t))) {
     const t = TOOLS[name]; const bin = which(name);

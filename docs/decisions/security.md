@@ -8,7 +8,7 @@ The security gate knew three scans: dependencies, licences and secrets. A findin
 
 - Five scan kinds are added to `SCAN_KINDS` and to the `policy.security.scans` enum: `sast`, `iac`, `config` and `auth` (built in, in `src/lib/codescan.mjs`) and `tools` (semgrep, trivy, checkov and gitleaks, only when installed and only with local configuration, in `src/lib/scantools.mjs`).
 - The policy gets `security.acceptanceDays.critical|high|medium|low`, merged with the `atMost` rule like `maxAcceptanceDays`.
-- Security findings (the `security` collection) get new fields: `owner`, `ownerSource`, `component`, `rule`, `file`, `line`, `cwe`, `task`, `tasks`, `closure`, `acceptances`, `tasksExhausted`, and a new status `fix-review` between `open` and `fixed`. Plan items get a `security` field naming the finding a fix task belongs to. `meta.securityTasks.seq` numbers the `SEC-FIX-n` tasks.
+- Security findings (the `security` collection) get new fields: `owner`, `ownerSource`, `component`, `rule`, `file`, `line`, `cwe`, `task`, `tasks`, `closure`, `acceptances`, `tasksExhausted`, `previous`, `movedTo`, and a new status `fix-review` between `open` and `fixed`. Plan items get a `security` field naming the finding a fix task belongs to. `meta.securityTasks.seq` numbers the `SEC-FIX-n` tasks.
 - A blocking finding in a project with a plan gets a fix task through `applyPlan`, which needs the user's scope approval like every new task. A finding with a fix task closes only when its task is verified with a passing, independent, current review by the `security-reviewer` agent and a changed test file.
 - The delivery gate runs the required built-in scans again when the checked-out commit changed. Code scans are out of date when the commit's tree differs from the one scanned.
 - New command: `devpilot security assign <ID> --owner <name>`.
@@ -24,6 +24,7 @@ The security gate knew three scans: dependencies, licences and secrets. A findin
 ## Compatibility
 
 - Existing findings without the new fields keep working: the owner is derived from the kind, and a finding without a task closes as before.
-- Existing policies stay valid. The new enum values and `acceptanceDays` are optional; a policy that sets none of them behaves as before.
+- Existing policies stay valid. The new enum values and `acceptanceDays` are optional; a policy that sets none of them behaves as before: a plain `devpilot security scan` runs dependencies, licences and secrets, and only findings of those scans hold delivery. The new scans run with `--all` or `--only`, and their findings hold delivery and get fix tasks only when the policy names the scan in `security.scans`; otherwise they are reported as not gated. (The first build of this batch ran all eight scans by default and gated every finding; that was corrected before release.)
+- A code finding whose line is edited gets a new ID. It continues the earlier finding of the same rule and file when that one is no longer reported: owner, fix task and (at an equal or lower severity) the accepted risk with its expiry carry over, and both records link to each other (`previous`, `movedTo`). The earlier one is closed as moved.
 - `recordScan`, `runScans`, `securityGate`, `deliveryGate`, `askToAcceptSecurityRisk` and `applyAcceptances` keep their signatures. `runScans` takes an extra `tools` option.
 - The `security.scans` schema allows eight values instead of three; an older DevPilot reading a policy that names a new kind reports it as invalid rather than ignoring it.

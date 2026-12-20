@@ -19,12 +19,16 @@ export function crossLayer(root, { files = [], state = null, live = false, again
   return r;
 }
 
-/** Drift wins over "not checked": exit 1 when any part found drift, 3 when a part that applies was not checked, else 0. */
+/**
+ * Drift wins over "not checked": exit 1 when any part found drift, 3 when a part that applies was not checked, else 0. A
+ * part that compares with the approved API contract (routes, calls, breaking with --against) applies whenever it is asked
+ * for, so without an approved contract it is "not checked" and the exit is 3, whichever of them was asked for.
+ */
 export function crossLayerExit(r) {
   const b = [r.breaking?.approved, r.breaking?.proposed].filter((x) => x && x.applies !== false);
   const drift = (r.routes?.checked && (r.routes.drift.length || r.routes.missing.length)) || r.calls?.undefined?.length || r.models?.problems?.length || b.some((x) => x.checked && x.open) || r.features?.some((f) => f.missing.length);
   if (drift) return 1;
-  return (r.routes && !r.routes.checked) || (r.models?.applies && !r.models.checked) || b.some((x) => !x.checked) ? 3 : 0;
+  return (r.routes && !r.routes.checked) || (r.calls?.applies && !r.calls.checked) || (r.models?.applies && !r.models.checked) || b.some((x) => !x.checked) ? 3 : 0;
 }
 
 export function crossLayerText(r, state = null) {

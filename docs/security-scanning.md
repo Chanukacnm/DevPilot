@@ -90,9 +90,13 @@ Exit codes: 0 when every detected ecosystem was scanned and nothing was found, 1
 > **Experimental.** These checks and the finding management below are covered by unit tests with sample files and by tests of the engine with simulated agents. They have not yet been run against many real projects, and none of it has been seen working in a real Claude Code session. [How each capability was verified](verification-status.md) will list them once there is evidence.
 
 ```
-devpilot security scan [--only sast,iac,config,auth,tools]
+devpilot security scan [--only sast,iac,config,auth,tools | --all]
 devpilot security assign <ID> --owner <name>
 ```
+
+**Which scans run.** A plain `devpilot security scan` runs what it ran before these checks were added (dependencies, licences and secrets), plus every scan the policy requires (`policy.security.scans`). `--all` runs all eight; `--only <kinds>` runs the ones named. The output names the scans that were not run. `--only` without a value prints the syntax and exits 2.
+
+**Which findings hold delivery.** Findings of dependencies, licences and secrets hold delivery as before. Findings of `sast`, `iac`, `config`, `auth` and `tools` hold delivery, and get fix tasks in the plan, only when the policy requires that scan. Without that, a scan you run with `--all` or `--only` reports its findings, and the gate lists them as not gated; they do not hold delivery or change the plan.
 
 | Scan | What it reads | Tools needed |
 |---|---|---|
@@ -135,7 +139,9 @@ How they read files:
 - Every pattern has a bounded length, and a line is read up to 2,000 characters, so the time grows linearly with the size of the files. A file larger than 1 MB is not read, and the scan is then recorded as incomplete.
 - Comments, tests, fixtures, mocks, `node_modules`, `vendor`, build output, virtual environments and minified files are not checked.
 
-Each finding has a stable ID made from the rule, the file and a hash of the line with every secret-looking value replaced, so it keeps its ID when lines move. The same line twice in one file is two findings. Evidence shows the file, the line number and the line, with secret-looking values replaced by `[redacted ...]`; an `ENV` or `ARG` value is never shown.
+Each finding has a stable ID made from the rule, the file and a hash of the line with every secret-looking value replaced, so it keeps its ID when lines move. The same line twice in one file is two findings.
+
+**When the flagged line is edited**, its hash changes and the scan reports a new ID. DevPilot does not lose what was recorded for the old one: when the old finding is no longer reported and a new finding of the same rule appears in the same file (the only one of that rule and file on each side, or otherwise the nearest one within 10 lines), the new finding **continues** the old one. It keeps the owner, the fix task and, when its severity is not higher than the one the user accepted, the accepted risk with its original expiry. The new finding names the old one (`previous`), the old one names the new one (`movedTo`) and is closed as moved, not as fixed; both histories record it, and the scan summary counts it as "continued under a new ID". An acceptance that was asked for and not answered yet stays with the old ID and is refused when answered; ask again for the new ID. This applies to `sast`, `iac`, `config` and `tools` findings; `auth` findings are named after the operation and keep their ID. Evidence shows the file, the line number and the line, with secret-looking values replaced by `[redacted ...]`; an `ENV` or `ARG` value is never shown.
 
 ### Authentication of protected operations
 
@@ -161,17 +167,18 @@ A tool runs only when it is installed (found on `PATH` as a program, not a scrip
 ### In review and delivery
 
 - **Review.** The packet of every review with a change lists the `sast` and `config` hits on the lines the change adds, with the instruction to confirm each against the code. The reviewer reports a real one as a finding, which then goes through the usual fix and re-check; a wrong one is explained in the summary. Patterns can be wrong both ways, so they never fail a task by themselves.
-- **Delivery.** When the policy requires `sast`, `iac`, `config` or `auth` (`policy.security.scans`), the delivery gate runs those built-in scans again by itself whenever the checked-out commit (or, for `auth`, the approved contract) changed since the last one, before it decides. The `tools` scan is never started by the gate: once the code changed it is out of date and holds delivery until `devpilot security scan --only tools` runs again. Dependency, licence and secret scans work as before.
+- **Delivery.** Only the scans the policy requires hold delivery (see [which findings hold delivery](#code-container-configuration-and-authentication-checks)). When the policy requires `sast`, `iac`, `config` or `auth` (`policy.security.scans`), the delivery gate runs those built-in scans again by itself whenever the checked-out commit (or, for `auth`, the approved contract) changed since the last one, before it decides. The `tools` scan is never started by the gate: once the code changed it is out of date and holds delivery until `devpilot security scan --only tools` runs again. Dependency, licence and secret scans work as before.
 
 ### Owners, fix tasks and closing a finding
 
 - **Owner.** Every finding has one: `user` for secrets (only a person can revoke them) and licences, `builder` otherwise. `devpilot security assign <ID> --owner <name>` changes it; the change and the previous owner stay in the finding's history.
-- **Fix task.** In a project with a plan, every finding that blocks delivery (above `maxAllowedSeverity`, critical, or without a severity) and is not validly accepted gets a task `SEC-FIX-n` in the plan, marked high risk, with the evidence and the remedy. Like every new task, it waits for the user's scope approval. Its acceptance criteria are: the scan no longer reports the finding, a regression test is added or changed, and the security reviewer, who did not write the fix, reviews it. In a folder without a plan no task is added; the finding still blocks.
+- **Fix task.** In a project with a plan, every finding that blocks delivery (of a scan that counts at the gate, and above `maxAllowedSeverity`, critical, or without a severity) and is not validly accepted gets a task `SEC-FIX-n` in the plan, marked high risk, with the evidence and the remedy. Like every new task, it waits for the user's scope approval. Its acceptance criteria are: the scan no longer reports the finding, a regression test is added or changed, and the security reviewer, who did not write the fix, reviews it. In a folder without a plan no task is added; the finding still blocks.
 - **Closing.** A finding that has a fix task is not closed by a clean scan alone. The scan moves it to "waiting for the re-review", where it still blocks delivery. It is closed when its fix task is verified **and** a review of that task by the security reviewer passed, came from an agent that did not build or fix the task, had runtime evidence (when the settings require it), and saw the content that was verified, **and** the task changed a test file, recorded as the regression test. The closing record names the task, its commit, the review, the reviewer and the test. If the fix task was verified without such a review (for example with `review.cycles` below 3, which has no security cycle), a new attempt is added, at most three; after that the finding needs a person. If the problem is reported again after the fix was verified and is in the checked-out code, the finding is open again and gets a new task.
 - **Accepting a risk.** As before, only the user's typed `approve A-n` counts and a pending acceptance is not a fix. The policy may also shorten acceptances by severity with `policy.security.acceptanceDays` (`critical`, `high`, `medium`, `low`; a finding without a severity uses `critical`), within `maxAcceptanceDays`. Each acceptance is kept in the finding's list of acceptances with its dates and reason. When it expires, the finding is open again (or waiting for its re-review, if the scan had stopped reporting it) and blocks; if it has no fix task yet and the project has a plan, one is added.
 
 ### Limits of these checks
 
+- An external scanner that runs past its five-minute limit is stopped together with every process it started, and is then reported as timed out even if one of them still holds its output open.
 - The rules are few and literal. A clean result means none of these patterns matched, not that the code is secure. Use the external tools or a review for depth.
 - Kubernetes and Compose files are read line by line, not parsed as YAML; anchors, Helm templates and Kustomize overlays are not resolved.
 - Terraform modules and variables are not evaluated: a port or a CIDR that comes from a variable is not seen.

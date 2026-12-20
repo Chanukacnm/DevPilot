@@ -145,7 +145,7 @@ const CODE = [
   ['jwt-unverified', ['java'], /\.parseClaimsJwt\s{0,5}\(|\.parseUnsecuredClaims\s{0,5}\(|\bAlgorithm\.none\s{0,5}\(/],
   ['insecure-random-token', ['js', 'java'], /\bMath\.random\s{0,5}\(/, (c) => TOKEN_WORD.test(c.line.slice(0, LINE))],
   ['insecure-random-token', ['py'], /(?<![\w.])random\.(?:random|randint|randrange|choice|choices|getrandbits|sample)\s{0,5}\(/, (c) => TOKEN_WORD.test(c.line.slice(0, LINE))],
-  ['insecure-random-token', ['go'], /\brand\.(?:Int|Intn|Int31|Int31n|Int63|Int63n|Uint32|Uint64|Float64|Read|IntN|N)\s{0,5}\(/, (c) => TOKEN_WORD.test(c.line.slice(0, LINE)) && /"math\/rand(?:\/v2)?"/.test(c.text) && !c.text.includes('"crypto/rand"')],
+  ['insecure-random-token', ['go'], /\brand\.(?:Int|Intn|Int31|Int31n|Int63|Int63n|Uint32|Uint64|Float64|Read|IntN|N)\s{0,5}\(/, (c) => TOKEN_WORD.test(c.line.slice(0, LINE)) && c.facts().mathRand && !c.facts().cryptoRand],
   ['insecure-random-token', ['cs', 'java'], /\bnew\s{1,5}Random\s{0,5}\(/, (c) => TOKEN_WORD.test(c.line.slice(0, LINE))],
   ['path-from-request', ['js'], /\b(?:readFile|readFileSync|createReadStream|createWriteStream|writeFile|writeFileSync|appendFile|unlink|unlinkSync|readdir|readdirSync|rm|rmSync|sendFile|download)\s{0,5}\(/, (c) => { const a = argsAt(c); return REQUEST_JS.test(a) && !/\bbasename\s{0,3}\(|\broot\s{0,3}:/.test(a); }],
   ['path-from-request', ['py'], /(?<![\w.])(?:open|send_file|FileResponse)\s{0,5}\(/, (c) => { const a = argsAt(c); return /\brequest\.(?:args|form|values|GET|POST|query_params|path_params|files)\b/.test(a) && !/\b(?:secure_filename|basename)\s{0,3}\(/.test(a); }],
@@ -184,6 +184,8 @@ function sqlBuilt(line, at, q, lang) {
 /** A hit: { rule, line (1-based), text (the line), key (what makes it unique when the line says too little), severity, cwe }. */
 function codeHits(file, text, lang, lines) {
   const out = []; const isConfig = !lang;
+  // Facts of the whole file, worked out once when a rule first asks, so a rule never searches the file for each line.
+  let known = null; const facts = () => (known ??= { mathRand: /"math\/rand(?:\/v2)?"/.test(text), cryptoRand: text.includes('"crypto/rand"') });
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].length > LINE ? lines[i].slice(0, LINE) : lines[i]; const t = line.trim(); if (!t || commentLine(t, lang)) continue;
     if (lang) {
@@ -191,7 +193,7 @@ function codeHits(file, text, lang, lines) {
       for (const [rule, langs, re, check] of CODE) {
         if (done.has(rule) || !langs.includes(lang)) continue;
         const m = re.exec(line); if (!m) continue;
-        if (check && !check({ line, m, lines, i, text, lang, file })) continue;
+        if (check && !check({ line, m, lines, i, text, lang, file, facts })) continue;
         done.add(rule); out.push({ rule, line: i + 1, text: line });
       }
     }
@@ -428,8 +430,18 @@ export function protectedOperations(doc) {
   return out;
 }
 
+/** The .use() and .addHook() calls of a file that name authentication, in line order: { k (0-based line), mount, text }. */
+function authUses(lines) {
+  const out = [];
+  for (let k = 0; k < lines.length; k++) {
+    const m = /\.\s{0,3}(?:use|addHook)\s{0,3}\(([^\n]{0,300})/.exec(lines[k].slice(0, LINE)); if (!m || !AUTH_NAME.test(m[1])) continue;
+    out.push({ k, mount: /^\s{0,3}['"`](\/[^'"`]*)/.exec(m[1])?.[1] ?? null, text: m[0].trim() });
+  }
+  return out;
+}
+
 /** The middleware named between a JavaScript route's path and its handler, and the file-wide or global .use() calls. */
-function jsProtection(route, lines, globals) {
+function jsProtection(route, lines, globals, uses = authUses(lines)) {
   const line = (lines[route.line - 1] ?? '').slice(0, LINE); const at = line.search(/['"`]\//); if (at < 0) return null;
   const close = line.indexOf(line[at], at + 1); let rest = close < 0 ? '' : line.slice(close + 1);
   // A call that goes on over the next lines: its arguments are read from them too.
@@ -439,10 +451,7 @@ function jsProtection(route, lines, globals) {
   if (stop < 0) args.pop(); // a named handler is the last argument, and is not middleware
   const named = args.find((a) => AUTH_NAME.test(a)); if (named) return `middleware ${clip(named, 60)}`;
   // router.use(auth) or router.use('/admin', auth) earlier in the same file.
-  for (let k = 0; k < route.line - 1; k++) {
-    const m = /\.\s{0,3}(?:use|addHook)\s{0,3}\(([^\n]{0,300})/.exec(lines[k].slice(0, LINE)); if (!m || !AUTH_NAME.test(m[1])) continue;
-    const mount = /^\s{0,3}['"`](\/[^'"`]*)/.exec(m[1]); if (!mount || route.path.startsWith(mount[1])) return `${clip(m[0].trim(), 60)} earlier in the same file`;
-  }
+  for (const u of uses) { if (u.k >= route.line - 1) break; if (!u.mount || route.path.startsWith(u.mount)) return `${clip(u.text, 60)} earlier in the same file`; }
   return globals.length ? `${globals[0]} (applied to every route)` : null;
 }
 function pyProtection(lines, route, fileWide) {
@@ -479,21 +488,31 @@ export function authFindings(root, files, { idOf, dir = root, openapi = null, so
     if (/\buseGlobalGuards\s{0,3}\(|\bAPP_GUARD\b/.test(t)) globals.push(`${f}: a global guard`);
     if (/\bFastAPI\s{0,3}\([^\n]{0,300}?dependencies\s{0,3}=\s{0,3}\[[^\]\n]{0,200}(?:auth|token|user|verify)/i.test(t)) globals.push(`${f}: app-wide dependencies`);
   }
+  // Each route's candidate paths (its own, and under every mount prefix) are shaped once, into a map from shape to routes, so
+  // each operation is a lookup, not a pass over every route and prefix. Each file is split and searched once.
+  const prefixes = uniq(scan.prefixes.map((p) => p.prefix)); const byShape = new Map();
+  scan.routes.forEach((r, n) => { for (const sh of uniq([r.path, ...prefixes.map((p) => join(p, r.path))].map(routeShape))) { const l = byShape.get(sh) ?? []; if (l.at(-1) !== n) l.push(n); byShape.set(sh, l); } });
+  const facts = new Map(); const factsOf = (file) => {
+    if (facts.has(file)) return facts.get(file);
+    const t = textOf(file); const lines = t.split('\n'); const cls = t.search(/\bclass\s/); const x = { lines, head: cls < 0 ? '' : t.slice(0, cls) };
+    if (languageOf(file) === 'py') x.fileWide = /\bAPIRouter\s{0,3}\([^\n]{0,300}?dependencies\s{0,3}=\s{0,3}\[[^\]\n]{0,200}(?:auth|token|user|verify)/i.test(t) ? 'router dependencies' : /@\s{0,3}\w{0,40}\.before_request[\s\S]{0,400}?(?:auth|login|token|abort\(\s{0,3}401)/i.test(t.slice(0, 200_000)) ? 'a before_request check' : globals[0] ?? null;
+    else x.uses = authUses(lines);
+    facts.set(file, x); return x;
+  };
   const findings = []; const checked = new Set(); const notFound = [];
   for (const op of ops) {
-    const routes = scan.routes.filter((r) => (!r.method || r.method === op.method) && uniq([r.path, ...scan.prefixes.map((p) => join(p.prefix, r.path))]).some((p) => op.shapes.includes(routeShape(p))));
+    const at = new Set(); for (const sh of op.shapes) for (const n of byShape.get(sh) ?? []) at.add(n);
+    const routes = [...at].sort((a, b) => a - b).map((n) => scan.routes[n]).filter((r) => !r.method || r.method === op.method);
     if (!routes.length) { notFound.push(op.text); continue; }
     checked.add(op.text);
     for (const r of routes) {
-      const t = textOf(r.file); const lines = t.split('\n'); let how = null;
-      if (languageOf(r.file) === 'py') {
-        const fileWide = /\bAPIRouter\s{0,3}\([^\n]{0,300}?dependencies\s{0,3}=\s{0,3}\[[^\]\n]{0,200}(?:auth|token|user|verify)/i.test(t) ? 'router dependencies' : /@\s{0,3}\w{0,40}\.before_request[\s\S]{0,400}?(?:auth|login|token|abort\(\s{0,3}401)/i.test(t.slice(0, 200_000)) ? 'a before_request check' : globals[0] ?? null;
-        how = pyProtection(lines, r, fileWide);
-      } else if (/@(?:Get|Post|Put|Patch|Delete|Head|Options|All)\s{0,3}\(/.test(lines[r.line - 1] ?? '')) {
-        const above = lines.slice(Math.max(0, r.line - 8), r.line + 3).join('\n'); const head = t.slice(0, t.search(/\bclass\s/) < 0 ? 0 : t.search(/\bclass\s/));
+      const { lines, head, fileWide, uses } = factsOf(r.file); let how = null;
+      if (languageOf(r.file) === 'py') how = pyProtection(lines, r, fileWide);
+      else if (/@(?:Get|Post|Put|Patch|Delete|Head|Options|All)\s{0,3}\(/.test(lines[r.line - 1] ?? '')) {
+        const above = lines.slice(Math.max(0, r.line - 8), r.line + 3).join('\n');
         how = /@UseGuards\s{0,3}\(/.test(above) ? 'a guard on the method' : /@UseGuards\s{0,3}\(/.test(head) ? 'a guard on the controller' : globals[0] ?? null;
         if (/@Public\s{0,3}\(/.test(above)) how = null;
-      } else how = jsProtection(r, lines, globals);
+      } else how = jsProtection(r, lines, globals, uses);
       if (how) continue;
       const rule = RULES['auth-missing'];
       findings.push({ id: idOf('auth', 'auth-missing', op.text), kind: 'auth', tool: 'devpilot', rule: 'auth-missing', subject: op.text, component: r.file, location: op.text, scope: op.text, file: r.file, line: r.line, severity: rule.severity, cwe: rule.cwe,
