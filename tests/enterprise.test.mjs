@@ -288,7 +288,7 @@ test('the template and extension commands report problems and change nothing wit
   const check = cli(root, ['template', 'check']); assert.equal(check.status, 1); assert.match(check.stdout, /broken.*CANNOT BE USED/); assert.match(check.stdout, /review and test must stay/);
   const apply = cli(root, ['template', 'apply', 'broken']); assert.equal(apply.status, 1); assert.match(apply.stderr, /Nothing was changed/);
   extension(root);
-  assert.match(cli(root, ['extension']).stdout, /gen\s+disabled generator 1\.0\.0 \(not approved\)/);
+  assert.match(cli(root, ['extension']).stdout, /gen\s+disabled generator 1\.0\.0 \(not approved\. To ask the user for an approval: devpilot extension enable gen\)/);
   const run = cli(root, ['extension', 'run', 'gen']); assert.equal(run.status, 1); assert.match(run.stderr, /disabled/);
   assert.match(cli(root, ['extension', 'enable', 'gen']).stdout, /Waiting for the user: A-\d+.*approve A-\d+/);
   assert.ok(!fs.existsSync(path.join(root, 'out')));
