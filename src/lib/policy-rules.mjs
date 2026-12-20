@@ -54,16 +54,68 @@ export function fixtureViolations(root, names, paths, files) {
   return out.slice(0, MAX_FOUND + 1);
 }
 
-/** A policy pattern as a regular expression, or the reason it cannot be used. The text it is tested on is short (clipped). */
-export function compilePattern(p) { try { return { re: new RegExp(p, 'u') }; } catch (e) { return { error: clip(e.message, 160) }; } }
+const MAX_PATTERN = 200; const MAX_SUBJECT = 200;
+/**
+ * Why a policy pattern could make a check hang, or null. JavaScript regular expressions backtrack: a repeated group that
+ * itself repeats or has alternatives, such as (\w+\s?)+, takes time that doubles with every character of a text it does
+ * not match, so clipping the text does not help. Two repeated parts in a row, such as \w+\d+ or .*.*, multiply each
+ * other's work. Both are refused before the pattern is ever run. One linear pass over the pattern; no regular expression.
+ */
+const MAX_CHAIN = 1;
+const OPPOSITE = { '\\s': '\\S', '\\S': '\\s', '\\d': '\\D', '\\D': '\\d', '\\w': '\\W', '\\W': '\\w' };
+const opposite = (a, b) => OPPOSITE[a] === b;
+export function unsafePattern(p) {
+  const s = String(p); if (s.length > MAX_PATTERN) return `it is longer than ${MAX_PATTERN} characters`;
+  // Two repeated parts in a row that can match the same characters multiply each other's work: on a 200-character name
+  // that does not match, `\w+\w+x` already takes about 100 ms, and three such parts take seconds. A pair where one part
+  // is the exact opposite of the other (\s*\S+, \d+\D, \w+\W) cannot share a character, so it costs no more than one.
+  const stack = [{ repeat: false, alt: false, last: 0 }]; let chain = 0; let i = 0; let lastAtom = null;
+  // Reads a quantifier at i: true when it repeats without a small bound (*, +, {n,} or {n,m} with m > 1).
+  const quantifier = () => {
+    const c = s[i]; const lazy = () => { if (s[i] === '?') i++; };
+    if (c === '*' || c === '+') { i++; lazy(); return true; }
+    if (c === '?') { i++; lazy(); return false; }
+    if (c === '{') { const m = /^\{(\d{1,6})(,(\d{0,6}))?\}/.exec(s.slice(i, i + 16)); if (m) { i += m[0].length; lazy(); return !!m[2] && (m[3] === '' || Number(m[3]) > 1); } }
+    return false;
+  };
+  while (i < s.length) {
+    const c = s[i]; let inner = null; const at = i;
+    if (c === '|') { stack.at(-1).alt = true; chain = 0; i++; continue; }
+    if (c === '(') {
+      stack.push({ repeat: false, alt: false, last: 0 }); chain = 0; i++;
+      if (s[i] === '?') { i++; if (s[i] === '<' && (s[i + 1] === '=' || s[i + 1] === '!')) i += 2; else if (s[i] === '<') { const j = s.indexOf('>', i); i = j < 0 ? s.length : j + 1; } else i++; }
+      continue;
+    }
+    if (c === ')') { inner = stack.length > 1 ? stack.pop() : { repeat: false, alt: false, last: 0 }; inner.last = chain; i++; }
+    else if (c === '\\') { const e = s[i + 1]; i += 2; if ((e === 'p' || e === 'P' || e === 'u' || e === 'k') && (s[i] === '{' || s[i] === '<')) { const j = s.indexOf(s[i] === '{' ? '}' : '>', i); i = j < 0 ? s.length : j + 1; } }
+    else if (c === '[') { let j = i + 1; if (s[j] === '^') j++; if (s[j] === ']') j++; while (j < s.length && s[j] !== ']') j += s[j] === '\\' ? 2 : 1; i = j + 1; }
+    else i++;
+    const atom = s.slice(at, i); const repeat = quantifier();
+    if (inner && repeat && (inner.repeat || inner.alt)) return 'it repeats a group that itself repeats or has alternatives, which can take time that doubles with every character of a name (catastrophic backtracking)';
+    const apart = repeat && !inner && chain === 1 && lastAtom && opposite(lastAtom, atom);
+    const next = apart ? 1 : repeat ? chain + 1 : inner && !inner.alt ? inner.last : 0;
+    if (next > MAX_CHAIN) return 'it has two repeated parts in a row that can match the same characters, which multiply each other\'s work on a name that does not match';
+    lastAtom = repeat && !inner ? atom : null;
+    const top = stack.at(-1); if (repeat || inner?.repeat) top.repeat = true;
+    chain = next;
+  }
+  return null;
+}
+
+/** A policy pattern as a regular expression, or the reason it cannot be used. Unsafe patterns are refused, never run. */
+export function compilePattern(p) {
+  const unsafe = unsafePattern(p); if (unsafe) return { error: `${unsafe}. Write it without nested repetition, and put a literal between repeated parts, as in [A-Z]+-\\d+` };
+  try { return { re: new RegExp(p, 'u') }; } catch (e) { return { error: `it is not a valid regular expression (${clip(e.message, 160)})` }; }
+}
 const subjectOf = (d, c) => c.subject ?? (d.items[c.item] ? `${c.item}: ${d.items[c.item].title}` : null);
 
 /** Branch names DevPilot would deliver from, and subjects of commits waiting for delivery, against naming.branch and naming.commit. */
 export function namingViolations(ctx, d, naming) {
   const out = []; const branch = naming?.branch ?? []; const commit = naming?.commit ?? []; if (!branch.length && !commit.length) return out;
-  const compiled = (list, field) => list.map((p) => ({ p, ...compilePattern(p) })).filter((x) => { if (x.error) out.push({ code: 'POLICY_PATTERN_INVALID', field, message: `${field} has a pattern that is not a valid regular expression (${x.error})`, remediation: `Correct the pattern ${JSON.stringify(x.p)} in the policy` }); return !x.error; });
+  const compiled = (list, field) => list.map((p) => ({ p, ...compilePattern(p) })).filter((x) => { if (x.error) out.push({ code: 'POLICY_PATTERN_INVALID', field, message: `${field} has a pattern that cannot be used: ${x.error}`, remediation: `Correct the pattern ${JSON.stringify(clip(String(x.p), MAX_PATTERN))} in the policy` }); return !x.error; });
   const b = compiled(branch, 'policy.naming.branch'); const m = compiled(commit, 'policy.naming.commit');
-  const miss = (list, name) => list.filter((x) => !x.re.test(clip(name, 200)));
+  // Names stay bounded too, so even a pattern that passes the check above runs on a short text.
+  const miss = (list, name) => list.filter((x) => !x.re.test(String(name).slice(0, MAX_SUBJECT)));
   if (b.length) {
     const names = uniq(ctx.config.delivery.routes.map((r) => (r.strategy === 'frozen-source' ? r.source || ctx.git?.branch() || '' : `devpilot/${r.id}/1`)).filter(Boolean));
     for (const n of names) for (const x of miss(b, n)) out.push({ code: 'BRANCH_NAME', field: 'policy.naming.branch', branch: n, message: `Delivery would push the branch "${n}", which does not match ${JSON.stringify(x.p)}`, remediation: n.startsWith('devpilot/') ? 'Allow the delivery branches devpilot/<route>/<n> in the pattern, or deliver from a source branch whose name matches (delivery.routes[].source)' : `Rename the branch "${n}" to match, or change delivery.routes` });

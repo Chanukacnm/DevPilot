@@ -32,7 +32,7 @@ export function sharedOf(ctx, d) {
   const share = new Set(ctx.config.team.share ?? []);
   return {
     blockers: share.has('blockers') ? openBlockers(d).slice(-SHARED).map((b) => ({ id: b.id, title: clip(redact(b.title), 160), item: b.item ?? null, kind: b.kind ?? null, at: b.createdAt ?? b.at ?? null })) : [],
-    approvals: share.has('approvals') ? Object.values(d.approvals).filter((a) => ['pending', 'approved'].includes(a.status)).slice(-SHARED).map((a) => ({ kind: a.kind, binding: clip(String(a.binding ?? ''), 200), status: a.status, title: clip(redact(a.title), 160), item: a.item ?? null, signatures: (a.signatures ?? []).filter((x) => x.binding === a.binding && !x.shared && x.by?.developer).slice(-20).map((x) => ({ by: { developer: x.by.developer }, roles: x.roles, at: x.at })) })) : [],
+    approvals: share.has('approvals') ? Object.values(d.approvals).filter((a) => ['pending', 'approved'].includes(a.status)).slice(-SHARED).map((a) => ({ kind: a.kind, binding: clip(String(a.binding ?? ''), 200), status: a.status, title: clip(redact(a.title), 160), item: a.item ?? null, signatures: (a.signatures ?? []).filter((x) => x.binding === a.binding && !x.shared && x.by?.developer && x.by.developer === ctx.config.team.developer).slice(0, 1).map((x) => ({ by: { developer: x.by.developer }, roles: x.roles, at: x.at })) })) : [],
     delivery: share.has('delivery') ? Object.values(d.prs ?? {}).slice(-SHARED).map((p) => ({ id: p.key ?? p.id, route: p.route ?? null, target: p.target ?? null, state: p.state ?? null, url: p.url ?? null, items: (p.items ?? []).slice(0, SHARED) })) : [],
   };
 }
@@ -47,7 +47,9 @@ function readBoard(ctx) {
     let v; try { v = JSON.parse(ctx.git.fileAt(head.sha, f)); } catch { continue; } // one broken file must not stop everyone
     if (!NAME.test(v?.developer ?? '') || f !== `members/${v.developer}.json` || typeof v.items !== 'object' || Number.isNaN(Date.parse(v.expires))) continue;
     const handoffs = Object.fromEntries(Object.entries(v.handoffs && typeof v.handoffs === 'object' ? v.handoffs : {}).filter(([k, to]) => k.length < 80 && NAME.test(String(to))));
-    people.push({ developer: v.developer, at: v.at, expires: v.expires, workers: Math.max(0, Math.min(500, Number(v.workers) || 0)), items: Object.keys(v.items).filter((k) => typeof k === 'string' && k.length < 80), done: v.done && typeof v.done === 'object' ? v.done : {}, skills: Array.isArray(v.skills) ? v.skills.filter((s) => NAME.test(String(s))).slice(0, 50) : [], handoffs, ...readShared(v) });
+    // The file speaks only for its owner: a shared signature in another developer's name is dropped here.
+    const shared = readShared(v); shared.approvals = shared.approvals.map((a) => ({ ...a, signatures: a.signatures.filter((x) => x.by.developer === v.developer).slice(0, 1) }));
+    people.push({ developer: v.developer, at: v.at, expires: v.expires, workers: Math.max(0, Math.min(500, Number(v.workers) || 0)), items: Object.keys(v.items).filter((k) => typeof k === 'string' && k.length < 80), done: v.done && typeof v.done === 'object' ? v.done : {}, skills: Array.isArray(v.skills) ? v.skills.filter((s) => NAME.test(String(s))).slice(0, 50) : [], handoffs, ...shared });
   }
   return { tip: head.sha, people };
 }

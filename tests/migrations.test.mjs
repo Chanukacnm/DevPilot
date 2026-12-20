@@ -54,9 +54,10 @@ test('a statement past the first forty still decides whether a migration is dest
 });
 
 test('the down part of a migration is its way back, not a destructive change', () => {
-  const goose = ops('db/migrations/005.sql', '-- +goose Up\nCREATE TABLE a (id int);\n-- +goose Down\nDROP TABLE a;\n');
+  // A goose down part counts as the way back only in a project that shows it runs goose (see review-b3-g1 for the rest).
+  const goose = ops('db/migrations/005.sql', '-- +goose Up\nCREATE TABLE a (id int);\n-- +goose Down\nDROP TABLE a;\n', { runners: ['goose'] });
   assert.equal(goose.destructive, false); assert.equal(goose.rollback.status, 'present');
-  const lone = ops('db/migrations/006.sql', 'CREATE TABLE a (id int);\n-- +goose Down\nDROP TABLE users;\n');
+  const lone = ops('db/migrations/006.sql', 'CREATE TABLE a (id int);\n-- +goose Down\nDROP TABLE users;\n', { runners: ['goose'] });
   assert.equal(lone.destructive, true, 'a down comment without an up marker hides nothing from a plain SQL runner');
   const knex = ops('migrations/20240101_users.js', "exports.up = function (knex) {\n  return knex.schema.dropTable('legacy');\n};\nexports.down = function (knex) {\n  return knex.schema.createTable('legacy', (t) => { t.increments(); });\n};\n");
   assert.equal(knex.tool, 'knex'); assert.deepEqual(lineOps(knex), ['2:drop-table']); assert.equal(knex.rollback.status, 'present');

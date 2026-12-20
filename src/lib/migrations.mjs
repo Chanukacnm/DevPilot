@@ -27,6 +27,9 @@ export const OPERATIONS = Object.freeze({
   rename: { approval: true, dataLoss: false, text: 'renames a table or column. Code that still uses the old name stops working' },
   'not-null': { approval: true, dataLoss: false, text: 'makes a column required without a default. It fails on existing rows without a value' },
   'drop-object': { approval: false, dataLoss: false, text: 'drops an index, constraint, view or other object. No rows are lost, but behaviour or speed can change' },
+  // A "down" marker that the tool does not honour hides nothing: the statements after it run with the migration, so they
+  // are counted, and the file needs a typed approval because its author meant them as a way back, not as a change.
+  'down-part': { approval: true, dataLoss: false, text: 'has statements after a "down" marker that its tool runs with the rest of the file, so they count as part of the change' },
 });
 
 // ---- finding migration files -------------------------------------------------------------------------------------------
@@ -186,14 +189,64 @@ export function codeScan(text, lang) {
   return { mask: mask.join(''), literals };
 }
 
+// ---- runners that split one SQL file ----------------------------------------------------------------------------------------
+
+// The only runners that run the parts of one SQL file apart, with the markers each one reads. They are matched as the
+// runners match them: at the start of the line and with the case they use. Flyway, Prisma, Liquibase, golang-migrate
+// (which keeps the way back in a separate .down.sql file) and plain SQL runners execute the whole file, marker or not.
+const RUNNERS = {
+  goose: { up: /^--[ \t]*\+goose[ \t]+Up(?:[ \t]|$)/, down: /^--[ \t]*\+goose[ \t]+Down(?:[ \t]|$)/ },
+  dbmate: { up: /^--[ \t]*migrate:up(?:[ \t]|$)/, down: /^--[ \t]*migrate:down(?:[ \t]|$)/ },
+  'sql-migrate': { up: /^--[ \t]*\+migrate[ \t]+Up(?:[ \t]|$)/, down: /^--[ \t]*\+migrate[ \t]+Down(?:[ \t]|$)/ },
+};
+/** Project files that can show which of these runners a project uses. Looked for in the migration's folder and above. */
+const RUNNER_FILES = ['go.mod', 'package.json', 'Gemfile', 'Makefile', 'docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml', 'dbconfig.yml', '.dbmate'];
+const RUNNER_TEXT = 'go.mod, package.json, Gemfile, Makefile, a compose file, .dbmate or dbconfig.yml';
+/** The runners one project file names. The words are specific enough that a mention is taken as use. */
+function runnersNamed(name, text) {
+  const s = String(text).slice(0, 512 * 1024); const out = [];
+  if (name === 'go.mod') { if (/github\.com\/pressly\/goose\b/.test(s)) out.push('goose'); if (/github\.com\/rubenv\/sql-migrate\b/.test(s)) out.push('sql-migrate'); if (/github\.com\/amacneil\/dbmate\b/.test(s)) out.push('dbmate'); return out; }
+  if (name === 'dbconfig.yml') return ['sql-migrate']; // the configuration file of sql-migrate
+  if (name === '.dbmate') return ['dbmate'];
+  if (/\bdbmate\b/.test(s)) out.push('dbmate');
+  if (name !== 'package.json' && name !== 'Gemfile') { if (/\bgoose\b/.test(s)) out.push('goose'); if (/\bsql-migrate\b/.test(s)) out.push('sql-migrate'); }
+  return out;
+}
+/**
+ * Which runners a migration's project uses, from the project files in its folder and the folders above it. `read(rel)`
+ * gives a file's text, or null when it does not exist. Each folder is read once.
+ */
+export function runnerFinder(read) {
+  const seen = new Map();
+  const at = (dir) => {
+    if (seen.has(dir)) return seen.get(dir); const found = new Set();
+    for (const name of RUNNER_FILES) { const text = read(dir ? `${dir}/${name}` : name); if (text != null) for (const r of runnersNamed(name, text)) found.add(r); }
+    seen.set(dir, found); return found;
+  };
+  return (file) => { const out = new Set(); let dir = path.posix.dirname(toPosix(file)); for (let k = 0; k < 16; k++) { for (const r of at(dir === '.' ? '' : dir)) out.add(r); if (dir === '.' || dir === '/' || !dir) break; dir = path.posix.dirname(dir); } return [...out]; };
+}
+const TOOL_NAMES = { prisma: 'Prisma', 'golang-migrate': 'golang-migrate', flyway: 'Flyway', liquibase: 'Liquibase', sql: 'a plain SQL runner' };
+/**
+ * The part (up or down) of each line of a SQL migration. A marker counts only for a generic SQL folder whose project
+ * shows that it uses that runner (`runners`), and a down marker only after an up marker, as those runners require.
+ * Every other marker hides nothing: what follows it runs with the file. Such markers are returned with the reason.
+ */
+function sqlSections(lines, tool, runners = []) {
+  let cur = 'up'; let up = false; const ignored = [];
+  const part = lines.map((l, i) => {
+    for (const [name, m] of Object.entries(RUNNERS)) {
+      const isUp = m.up.test(l); const isDown = !isUp && m.down.test(l); if (!isUp && !isDown) continue;
+      if (tool !== 'sql' || !runners.includes(name)) { if (isDown) ignored.push({ line: i + 1, runner: name, why: tool !== 'sql' ? `${TOOL_NAMES[tool] ?? tool} runs the whole file, so the ${name} "down" marker on line ${i + 1} does not stop the statements after it` : `nothing in the project (${RUNNER_TEXT}) shows that it uses ${name}, so the "down" marker on line ${i + 1} is counted as a comment and the statements after it as part of the migration` }); break; }
+      if (isUp) up = true; if (up) cur = isUp ? 'up' : 'down'; break;
+    }
+    return cur;
+  });
+  return { part, ignored };
+}
+
 const PREFIX = /^(?:(?:export|public|private|protected|internal|static|async|override|function|def|void|const|let|var)\b ?|self\.)/;
-/** Which part of a migration a line starts: 'up', 'down' or null (the line starts nothing). */
-function marker(line, lang) {
-  if (lang === 'sql') {
-    if (/^[ \t]*--[ \t]*(?:\+goose[ \t]+Down|migrate:down|\+migrate[ \t]+Down|\/\/[ \t]*@UNDO)/i.test(line)) return 'down';
-    if (/^[ \t]*--[ \t]*(?:\+goose[ \t]+Up|migrate:up|\+migrate[ \t]+Up)/i.test(line)) return 'up';
-    return null;
-  }
+/** Which part of a code migration a line starts: 'up', 'down' or null (the line starts nothing). */
+function marker(line) {
   if (/\b(?:module\.)?exports\.down\b|\bdir\.down\b/.test(line)) return 'down';
   if (/\b(?:module\.)?exports\.up\b|\bdir\.up\b/.test(line)) return 'up';
   let t = line.trim(); for (let k = 0; k < 6; k++) { const m = PREFIX.exec(t); if (!m) break; t = t.slice(m[0].length).trimStart(); }
@@ -202,14 +255,13 @@ function marker(line, lang) {
   return null;
 }
 /**
- * The part (up or down) of each line. Liquibase rollback blocks (XML elements or indented YAML keys) are down. In SQL a
- * down marker counts only after an up marker, as tools that run the parts apart write them: a lone "down" comment in a
- * plain SQL file would not stop a runner from executing what follows.
+ * The part (up or down) of each line of a code or Liquibase migration. Liquibase rollback blocks (XML elements or
+ * indented YAML keys) are down. SQL files are split by sqlSections.
  */
 function sections(lines, lang) {
-  let cur = 'up'; let xml = false; let yaml = -1; let up = lang !== 'sql';
+  let cur = 'up'; let xml = false; let yaml = -1;
   return lines.map((l) => {
-    if (lang !== 'xml') { const m = marker(l, lang); if (m === 'up') up = true; if (m && up) cur = m; return cur; }
+    if (lang !== 'xml') { const m = marker(l); if (m) cur = m; return cur; }
     if (xml) { if (/<\/rollback>/.test(l)) xml = false; return 'down'; }
     const indent = /^[ \t]*/.exec(l)[0].length;
     if (yaml >= 0) { if (!l.trim() || indent > yaml) return 'down'; yaml = -1; }
@@ -277,27 +329,32 @@ function codeOperations(text, lang) {
 
 /**
  * Reads one migration: its destructive operations (outside its down part), what would undo it, and whether a backup is
- * needed. `files` are the other files of the project, to find a separate down migration.
+ * needed. `files` are the other files of the project, to find a separate down migration. `runners` are the runners that
+ * split one SQL file which the project shows it uses (see runnerFinder); without them no SQL "down" marker is honoured.
  */
-export function analyseMigration(file, text, { tool = null, role = 'up', lang = langOf(file), files = [] } = {}) {
-  const f = toPosix(file); const s = String(text); let ops = []; let kinds = new Set(); let more = 0; let statements = 0; let down = 0; let code = null;
+export function analyseMigration(file, text, { tool = null, role = 'up', lang = langOf(file), files = [], runners = [] } = {}) {
+  const f = toPosix(file); const s = String(text); let ops = []; let kinds = new Set(); let more = 0; let statements = 0; let down = 0; let code = null; let sql = null; let downPart = null;
   tool = tool === 'js' ? jsTool(s) : tool;
   if (lang === 'sql') {
-    const part = sections(s.split('\n'), 'sql');
+    sql = sqlSections(s.split('\n'), tool, runners); const { part, ignored } = sql;
+    const add = (op, line, statement, extra = {}) => { if (kinds.add(op) && ops.length < MAX_OPS) ops.push({ op, line, statement, ...extra }); else more++; };
     for (const st of splitStatements(s)) {
       statements++; const inDown = role === 'down' || part[st.line - 1] === 'down'; if (inDown) down++;
+      // A statement after a marker its tool does not honour runs with the file: counted, and the file needs an approval.
+      const after = !inDown && ignored.find((m) => m.line < st.line);
+      if (after && !kinds.has('down-part')) { downPart = after.why; add('down-part', after.line, shown(st.text), { why: after.why }); }
       const found = sqlOperations(st.text); if (!found.length || inDown) continue;
-      for (const op of found) if (kinds.add(op) && ops.length < MAX_OPS) ops.push({ op, line: st.line, statement: shown(st.text), ...(st.nested ? { nested: true } : {}) }); else more++;
+      for (const op of found) add(op, st.line, shown(st.text), st.nested ? { nested: true } : {});
     }
   } else { code = codeOperations(s, lang); ops = role === 'down' ? [] : code.ops; more = role === 'down' ? 0 : code.more; kinds = role === 'down' ? new Set() : code.kinds; }
   ops = ops.map((o) => ({ ...o, approval: OPERATIONS[o.op].approval, dataLoss: OPERATIONS[o.op].dataLoss }));
   // Decided on every operation found, not only on the ones whose text is kept.
   const all = [...kinds];
-  return { file: f, tool, role, statements, operations: ops, more, kinds: all, destructive: all.some((k) => OPERATIONS[k].approval), dataLoss: all.some((k) => OPERATIONS[k].dataLoss), rollback: rollbackOf(f, s, { tool, role, lang, code, down, files }) };
+  return { file: f, tool, role, statements, operations: ops, more, kinds: all, destructive: all.some((k) => OPERATIONS[k].approval), dataLoss: all.some((k) => OPERATIONS[k].dataLoss), ...(downPart ? { downPart } : {}), rollback: rollbackOf(f, s, { tool, role, lang, code, sql, down, files }) };
 }
 
 /** What would undo a migration, from what exists. Nothing is written or guessed: a missing way back is reported as missing. */
-function rollbackOf(file, text, { tool, role, lang, code, down, files }) {
+function rollbackOf(file, text, { tool, role, lang, code, sql, down, files }) {
   const r = (status, evidence) => ({ status, text: evidence });
   if (role === 'down') return r('is-reversal', 'This file is itself a down or undo migration');
   if (role === 'repeatable') return r('none', 'A repeatable migration runs again whenever it changes. It has no down migration');
@@ -305,7 +362,7 @@ function rollbackOf(file, text, { tool, role, lang, code, down, files }) {
   const dir = path.posix.dirname(file); const base = path.posix.basename(file); const set = new Set(files.map(toPosix));
   const sibling = (name) => { const p = dir === '.' ? name : `${dir}/${name}`; return set.has(p) ? p : null; };
   if (lang === 'sql') {
-    if (sections(String(text).split('\n'), 'sql').includes('down')) return down ? r('present', 'The file has its own down part') : r('none', 'The down part of the file is empty');
+    if (sql?.part.includes('down')) return down ?r('present', 'The file has its own down part') : r('none', 'The down part of the file is empty');
     const flyway = /^V(\d+(?:[._]\d+)*)__/.exec(base); if (flyway) { const u = files.map(toPosix).find((x) => path.posix.dirname(x) === dir && new RegExp(`^U${flyway[1].replace(/\./g, '\\.')}__`).test(path.posix.basename(x))); if (u) return r('present', `Undo migration ${u}`); return r('none', `No undo migration (U${flyway[1]}__…) next to it`); }
     const found = [base.replace(/\.up\.sql$/i, '.down.sql'), base === 'up.sql' ? 'down.sql' : null, base.replace(/\.sql$/i, '.down.sql'), base.replace(/\.sql$/i, '_down.sql'), base.replace(/\.sql$/i, '.rollback.sql'), base.replace(/\.sql$/i, '_rollback.sql'), base.replace(/(^|[._-])up([._-])/i, '$1down$2')].filter((x) => x && x !== base).map(sibling).find(Boolean);
     if (found) return r('present', `Down migration ${found}`);
@@ -333,12 +390,12 @@ export function resolveBase(ctx, ref = null) {
 }
 
 /** One changed migration. `now` is null for a removed file, `before` null for a new one. Returns null when nothing changed. */
-function entryOf(file, cls, { now, before }, files) {
+function entryOf(file, cls, { now, before }, files, runners = []) {
   if (now == null && before == null) return null;
   const hash = now == null ? `deleted:${migrationHash(before)}` : migrationHash(now);
   if (before != null && now != null && migrationHash(before) === hash) return null;
   const history = before == null ? null : now == null ? 'deleted' : 'edited';
-  const analysis = now == null ? null : analyseMigration(file, now, { ...cls, files });
+  const analysis = now == null ? null : analyseMigration(file, now, { ...cls, files, runners });
   return { file: toPosix(file), tool: analysis?.tool ?? cls.tool, role: cls.role, hash, inBase: before != null, history, analysis };
 }
 
@@ -348,8 +405,8 @@ export const backupNeeded = (e) => !!e.analysis?.dataLoss;
 
 /** Every migration file of the project, read as it is now. For "devpilot migrations show". */
 export function listMigrations(ctx) {
-  const extra = ctx.config?.migrations?.paths ?? []; const files = projectFiles(ctx.root, ctx.git); const list = []; let unread = 0;
-  for (const f of files) { const cls = classifyMigration(f, extra); if (!cls) continue; const text = readText(ctx.root, f); if (text === null) { unread++; continue; } list.push(analyseMigration(f, text, { ...cls, files })); }
+  const extra = ctx.config?.migrations?.paths ?? []; const files = projectFiles(ctx.root, ctx.git); const list = []; let unread = 0; const runners = runnerFinder((f) => readText(ctx.root, f));
+  for (const f of files) { const cls = classifyMigration(f, extra); if (!cls) continue; const text = readText(ctx.root, f); if (text === null) { unread++; continue; } list.push(analyseMigration(f, text, { ...cls, files, runners: runners(f) })); }
   return { migrations: list, unread, tools: uniq(list.map((m) => m.tool)) };
 }
 
@@ -359,12 +416,12 @@ export function pendingMigrations(ctx, { base = null } = {}) {
   let changed;
   if (b.commit) changed = uniq([...ctx.git.zlist(['diff', '--relative', '--name-only', '--no-renames', '-z', b.commit]), ...ctx.git.zlist(['ls-files', '-z', '--others', '--exclude-standard'])].map(toPosix));
   else changed = files;
-  const entries = [];
+  const entries = []; const runners = runnerFinder((f) => readText(ctx.root, f));
   for (const f of changed) {
     const cls = classifyMigration(f, extra); if (!cls) continue;
     const exists = fs.existsSync(path.join(ctx.root, f)); const now = exists ? readText(ctx.root, f) : null;
     if (exists && now === null) { notes.push(`${f} is larger than 2 MB or unreadable, so it was not checked`); continue; }
-    const e = entryOf(f, cls, { now, before: b.commit ? ctx.git.fileAt(b.commit, `./${f}`) : null }, files); if (e) entries.push(e);
+    const e = entryOf(f, cls, { now, before: b.commit ? ctx.git.fileAt(b.commit, `./${f}`) : null }, files, runners(f)); if (e) entries.push(e);
   }
   return { base: b, entries, notes };
 }
@@ -373,8 +430,10 @@ export function pendingMigrations(ctx, { base = null } = {}) {
 export function changedMigrations(ctx, base, head) {
   const extra = ctx.config?.migrations?.paths ?? []; const list = ctx.git.changedBetween(base, head).filter((f) => classifyMigration(f, extra));
   if (!list.length) return [];
-  const tree = ctx.git.zlist(['ls-tree', '-r', '-z', '--name-only', head]).map(toPosix);
-  return list.map((f) => entryOf(f, classifyMigration(f, extra), { now: ctx.git.fileAt(head, f), before: ctx.git.fileAt(base, f) }, tree)).filter(Boolean);
+  const tree = ctx.git.zlist(['ls-tree', '-r', '-z', '--name-only', head]).map(toPosix); const inTree = new Set(tree);
+  // The project files are read as they are in the delivered commit, like the migrations themselves.
+  const runners = runnerFinder((f) => (inTree.has(f) ? ctx.git.fileAt(head, f) : null));
+  return list.map((f) => entryOf(f, classifyMigration(f, extra), { now: ctx.git.fileAt(head, f), before: ctx.git.fileAt(base, f) }, tree, runners(f))).filter(Boolean);
 }
 
 // ---- approvals -------------------------------------------------------------------------------------------------------------
@@ -390,7 +449,7 @@ export function migrationApproval(d, e) {
   return { current: list.filter((a) => mine(a) && typedByUser(a)).at(-1) ?? null, pending: list.find((a) => mine(a) && a.status === 'pending') ?? null, outdated: list.filter((a) => !mine(a) && a.status === 'approved').at(-1) ?? null, notTyped: list.filter((a) => mine(a) && a.status === 'approved' && !typedByUser(a)).at(-1) ?? null };
 }
 
-const what = (e) => [e.history === 'edited' ? 'changes a migration that already exists on the base branch' : e.history === 'deleted' ? 'removes a migration that exists on the base branch' : null, ...(e.analysis?.kinds ?? []).filter((k) => OPERATIONS[k].approval).map((k) => OPERATIONS[k].text)].filter(Boolean).join('; ');
+const what = (e) => [e.history === 'edited' ? 'changes a migration that already exists on the base branch' : e.history === 'deleted' ? 'removes a migration that exists on the base branch' : null, ...(e.analysis?.kinds ?? []).filter((k) => OPERATIONS[k].approval).map((k) => (k === 'down-part' && e.analysis.downPart ? `${OPERATIONS[k].text} (${e.analysis.downPart})` : OPERATIONS[k].text))].filter(Boolean).join('; ');
 
 /** Asks the user to allow one destructive migration or history change, bound to the file's content hash. */
 export function askToAllowMigration(ctx, d, emit, e) {
@@ -399,7 +458,7 @@ export function askToAllowMigration(ctx, d, emit, e) {
   const ops = (e.analysis?.operations ?? []).filter((o) => o.approval);
   const details = [
     `File: ${e.file} (${e.tool}), content ${e.hash.slice(0, 20)}. The approval counts only for exactly this content: any later edit needs a new one`,
-    ...ops.slice(0, 10).map((o) => `Line ${o.line}: ${OPERATIONS[o.op].text}${o.nested ? ' (inside a function or block)' : ''}. ${o.statement}`), ...(ops.length > 10 ? [`and ${ops.length - 10} more`] : []),
+    ...ops.slice(0, 10).map((o) => `Line ${o.line}: ${OPERATIONS[o.op].text}${o.why ? ` (${o.why})` : ''}${o.nested ? ' (inside a function or block)' : ''}. ${o.statement}`), ...(ops.length > 10 ? [`and ${ops.length - 10} more`] : []),
     ...(e.history ? [`History: ${e.history === 'edited' ? 'this migration exists on the base branch and is changed. A database that ran the old version will not run it again' : 'this migration exists on the base branch and is removed. Databases that ran it keep its changes'}`] : []),
     `Way back: ${e.analysis?.rollback.text ?? 'not applicable, the file is removed'}`,
     backupNeeded(e) ? 'Backup: needed. Approving also confirms that a current backup of the affected data exists, or that losing it is acceptable. DevPilot takes no backup' : 'Backup: not needed for this change, as no rows or values are removed or rewritten',
@@ -412,9 +471,14 @@ const LOCAL = new Set(['development', 'test']);
 const SHARED_WORDS = /(?:^|[^a-z])(prod|production|live|staging|stage|uat|preprod|shared)(?:[^a-z]|$)/i;
 /** Where migrations.verifyCommand runs, as configured. A command that names another environment counts as that one. */
 export function targetOf(cfg = {}) {
-  const environment = cfg.environment ?? 'development'; const hint = SHARED_WORDS.exec((cfg.verifyCommand ?? []).join(' '))?.[1];
-  return { environment, local: LOCAL.has(environment) && !hint, why: !LOCAL.has(environment) ? `migrations.environment is "${environment}"` : hint ? `the command names "${hint}"` : `migrations.environment is "${environment}"` };
+  const environment = cfg.environment ?? 'development'; const named = SHARED_WORDS.exec((cfg.verifyCommand ?? []).join(' '))?.[1]?.toLowerCase() ?? null;
+  // The configured name is always shown, and so is a target the command names: a title that only said "development"
+  // would ask the user to approve the opposite of what the command may reach.
+  const text = named ? `the ${environment} database as configured, though the command names "${named}", so it may reach a non-development database` : `the ${environment} database`;
+  return { environment, named, text, local: LOCAL.has(environment) && !named, why: !LOCAL.has(environment) ? `migrations.environment is "${environment}"${named ? ` and the command names "${named}"` : ''}` : named ? `the command names "${named}"` : `migrations.environment is "${environment}"` };
 }
+/** What a verification run ran: the command and its environment. A run of another command verifies nothing now. */
+const setupOf = (cfg) => hashOf({ command: cfg.verifyCommand ?? [], environment: cfg.environment ?? 'development' });
 const runBinding = (cfg, entries) => hashOf({ command: cfg.verifyCommand ?? [], environment: cfg.environment ?? 'development', files: Object.fromEntries(entries.map((e) => [e.file, e.hash])) });
 
 /** Asks the user to allow one run of the verification command against a database that is not a disposable development one. */
@@ -423,7 +487,7 @@ export function askToRunMigrations(ctx, d, emit, entries) {
   if (!(cfg.verifyCommand ?? []).length) fail('NOT_CONFIGURED', 'migrations.verifyCommand is not set, so there is nothing to run.');
   if (t.local) fail('NOT_NEEDED', 'The command runs against a development database, which needs no approval. Run: devpilot migrations verify');
   const risky = entries.filter(needsApproval);
-  return requestApproval(ctx, d, emit, { kind: 'migration', title: `Run the migrations against the ${t.environment} database once`, decision: `run:${t.environment}`, binding: runBinding(cfg, entries), items: { command: cfg.verifyCommand, environment: t.environment, files: Object.fromEntries(entries.map((e) => [e.file, e.hash])) },
+  return requestApproval(ctx, d, emit, { kind: 'migration', title: `Run the migrations against ${t.text} once`, decision: `run:${t.environment}`, binding: runBinding(cfg, entries), items: { command: cfg.verifyCommand, environment: t.environment, named: t.named, files: Object.fromEntries(entries.map((e) => [e.file, e.hash])) },
     details: [`Command: ${clip(redact(cfg.verifyCommand.join(' ')), 300)}`, `Target: not a disposable development database (${t.why})`, `${entries.length} changed migration(s)${risky.length ? `, ${risky.length} destructive or changing history: ${risky.slice(0, 5).map((e) => e.file).join(', ')}` : ''}`,
       risky.some(backupNeeded) ? 'Backup: needed. Approving also confirms that a current backup of this database exists' : 'Backup: no data-losing operation was found, but a backup of a shared database is still advised',
       'The approval counts for one run of exactly this command and these files'] });
@@ -438,11 +502,18 @@ export function migrationGate(ctx, d, entries) {
     const st = migrationApproval(d, e); if (st.current) continue;
     reasons.push({ code: 'MIGRATION_APPROVAL', file: e.file, text: `${e.file} ${what(e)}. It needs the user's typed approval of this exact content${backupNeeded(e) ? ' and a confirmed backup' : ''}${st.outdated ? `. ${st.outdated.id} approved an earlier version of the file and does not count` : ''}${st.notTyped ? `. ${st.notTyped.id} was not typed by the user and does not count` : ''}${st.pending ? `. ${st.pending.id} is asked and not answered yet` : ''}`, remedy: st.pending ? `The user types: approve ${st.pending.id}` : `devpilot migrations authorize ${e.file}` });
   }
+  let verification = null;
   if ((cfg.verifyCommand ?? []).length) {
-    const runs = d.meta.migrationRuns?.runs ?? []; const open = entries.filter((e) => e.analysis && e.role !== 'down' && !runs.some((r) => r.ok && r.files?.[e.file] === e.hash));
-    if (open.length) reasons.push({ code: 'MIGRATION_UNVERIFIED', text: `${open.length} changed migration(s) have no passing run of migrations.verifyCommand with their current content: ${open.slice(0, 5).map((e) => e.file).join(', ')}`, remedy: 'devpilot migrations verify' });
+    // A run counts only for the command and environment configured now: a no-op command run once and then put back
+    // verifies nothing. Runs recorded before the command was kept with them do not count either.
+    const runs = d.meta.migrationRuns?.runs ?? []; const setup = setupOf(cfg); const wanted = entries.filter((e) => e.analysis && e.role !== 'down');
+    const runOf = (e) => runs.filter((r) => r.ok && r.setup === setup && r.files?.[e.file] === e.hash).at(-1) ?? null;
+    const covered = wanted.map((e) => ({ file: e.file, run: runOf(e)?.id ?? null })); const open = covered.filter((c) => !c.run);
+    const other = runs.some((r) => r.ok && r.setup !== setup && open.some((c) => r.files?.[c.file] === wanted.find((e) => e.file === c.file).hash));
+    verification = { wanted: wanted.length, runs: uniq(covered.map((c) => c.run).filter(Boolean)), open: open.map((c) => c.file) };
+    if (open.length) reasons.push({ code: 'MIGRATION_UNVERIFIED', text: `${open.length} changed migration(s) have no passing run of migrations.verifyCommand with their current content: ${open.slice(0, 5).map((c) => c.file).join(', ')}${other ? '. A passing run of another command or environment does not count' : ''}`, remedy: 'devpilot migrations verify' });
   }
-  return { ok: reasons.length === 0, reasons, checked: entries.length };
+  return { ok: reasons.length === 0, reasons, checked: entries.length, verification };
 }
 
 /** The migration gate of one delivery route, like the security gate: one blocker while it fails, resolved once it passes. */
@@ -514,16 +585,16 @@ export async function verifyMigrations(ctx, { base = null } = {}) {
   const out = r.output ?? ''; const ok = r.exitCode === 0;
   return ctx.store.transact((d, emit) => {
     const box = (d.meta.migrationRuns ??= { seq: 0, runs: [] }); box.seq = (box.seq ?? 0) + 1;
-    const rec = { id: `MV-${box.seq}`, at: nowIso(ctx.now()), environment: t.environment, local: t.local, command: clip(redact(command.join(' ')), 500), exitCode: r.exitCode, status: r.status, ok, note: r.note ?? null, durationMs: r.durationMs, outputHash: sha256(out), output: clip(redact(out), 2000), files: Object.fromEntries(p.entries.filter((e) => e.analysis).slice(0, 200).map((e) => [e.file, e.hash])), approval: approval?.id ?? null, base: p.base.commit };
+    const rec = { id: `MV-${box.seq}`, at: nowIso(ctx.now()), environment: t.environment, named: t.named, target: t.text, local: t.local, setup: setupOf(cfg), command: clip(redact(command.join(' ')), 500), exitCode: r.exitCode, status: r.status, ok, note: r.note ?? null, durationMs: r.durationMs, outputHash: sha256(out), output: clip(redact(out), 2000), files: Object.fromEntries(p.entries.filter((e) => e.analysis).slice(0, 200).map((e) => [e.file, e.hash])), approval: approval?.id ?? null, base: p.base.commit };
     box.runs = [...(box.runs ?? []), rec].slice(-RUNS_KEPT);
-    emit('migrations.verified', { summary: `${rec.id}: migrations.verifyCommand ${ok ? 'passed' : `failed (exit code ${r.exitCode ?? 'none'}${r.note ? `, ${r.note}` : ''})`} against the ${t.environment} database, ${Object.keys(rec.files).length} changed migration(s)` });
+    emit('migrations.verified', { summary: `${rec.id}: migrations.verifyCommand ${ok ? 'passed' : `failed (exit code ${r.exitCode ?? 'none'}${r.note ? `, ${r.note}` : ''})`} against ${t.text}, ${Object.keys(rec.files).length} changed migration(s)` });
     return rec;
   });
 }
 
 // ---- text ------------------------------------------------------------------------------------------------------------------
 
-const opsText = (a) => (a.operations.length ? a.operations.map((o) => `    line ${o.line}: ${o.op}${o.approval ? '' : ' (no approval needed)'}. ${o.statement}`).join('\n') + (a.more ? `\n    and ${a.more} more` : '') : '    no destructive operation');
+const opsText = (a) => (a.operations.length ? a.operations.map((o) => `    line ${o.line}: ${o.op}${o.approval ? '' : ' (no approval needed)'}${o.why ? ` (${o.why})` : ''}. ${o.statement}`).join('\n') + (a.more ? `\n    and ${a.more} more` : '') : '    no destructive operation');
 
 export function migrationsListText(r) {
   if (!r.migrations.length) return `No migration files found${r.unread ? ` (${r.unread} too large or unreadable)` : ''}. Tools looked for: Prisma, Knex, Sequelize, TypeORM, Django, Alembic, Rails, Flyway, Liquibase, EF Core, golang-migrate and SQL folders. More places: migrations.paths`;
@@ -539,9 +610,12 @@ export function checkText(r, d = null) {
     if (needsApproval(e)) lines.push(`    Approval: ${st?.current ? `given by the user in ${st.current.id}` : st?.pending ? `asked in ${st.pending.id}, not answered` : 'needed, typed by the user, for this exact content'}`);
     if (backupNeeded(e)) lines.push(`    Backup: needed${st?.current ? `, confirmed by the user in ${st.current.id}` : ', not confirmed'}. DevPilot takes none`);
   }
-  lines.push(r.verifyCommand ? `Verification: migrations.verifyCommand against the ${r.target.environment} database${r.target.local ? '' : ` (not local: ${r.target.why}; each run needs a typed approval)`}. Run: devpilot migrations verify` : 'Verification: not configured (migrations.verifyCommand). Nothing was run against a database');
+  const v = r.gate.verification;
+  // What the runs cover now, so a passing run is not followed by the same request to run it.
+  const state = !v ? 'Run: devpilot migrations verify' : !v.wanted ? 'No changed migration needs a run' : !v.open.length ? `Verified by ${v.runs.join(', ')} for the current content of every changed migration` : `${v.open.length} of ${v.wanted} changed migration(s) not yet verified with this command and their current content. Run: devpilot migrations verify`;
+  lines.push(r.verifyCommand ? `Verification: migrations.verifyCommand against ${r.target.text ?? `the ${r.target.environment} database`}${r.target.local ? '' : ` (not local: ${r.target.why}; each run needs a typed approval)`}. ${state}` : 'Verification: not configured (migrations.verifyCommand). Nothing was run against a database');
   lines.push(r.gate.ok ? 'Delivery gate: passes' : `Delivery gate: HOLDS delivery\n${r.gate.reasons.map((x) => `  - ${x.text}\n    Remedy: ${x.remedy}`).join('\n')}`);
   return lines.join('\n');
 }
 
-export const migrationRunText = (rec) => `${rec.id}: migrations.verifyCommand ${rec.ok ? 'passed' : 'FAILED'} against the ${rec.environment} database (exit code ${rec.exitCode ?? 'none'}${rec.note ? `, ${rec.note}` : ''}). Command: ${rec.command}\nCovers ${Object.keys(rec.files).length} changed migration(s). Output (redacted):\n${rec.output}`;
+export const migrationRunText = (rec) => `${rec.id}: migrations.verifyCommand ${rec.ok ? 'passed' : 'FAILED'} against ${rec.target ?? `the ${rec.environment} database`} (exit code ${rec.exitCode ?? 'none'}${rec.note ? `, ${rec.note}` : ''}). Command: ${rec.command}\nCovers ${Object.keys(rec.files).length} changed migration(s). Output (redacted):\n${rec.output}`;

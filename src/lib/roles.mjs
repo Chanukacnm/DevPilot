@@ -12,11 +12,22 @@
 import { clip, nowIso, sha256, uniq } from './util.mjs';
 import { valueAt } from './config.mjs';
 import { loadPolicies } from './policy.mjs';
+import { classifyMigration } from './migrations.mjs';
 
 const MAX_SIGNATURES = 20;
 const GATE_DECISIONS = { 'security-approval': 'security', release: 'release', uat: 'release', production: 'deployment' };
 const DESIGN_DECISIONS = { requirements: 'requirements', design: 'ui-design', architecture: 'architecture' };
-const MIGRATION = /(?:^|\/)(?:migrations?|migrate)\/|\.sql$/i;
+// A planned file can be a glob. It counts as a migration when a file it could name would be one: these sample names
+// are tried under its fixed folder, so migration governance (classifyMigration) decides, with migrations.paths. A sample
+// that is a migration in any folder (a Flyway or Liquibase name) says nothing about the folder, so it does not count.
+// The request is bound to the task's snapshot, whose real files are checked exactly.
+const SAMPLES = ['0001_x.sql', '0001_x.up.sql', 'V1__x.sql', 'migration.sql', '0001_x.py', 'x.py', '1_x.rb', '1_x.cs', '1_x.js', '1_x.ts', 'changelog.xml', 'x.sql'];
+const GLOB = /[*?[\]{}]/;
+function isMigration(file, paths) {
+  const f = String(file).replace(/\\/g, '/'); if (!GLOB.test(f)) return !!classifyMigration(f, paths);
+  const parts = f.split('/'); const dir = parts.slice(0, parts.findIndex((x) => GLOB.test(x))).join('/'); const under = (x) => (dir ? `${dir}/${x}` : x);
+  return SAMPLES.some((n) => !classifyMigration(`zz-anywhere/${n}`, paths) && [n, `versions/${n}`, `x/${n}`].some((x) => classifyMigration(under(x), paths)));
+}
 
 /** Who is at this machine: the local Git identity and the configured developer name. Values are short and plain. */
 export function localIdentity(ctx) {
@@ -32,22 +43,34 @@ export const named = (who, list = []) => { const mine = new Set(names(who)); ret
 /** The same person: by e-mail address where both have one, else by name, else by developer name. */
 const samePerson = (a, b) => { const k = ['email', 'name', 'developer'].find((f) => a?.[f] && b?.[f]); return !!k && String(a[k]).toLowerCase() === String(b[k]).toLowerCase(); };
 
-/** The kinds of decision (see DECISIONS in policy.mjs) an approval request is. */
-export function decisionsOf(a, d = null) {
+/**
+ * The kinds of decision (see DECISIONS in policy.mjs) an approval request is. Every typed-only kind maps to one, so a
+ * policy can put roles and separation of duties on it; tests/review-b3-g1.test.mjs lists the kinds that map to none.
+ * `paths` are the extra migration globs of migrations.paths.
+ */
+export function decisionsOf(a, d = null, { paths = [] } = {}) {
   switch (a.kind) {
     case 'scope': case 'task': case 'policy-change': case 'deployment': case 'extension': return [a.kind];
     case 'design': return [DESIGN_DECISIONS[a.items?.gate] ?? 'ui-design'];
     case 'accept-security-risk': case 'accept-risk': return ['security'];
     case 'commit': return ['commit'];
-    case 'commit-task': return (d?.items?.[a.item]?.files ?? []).some((f) => MIGRATION.test(String(f).replace(/\\/g, '/'))) ? ['commit', 'migration'] : ['commit'];
+    // A destructive migration, a change to migration history or a run outside development (migrations.mjs).
+    case 'migration': return ['migration'];
+    // A breaking change of an API contract is an architecture decision (api-changes.mjs).
+    case 'breaking-api-change': return ['architecture'];
+    case 'commit-task': {
+      // The files the task really changed (its snapshot, which the request is bound to) and the files it planned.
+      const files = [...(d?.snapshots?.[a.binding]?.files ?? []), ...(d?.items?.[a.item]?.files ?? []), ...(d?.items?.[a.item]?.planned ?? [])].slice(0, 500);
+      return files.some((f) => isMigration(f, paths)) ? ['commit', 'migration'] : ['commit'];
+    }
     case 'gate': { const kind = d?.items?.[a.item]?.gates?.find((g) => g.id === a.gate)?.kind ?? /^Type: (\S+)$/m.exec((a.details ?? []).join('\n'))?.[1]; return GATE_DECISIONS[kind] ? [GATE_DECISIONS[kind]] : []; }
     default: return [];
   }
 }
 
 /** What the effective policy asks of one approval request: roles, a number of different people, separation of duties. */
-export function requirementsOf(effective, a, d = null) {
-  const kinds = decisionsOf(a, d);
+export function requirementsOf(effective, a, d = null, { paths = [] } = {}) {
+  const kinds = decisionsOf(a, d, { paths });
   const roles = uniq([...kinds.flatMap((k) => valueAt(effective, `approvals.roles.${k}`) ?? []), ...(a.kind === 'deployment' ? valueAt(effective, 'deployment.roles') ?? [] : [])]);
   const people = a.kind === 'deployment' ? valueAt(effective, 'deployment.requiredApprovals') ?? 0 : 0;
   // Separation of duties applies to the decisions above, not to questions, plugin changes or other requests.
@@ -55,13 +78,19 @@ export function requirementsOf(effective, a, d = null) {
   return { kinds, roles, people, separate, holders: Object.fromEntries(roles.map((r) => [r, valueAt(effective, `approvals.people.${r}`) ?? []])), applies: roles.length > 0 || people > 1 || separate };
 }
 
-/** The requirements of `a` under the policy that applies now, or null when nothing beyond the user's answer is needed. */
+/**
+ * The requirements of `a`, or null when nothing beyond the user's answer is needed: the stricter of the policy that
+ * applies now and the policy recorded in the state. A policy weakened for a moment (an edited configuration, an
+ * organization policy no longer named) is not recorded until the user approves it, so it cannot approve anything
+ * meanwhile, and a weaker policy is itself approved under the rules recorded before it.
+ */
 export function roleGate(ctx, d, a, { env = process.env } = {}) {
-  let req = requirementsOf(loadPolicies({ config: ctx.config, env }).effective, a, d);
-  // A weaker policy is approved under the rules of the policy recorded before it, so removing a role cannot approve itself.
-  const before = a.kind === 'policy-change' ? d?.meta?.policy?.effective : null;
+  const opts = { paths: ctx.config?.migrations?.paths ?? [] };
+  let req = requirementsOf(loadPolicies({ config: ctx.config, env }).effective, a, d, opts);
+  const before = d?.meta?.policy?.effective;
   if (before) {
-    const old = requirementsOf(before, a, d); const roles = uniq([...req.roles, ...old.roles]);
+    // The union of roles, only the holders both name, the larger number of people, and separation of duties from either.
+    const old = requirementsOf(before, a, d, opts); const roles = uniq([...req.roles, ...old.roles]);
     req = { ...req, roles, people: Math.max(req.people, old.people), separate: req.separate || old.separate, holders: Object.fromEntries(roles.map((r) => [r, old.holders[r] ? (req.holders[r] ?? old.holders[r]).filter((x) => old.holders[r].includes(x)) : req.holders[r] ?? []])) };
     req.applies = req.roles.length > 0 || req.people > 1 || req.separate;
   }
@@ -127,7 +156,8 @@ export function requirementText(req) {
 
 /**
  * Signatures that other developers gave for the same decision (same kind and the same version), shared through team
- * coordination. Each is checked again here against this machine's policy: the roles a person holds and separation of
+ * coordination. Only a signature in the name of the developer whose member file shared it counts (`s.developer`, the
+ * file's owner, checked when the team branch is read), so one member cannot sign for another. Each is checked again here against this machine's policy: the roles a person holds and separation of
  * duties. A shared signature never approves by itself; the approval is completed by a typed answer here.
  */
 export function adoptSignatures(ctx, d, emit, shared, { env = process.env } = {}) {
@@ -136,6 +166,8 @@ export function adoptSignatures(ctx, d, emit, shared, { env = process.env } = {}
     const mine = shared.filter((s) => s.kind === a.kind && s.binding === a.binding); if (!mine.length) continue;
     const req = roleGate(ctx, d, a, { env }); if (!req) continue;
     for (const s of mine) {
+      // A member file speaks only for its owner: a signature in another developer's name is not theirs, and is left out.
+      if (!s.developer || s.by?.developer !== s.developer) continue;
       const r = signatureOf(a, req, s.by, { at: s.at ?? nowIso(ctx.now()), source: 'team', shared: s.developer }); if (!r.signature) continue;
       addSignature(a, r.signature); added.push(a.id);
       emit('approval.signed', { key: `shared:${a.id}:${r.signature.person}:${a.binding}`, summary: `${a.id}: approved by ${whoText(s.by)} (${r.signature.roles.join(', ') || 'approver'}) at the machine of ${s.developer}. It counts once the user here answers` });

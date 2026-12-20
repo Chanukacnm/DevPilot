@@ -45,11 +45,15 @@ Each SQL statement is read on its own, in one pass over the file: comments are l
 | A column made `NOT NULL` without a default | yes | no |
 | Dropping an index, constraint, view or other object | no, it is reported | no |
 
-The down part of a migration (Knex and Sequelize `down`, Alembic `downgrade`, Rails `down`, EF Core `Down`, goose and dbmate down sections, Liquibase rollback blocks, `.down.sql` and Flyway undo files) is its way back, not a change, and is not counted.
+The down part of a migration (Knex and Sequelize `down`, Alembic `downgrade`, Rails `down`, EF Core `Down`, Liquibase rollback blocks, `.down.sql` and Flyway undo files) is its way back, not a change, and is not counted.
+
+**Down markers in SQL files.** A comment such as `-- +goose Down`, `-- migrate:down` (dbmate) or `-- +migrate Down` (sql-migrate) separates the way back only for the runner that reads it. DevPilot honours such a marker only in a file of a SQL folder (the generic SQL kind above) whose project shows that it uses that runner: `go.mod` requiring `github.com/pressly/goose`, `github.com/rubenv/sql-migrate` or `github.com/amacneil/dbmate`; `package.json` or `Gemfile` naming dbmate; a `Makefile` or compose file naming the runner; a `.dbmate` file; or `dbconfig.yml` (sql-migrate). These files are looked for in the migration's folder and every folder above it, and for delivery, as they are in the delivered commit. The marker must be written as the runner reads it: at the start of the line, with the same case, and a down marker only after an up marker.
+
+Every other down marker hides nothing. Flyway, Prisma, Liquibase, golang-migrate (whose way back is a separate `.down.sql` file) and plain SQL runners execute the whole file, so the statements after the marker are counted as part of the migration. Such a file also needs your typed approval, and the finding says which marker was not honoured and why.
 
 **An edit to migration history is a finding of its own.** A migration that exists on the base branch and is changed or removed needs your typed approval too, even when nothing in it is destructive: a database that ran the old version will not run it again. Only a change of content counts; line endings do not.
 
-What the reading misses: SQL built at run time, statements in stored procedures that are only defined, multi-line calls in some libraries, and the previous type of a column. When it is unsure it counts an operation as destructive rather than safe.
+What the reading misses: down markers of runners not listed above (for example MyBatis `-- //@UNDO`, whose statements are therefore counted), SQL built at run time, statements in stored procedures that are only defined, multi-line calls in some libraries, and the previous type of a column. When it is unsure it counts an operation as destructive rather than safe.
 
 ## Approval
 
@@ -69,9 +73,9 @@ DevPilot verifies migrations only by running the command you configure:
 { "migrations": { "verifyCommand": ["npm", "run", "migrate:test"], "environment": "development" } }
 ```
 
-The command should apply the migrations to a disposable development database, check the result and exit 0. `devpilot migrations verify` runs it in the project folder with `DEVPILOT_MIGRATIONS_ENVIRONMENT` set, and records the command, the exit code, the duration and the output with secrets removed, together with the content hash of each changed migration. Delivery then needs a passing run for the current content of every changed migration. Without a command, nothing is verified and DevPilot says so.
+The command should apply the migrations to a disposable development database, check the result and exit 0. `devpilot migrations verify` runs it in the project folder with `DEVPILOT_MIGRATIONS_ENVIRONMENT` set, and records the command, the exit code, the duration and the output with secrets removed, together with the content hash of each changed migration. Delivery then needs a passing run of the command and environment configured now, for the current content of every changed migration: a run of another command, such as one that does nothing, does not count once the setting is put back, and neither do runs recorded by an earlier version of DevPilot, which did not keep the command with the run. `devpilot migrations check` says which run covers the changed migrations, or how many are not yet verified. Without a command, nothing is verified and DevPilot says so.
 
-A run against anything but a `development` or `test` database needs your typed approval of that exact run (`devpilot migrations authorize --run`), and the approval counts for one run. A command whose words name production, staging, live, UAT or a shared database counts as such a run even when `environment` says `development`.
+A run against anything but a `development` or `test` database needs your typed approval of that exact run (`devpilot migrations authorize --run`), and the approval counts for one run. A command whose words name production, staging, live, UAT or a shared database counts as such a run even when `environment` says `development`. The request, the run record and `check` then name both: the configured environment and the target the command names, for example: the development database as configured, though the command names "production".
 
 ## Way back
 
