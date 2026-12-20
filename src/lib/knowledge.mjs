@@ -81,8 +81,9 @@ const SETTLED_MS = 2000;
  * so a write within the same moment as the recording cannot keep its old stamp.
  */
 function environment(ctx, state, known = new Map(), { deadline = null, clock = Date.now } = {}) {
-  const root = ctx.root; let files = null; let byDir = null; const memo = new Map(); const stamps = new Map(); const texts = new Map();
-  const list = () => (files ??= projectFiles(ctx.git, ctx.config.workspace?.link ?? []).sort());
+  const root = ctx.root; let files = null; let byDir = null; const memo = new Map(); const stamps = new Map(); const texts = new Map(); let newStamps = 0;
+  // Listing the project's files grows with the project, so the time is looked at before it is done.
+  const list = () => { if (!files) { check(); files = projectFiles(ctx.git, ctx.config.workspace?.link ?? []).sort(); } return files; };
   const under = (dir) => { if (!byDir) { byDir = new Map(); for (const f of list()) { let d = path.posix.dirname(f); while (d !== '.') { if (!byDir.has(d)) byDir.set(d, []); byDir.get(d).push(f); d = path.posix.dirname(d); } } } return byDir.get(dir) ?? []; };
   const shape = () => { const l = list(); return { manifests: l.filter((f) => STACK_FILE.test(f)), extensions: uniq(l.map((f) => path.posix.extname(f).toLowerCase())).sort(), python: l.filter((f) => f.endsWith('.py')).length > 2, migrations: l.some((f) => /(^|\/)(migrations?|db\/migrate)\//i.test(f)) }; };
   // Where a project path really is ({ abs, st }), or null when it leads outside. A path without links on the way is checked
@@ -109,7 +110,7 @@ function environment(ctx, state, known = new Map(), { deadline = null, clock = D
     const at = locate(rel); if (!at) { if (!memo.has(rel)) memo.set(rel, OUTSIDE); return null; }
     const { abs, st } = at; let buf = null;
     if (st?.isFile()) { try { buf = fs.readFileSync(abs); } catch { /* gone or unreadable: missing */ } }
-    if (!memo.has(rel)) { memo.set(rel, buf ? sha256(buf) : 'missing'); if (buf && Date.now() - st.mtimeMs > SETTLED_MS) stamps.set(rel, stampOf(st)); }
+    if (!memo.has(rel)) { memo.set(rel, buf ? sha256(buf) : 'missing'); if (buf && Date.now() - st.mtimeMs > SETTLED_MS) { stamps.set(rel, stampOf(st)); newStamps++; } }
     return buf;
   };
   const hash = (p) => {
@@ -119,8 +120,9 @@ function environment(ctx, state, known = new Map(), { deadline = null, clock = D
     else if (p === '<shape>') h = hashOf(shape());
     else if (p.startsWith('state:')) { const [c, ...id] = p.slice(6).split('/'); h = hashOf(state?.[c]?.[id.join('/')] ?? null); }
     else {
-      const k = known.get(p); const st = k?.stamp ? locate(p)?.st : null;
-      if (st?.isFile() && stampOf(st) === k.stamp) { memo.set(p, k.sha256); stamps.set(p, k.stamp); return k.sha256; }
+      // A path can have two records: the hash its facts were derived from, and the hash it was last seen with (see SEEN).
+      const ks = known.get(p); const st = ks ? locate(p)?.st : null; const k = st?.isFile() ? ks.find((x) => x.stamp === stampOf(st)) : null;
+      if (k) { memo.set(p, k.sha256); stamps.set(p, k.stamp); return k.sha256; }
       load(p); return memo.get(p);
     }
     memo.set(p, h); return h;
@@ -136,9 +138,11 @@ function environment(ctx, state, known = new Map(), { deadline = null, clock = D
   const stampFor = (p, sha) => (memo.get(p) === sha ? stamps.get(p) ?? null : null);
   /** One shared { path, sha256 } for each path, as every fact that names it records it. */
   const entries = new Map(); const entry = (p) => { let e = entries.get(p); if (!e) { e = { path: p, sha256: hash(p) }; entries.set(p, e); } return e; };
-  /** Time is up for this refresh: what is left waits for the next one. The first extractor of a refresh may always finish. */
-  let lenient = false; const check = () => { if (!lenient && deadline !== null && clock() > deadline) throw Object.assign(new Error('out of time'), { code: DEFERRED }); };
-  return { root, ctx, state, get files() { return list(); }, under, hash, read, json, changed, stampFor, entry, check, allowOverrun: (v) => { lenient = v; }, manifest: readManifest(root) };
+  /** Time is up for this refresh: what is left waits for the next one. The first unit of work of a refresh may always finish. */
+  let lenient = false; function check() { if (!lenient && deadline !== null && clock() > deadline) throw Object.assign(new Error('out of time'), { code: DEFERRED }); }
+  /** Files hashed with their size and time recorded: what a later check need not read again. */
+  const observed = () => [...stamps].filter(([p]) => !p.startsWith('<') && !p.startsWith('state:')).map(([p, stamp]) => ({ path: p, sha256: memo.get(p), stamp }));
+  return { root, ctx, state, get files() { return list(); }, under, hash, read, json, changed, stampFor, entry, check, allowOverrun: (v) => { lenient = v; }, newStamps: () => newStamps, observed, manifest: readManifest(root) };
 }
 
 const art = (id, v, rel) => `${ARTIFACT_DIR}/${id}/v${v}/${rel}`;
@@ -382,8 +386,31 @@ function loadModel(root) {
     if (value?.closure === CLOSURE_REF) value = { ...value, closure: evidence.slice(TEST_EVIDENCE.length).map((e) => e.path) };
     facts[id] = { ...f, value, evidence };
   }
-  const known = new Map(m.evidence.filter((e) => e.stamp).map((e) => [e.path, e]));
-  return { model: { ...m, evidence: table, facts }, known, damaged: null };
+  const known = new Map(); const add = (p, e) => { if (!known.has(p)) known.set(p, []); known.get(p).push({ sha256: e.sha256, stamp: e.stamp }); };
+  for (const e of m.evidence) if (e.stamp) add(e.path, e);
+  const seen = loadSeen(root); for (const [p, e] of Object.entries(seen)) add(p, e);
+  return { model: { ...m, evidence: table, facts }, known, stamped: new Set(m.evidence.filter((e) => e.stamp).map((e) => `${e.path}\0${e.stamp}`)), seen, damaged: null };
+}
+
+// What the last check saw of files whose content changed since their facts were derived: their new hash, with their size
+// and time. The facts stay stale (their recorded hash is unchanged), but the next check need not read those files again,
+// so a refresh that ran out of time after checking starts further along the next time. Kept apart from the model, which
+// records only what facts were derived from.
+const SEEN = 'seen.json'; const SEEN_LIMIT = 50_000;
+const SHA = /^[0-9a-f]{64}$/;
+function loadSeen(root) {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(dir(root), SEEN), 'utf8'));
+    if (j?.schema !== 1 || !j.entries || typeof j.entries !== 'object' || Array.isArray(j.entries)) return {};
+    return Object.fromEntries(Object.entries(j.entries).filter(([, e]) => SHA.test(e?.sha256 ?? '') && typeof e.stamp === 'string').slice(0, SEEN_LIMIT));
+  } catch { return {}; }
+}
+/** Keep what this refresh saw of evidence paths whose hash differs from the recorded one. Written only when it changed. */
+function saveSeen(base, env, stored, before) {
+  const recorded = new Map(stored.evidence.map((e) => [e.path, e.sha256]));
+  const entries = Object.fromEntries(env.observed().filter((o) => recorded.has(o.path) && recorded.get(o.path) !== o.sha256 && SHA.test(o.sha256 ?? '')).slice(0, SEEN_LIMIT).map((o) => [o.path, { sha256: o.sha256, stamp: o.stamp }]));
+  if (hashOf(entries) === hashOf(before ?? {})) return;
+  try { writeFileAtomic(path.join(base, SEEN), `${JSON.stringify({ schema: 1, entries })}\n`); } catch { /* the next check reads those files again */ }
 }
 /** The entries of the evidence list that no longer hold. */
 const changedEntries = (env, table) => new Set(table.filter((e, i) => { if (i && i % 256 === 0) env.check(); return env.changed(e); }));
@@ -425,9 +452,15 @@ export function refreshKnowledge(ctx, { state = ctx.state, budgetMs = null, cloc
     const deadline = budgetMs === null ? null : clock() + budgetMs; const over = () => deadline !== null && clock() > deadline;
     // A damaged model is not used, and its history is kept: the numbering goes on after the highest version recorded.
     let names = []; try { names = fs.readdirSync(path.join(base, 'history')).filter((x) => /^v\d+\.json$/.test(x)); } catch { /* none yet */ }
-    const { model: old, known, damaged } = loadModel(ctx.root); const prev = old ?? { schema: 1, version: Math.max(0, ...names.map((n) => Number(n.slice(1, -5)))), builtAt: null, extractors: {}, evidence: [], facts: {} };
+    const { model: old, known, stamped: wasStamped = new Set(), seen, damaged } = loadModel(ctx.root); const prev = old ?? { schema: 1, version: Math.max(0, ...names.map((n) => Number(n.slice(1, -5)))), builtAt: null, extractors: {}, evidence: [], facts: {} };
     const env = environment(ctx, state, known, { deadline, clock }); const at = nowIso(ctx.now?.() ?? Date.now());
-    let bad; try { bad = changedEntries(env, prev.evidence); } catch (e) { if (e.code !== DEFERRED) throw e; return { version: prev.version, builtAt: prev.builtAt, changed: false, ran: [], derived: 0, reused: 0, stale: [], removed: [], errors: [], damaged, deferred: EXTRACTORS.map((x) => x.name), facts: [], outdated: EXTRACTORS.map((x) => x.name) }; }
+    // Checking the recorded evidence is the first unit of work, and it always finishes: a refresh stopped in the middle of
+    // it would keep nothing and stop at the same place the next time. What it read is saved below (stamps in the model,
+    // new hashes in SEEN), so when the check alone took the whole budget the next refresh checks quickly and derives.
+    env.allowOverrun(true); const bad = changedEntries(env, prev.evidence); env.allowOverrun(false);
+    const checked = env.newStamps() > 0;
+    /** Has this refresh done its one unit of work that may run past the deadline: a check that saved progress, or an extractor? */
+    const progressed = () => checked || ran.length > 0;
     const fresh = new Map(); const stale = [];
     for (const f of Object.values(prev.facts)) { const changed = changedOf(f, bad); if (changed.length) stale.push({ id: f.id, changed }); else fresh.set(f.id, f); }
     const staleOwners = new Set(stale.map((s) => prev.facts[s.id].owner));
@@ -435,11 +468,13 @@ export function refreshKnowledge(ctx, { state = ctx.state, budgetMs = null, cloc
     for (const x of EXTRACTORS) {
       const mine = [...fresh.values()].filter((f) => f.owner === x.name); const before = prev.extractors[x.name];
       const defer = () => { for (const f of Object.values(prev.facts)) if (f.owner === x.name) facts[f.id] = f; if (before) extractors[x.name] = before; deferred.push(x.name); };
+      env.allowOverrun(!progressed());
       let key = null; try { key = x.key(env); } catch (e) { if (e.code === DEFERRED) { defer(); continue; } errors.push(`${x.name}: ${clip(redact(e.message), 200)}`); }
       if (key && before?.key === key && !before.error && !staleOwners.has(x.name)) { for (const f of mine) facts[f.id] = f; extractors[x.name] = before; reused += mine.length; continue; }
-      // Each refresh makes progress: the first extractor that has work runs to its end even when the time is short.
-      if (ran.length && over()) { defer(); continue; }
-      env.allowOverrun(!ran.length); ran.push(x.name); let list;
+      // Each refresh makes progress: unless the check already saved some, the first extractor that has work runs to its end
+      // even when the time is short.
+      if (progressed() && over()) { defer(); continue; }
+      env.allowOverrun(!progressed()); ran.push(x.name); let list;
       try { list = x.run(env, new Map(mine.map((f) => [f.id, f]))); } catch (e) {
         if (e.code === DEFERRED) { ran.pop(); defer(); continue; }
         // What it had and is still current stays. The extractor is tried again next time, and readers see it as outdated.
@@ -458,9 +493,11 @@ export function refreshKnowledge(ctx, { state = ctx.state, budgetMs = null, cloc
     const changed = !old || differs || Object.keys(prev.facts).some((id) => !facts[id]);
     const head = { schema: 1, version: changed ? prev.version + 1 : prev.version, builtAt: changed ? at : prev.builtAt ?? at, extractors };
     const stored = pack(head, facts, env);
-    // Written again also when files became stamped since: the next reads then need not hash them.
-    const stamped = (m) => m.evidence.filter((e) => e.stamp).length;
-    if (changed || hashOf(extractors) !== hashOf(prev.extractors) || stamped(stored) > (known?.size ?? 0)) writeFileAtomic(path.join(base, 'model.json'), modelText(stored));
+    // Written again also when a file got a stamp it did not have: the next reads then need not hash it. Every stamp the
+    // check recorded is kept, here or in SEEN, so a refresh that stopped after its check is not repeated.
+    const gained = stored.evidence.some((e) => e.stamp && !wasStamped.has(`${e.path}\0${e.stamp}`));
+    if (changed || hashOf(extractors) !== hashOf(prev.extractors) || gained) writeFileAtomic(path.join(base, 'model.json'), modelText(stored));
+    saveSeen(base, env, stored, seen);
     if (changed) {
       writeFileAtomic(path.join(base, 'history', `v${stored.version}.json`), modelText(stored)); names = [...new Set([...names, `v${stored.version}.json`])];
       pruneHistory(base, names);

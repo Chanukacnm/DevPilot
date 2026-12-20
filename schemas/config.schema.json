@@ -1151,9 +1151,9 @@
         "flakyThreshold": {
           "type": "integer",
           "default": 1,
-          "minimum": 1,
+          "minimum": 0,
           "maximum": 20,
-          "description": "Changes of result between separate runs on the same content before a check is flaky. A pass on a retry alone never counts"
+          "description": "Changes of result between separate runs on the same content before a check is flaky. A pass on a retry alone never counts. 0 turns flaky detection off"
         },
         "metrics": {
           "type": "boolean",
@@ -1907,7 +1907,7 @@
                   "maxItems": 8
                 }
               },
-              "description": "The tools each kind of worker may use. Edits and shell commands outside the list are refused; the list is written into each packet"
+              "description": "The tools each kind of worker may use (stage: the agents of the planning and design stages). Edits, shell commands, WebFetch and WebSearch outside the list are refused before they run; Read, Grep and Glob are named in the packet but not refused. The list is written into each packet"
             }
           }
         },

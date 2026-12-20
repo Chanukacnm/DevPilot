@@ -44,9 +44,13 @@ const FORGED = /\bhook\.mjs\b[^|;&\n]*\b(?:session-start|user-prompt|pre-tool|po
 function lateStart(ctx, e) {
   if (e.agent_id && active(ctx) && /^devpilot:/.test(String(e.agent_type ?? '')) && !Object.values(ctx.state.workers).some((x) => x.agentId === e.agent_id) && isCoordinator(ctx)) agentStarted(ctx, { agentId: e.agent_id, agentType: e.agent_type });
 }
-/** A generated agent declares its tools. MultiEdit and NotebookEdit count as Edit, PowerShell as Bash. Read, Grep and Glob are not checked here. */
+/**
+ * A generated agent declares its tools, and the policy can limit each kind of worker. MultiEdit and NotebookEdit count as
+ * Edit, PowerShell as Bash. Edits, shell commands, WebFetch and WebSearch are checked; Read, Grep and Glob are not.
+ */
 const outsideTools = (w, tool) => Array.isArray(w.tools) && (w.tools.length > 0 || !!w.policyTools) && !w.tools.includes({ MultiEdit: 'Edit', NotebookEdit: 'Edit', PowerShell: 'Bash' }[tool] ?? tool);
-const toolsText = (w, tool) => (w.policyTools ? `The policy allows a ${w.role} only these tools: ${w.policyTools.join(', ') || 'none'}. ${tool} is not one of them, so say in your result what is missing.` : `Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
+const toolsText = (w, tool) => (w.policyTools ? `The policy allows ${w.stage ? 'a stage agent' : `a ${w.role}`} only these tools: ${w.policyTools.join(', ') || 'none'}. ${tool} is not one of them, so say in your result what is missing.` : `Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
+const WEB = ['WebFetch', 'WebSearch'];
 const last = (ctx, agent) => Object.values(ctx.state.workers).filter((x) => x.agentId === agent).at(-1) ?? null;
 const WITHDRAWN = (w) => `Your assignment ${w.id} is over (${w.status}${w.note ? `: ${clip(w.note, 200)}` : ''}). Its work may have been handed to another agent, so change nothing more. Stop and say so in one sentence.`;
 
@@ -133,6 +137,13 @@ const handlers = {
       if (w.stage && !rel.toLowerCase().startsWith('.devpilot/docs/')) return deny('In this stage only documents in .devpilot/docs are written.');
       return;
     }
+    // Fetching or searching the web: refused only for an agent of DevPilot whose policy or specialization leaves it out.
+    if (WEB.includes(tool)) {
+      if (!agent) return;
+      const w = last(ctx, agent); if (!w || w.untracked || !['running', 'reserved'].includes(w.status)) return;
+      if (outsideTools(w, tool)) return deny(toolsText(w, tool));
+      return;
+    }
     if (tool === 'AskUserQuestion') { if (input.answers && Object.keys(input.answers).length) deny('Only the user answers questions. Ask again without answers.'); return; }
     if (['CronCreate', 'ScheduleWakeup', 'SendMessage', 'RemoteTrigger'].includes(tool)) { if (looksLikeAnswer(JSON.stringify(input))) deny('An answer to an approval request can only be typed or chosen by the user. It cannot be scheduled or sent.'); return; }
     if (['Agent', 'Task'].includes(tool)) {
@@ -206,6 +217,8 @@ const handlers = {
   'session-end'(ctx, e) { if (active(ctx) && e.reason !== 'clear') { ctx.store.transact((d, emit) => { if (d.meta.coordinator?.session === ctx.session) interruptSession(ctx, d, emit); }); releaseCoordinator(ctx, `session ended (${e.reason ?? 'unknown'})`); } },
 };
 
+// The tools of an agent of the plugin that are refused when its step cannot be checked.
+const GUARDED = ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell', ...WEB];
 // Shorter than the time limits in hooks.json, so that a hook can still say what went wrong.
 const WAIT = { 'user-prompt': 40_000, 'agent-stop': 40_000 };
 const event = process.argv[2]; let root = null; let e = {};
@@ -216,7 +229,7 @@ try {
     // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
     if (!foreignState(ctx)) handlers[event](ctx, e);
     // The copy ID of an active project is gone or changed: an agent of the plugin changes nothing until "devpilot doctor" has looked.
-    else if (event === 'pre-tool' && ctx.state.meta.copy && ctx.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny('The saved state of DevPilot does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
+    else if (event === 'pre-tool' && ctx.state.meta.copy && ctx.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(e.tool_name)) deny('The saved state of DevPilot does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
     else if (event === 'session-start') out({ systemMessage: 'DevPilot: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
   } }
 } catch (err) {
@@ -224,6 +237,6 @@ try {
   process.stderr.write(`DevPilot hook "${event}" failed: ${redact(err.message)}\n`);
   // An agent of the plugin whose step could not be checked does not change anything, unless the last saved summary shows
   // that DevPilot is not active here. Other tools and the user's own work go on.
-  if (event === 'pre-tool' && root && !inactive(root) && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny(`DevPilot could not check this step (${clip(redact(err.message), 200)}). ${err.code === 'LOCKED' ? 'Try again in a moment.' : 'Stop and say so in one sentence. The user can run "devpilot doctor".'}`);
+  if (event === 'pre-tool' && root && !inactive(root) && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(e.tool_name)) deny(`DevPilot could not check this step (${clip(redact(err.message), 200)}). ${err.code === 'LOCKED' ? 'Try again in a moment.' : 'Stop and say so in one sentence. The user can run "devpilot doctor".'}`);
   else process.exitCode = 1; // shown to the user, does not block
 }

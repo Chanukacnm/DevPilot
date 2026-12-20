@@ -14,7 +14,7 @@ import { addBlocker, applyDecision, askAboutGates, clearGate, openBlockers, open
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator, hostId, processStart } from './context.mjs';
-import { afterPlanning, applyRejected, applyStage, designGates, dispatchStages, importConfigured, readyStages } from './bootstrap.mjs';
+import { PLANNING_STAGES, afterPlanning, applyRejected, applyStage, designGates, dispatchStages, importConfigured, prepareAnalysis, readyStages, useAnalysis } from './bootstrap.mjs';
 import { restricted } from './activation.mjs';
 import { isCapability, scoped } from './spaces.mjs';
 import { checkCombined, deliveryDue, deliveryEnabled, deliverOnce } from './delivery.mjs';
@@ -24,8 +24,10 @@ import { writeDocuments } from './documents.mjs';
 import { progress, runnerAlive } from './report.mjs';
 import { desktopNotices } from './notify.mjs';
 import { autoRefreshKnowledge } from './knowledge.mjs';
+import { overlapIndex } from './graph.mjs';
 
-const PLANNING = new Set(['discovery', 'stack', 'architecture', 'data-model', 'database', 'domain-model', 'api-design', 'deployment', 'plan']);
+// The stages that study the project or plan: before one starts, the knowledge is brought up to date. Its packet gets the analysis.
+const PLANNING = new Set(PLANNING_STAGES);
 export const running = (d) => (d.meta.run?.state ?? 'running') === 'running';
 /** A project that was set up but not started waits for /devpilot:start or /devpilot:execute, which run "devpilot next". */
 const STARTS = 'the user starts the work with /devpilot:start or /devpilot:execute';
@@ -336,7 +338,9 @@ export async function advance(ctx, { takeover = false } = {}) {
     const ready = !restricted(d0, 'agents') ? readyStages(d0) : [];
     const studies = ready.find((x) => PLANNING.has(x.id));
     if (studies && capacity(ctx, d0).free > 0) autoRefreshKnowledge(ctx, { trigger: `before ${studies.id}` });
-    const stages = ready.length ? ctx.store.transact((d, emit) => { ctx.assertCoordinator(d); return dispatchStages(ctx, d, emit); }) : [];
+    // Their analysis of the project is read before the lock is taken, as dispatch does for the packets of tasks.
+    const analysed = studies && capacity(ctx, d0).free > 0 ? prepareAnalysis(ctx) : null;
+    const stages = ready.length ? ctx.store.transact((d, emit) => { ctx.assertCoordinator(d); useAnalysis(d, analysed); return dispatchStages(ctx, d, emit); }) : [];
     started.push(...stages);
     ctx.store.transact((d, emit) => { afterPlanning(ctx, d, emit); });
     if (ctx.config.mode !== 'advisory') { const r = dispatch(ctx); started = [...started, ...r.started]; skipped = r.skipped; }
@@ -430,8 +434,8 @@ export function startable(ctx, d = ctx.state) {
   const out = [...reserved]; for (const s of readyStages(d)) if (s.attempts < 3) out.push({ id: s.id, role: 'stage' });
   if (ctx.config.mode !== 'advisory') {
     // Uses the same rules as dispatch, on a copy, so "ready" always means it would really start.
-    const reviewers = capacity(ctx, d).reviewers; let r = reviewers;
-    for (const c of candidates(ctx, d)) { if (c.role === 'reviewer' && r++ >= ctx.config.concurrency.reviewers) continue; if (c.role === 'builder' && builderObstacle(ctx, d, c.item)) continue; out.push({ id: c.item.id, role: c.role }); }
+    const reviewers = capacity(ctx, d).reviewers; let r = reviewers; const index = overlapIndex(d.items);
+    for (const c of candidates(ctx, d)) { if (c.role === 'reviewer' && r++ >= ctx.config.concurrency.reviewers) continue; if (c.role === 'builder' && builderObstacle(ctx, d, c.item, index)) continue; out.push({ id: c.item.id, role: c.role }); }
   }
   return out.slice(0, free + reserved.length);
 }

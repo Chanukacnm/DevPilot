@@ -114,16 +114,26 @@ export function runOutcome(attempts) {
 const resultOf = (e) => e.result ?? (['PASSED', 'FAILED'].includes(e.status) ? e.status : null);
 
 /**
+ * Whether a recorded run says anything about the test itself. Left out:
+ * - a failure that something outside the test explains (configuration, environment, dependency, resource, service, access);
+ * - a run that DevPilot's own total time budget cut short: the runner stopped it, the test did nothing wrong;
+ * - a record written before failures were classified (no `result` field, as 0.2.3 wrote them). Its failure may have had
+ *   an outside cause, such as a database that was not running, and nothing in the record can tell. Counting it would make
+ *   the first pass after an upgrade flaky.
+ */
+export const countsAsFlakyEvidence = (e) => Object.hasOwn(e, 'result') && !!resultOf(e) && !e.budgetStopped && !e.failure?.budgetStopped && !(resultOf(e) === 'FAILED' && OUTSIDE.has(e.failure?.class));
+
+/**
  * The flaky evidence for a check on one fingerprint, from its runs in the order they were recorded. Each run counts once,
- * with its final result: retries inside a run are not separate runs. A failure that something outside the test explains
- * (configuration, environment, dependency, resource, service, access) does not count. flaky when the result changed
- * between runs at least `threshold` times.
+ * with its final result: retries inside a run are not separate runs. Runs that say nothing about the test do not count
+ * (see countsAsFlakyEvidence). flaky when the result changed between runs at least `threshold` times; a threshold of 0
+ * turns the detection off.
  */
 export function flakyEvidence(evidence, unit, fingerprint, threshold = 1) {
-  const runs = Object.values(evidence).filter((e) => e.unit === unit && e.fingerprint === fingerprint && resultOf(e) && !(resultOf(e) === 'FAILED' && OUTSIDE.has(e.failure?.class))).sort((a, b) => a.n - b.n);
+  const runs = Object.values(evidence).filter((e) => e.unit === unit && e.fingerprint === fingerprint && countsAsFlakyEvidence(e)).sort((a, b) => a.n - b.n);
   let changes = 0; for (let i = 1; i < runs.length; i++) if (resultOf(runs[i]) !== resultOf(runs[i - 1])) changes += 1;
   const passed = runs.filter((e) => resultOf(e) === 'PASSED').length; const failed = runs.length - passed;
-  return { flaky: changes >= Math.max(1, threshold) && passed > 0 && failed > 0, changes, passed, failed, runs: runs.slice(-20).map((e) => ({ id: e.id, result: resultOf(e), class: e.failure?.class ?? null, at: e.endedAt ?? null })) };
+  return { flaky: threshold > 0 && changes >= threshold && passed > 0 && failed > 0, changes, passed, failed, runs: runs.slice(-20).map((e) => ({ id: e.id, result: resultOf(e), class: e.failure?.class ?? null, at: e.endedAt ?? null })) };
 }
 
 const FLAKY_KEPT = 200;
@@ -141,4 +151,9 @@ export function flakyChecks(d) {
   return [...newest.values()].filter((e) => (e.state ?? e.status) === 'FLAKY').map((e) => ({ unit: e.unit, evidence: e.id, ...(d.meta?.flaky?.[`${e.unit}@${String(e.fingerprint).slice(0, 16)}`] ?? {}) }));
 }
 
-export const classText = (f) => (f?.class ? `${CLASS_TITLES[f.class] ?? f.class}${f.reason ? `: ${f.reason}` : ''}` : '');
+/** The class and its reason, and why it was not tried again when a permanent cause or the total time budget decided that. */
+export function classText(f) {
+  if (!f?.class) return '';
+  const extra = [f.permanent ? `Not retried: ${f.permanent}` : null, f.budgetStopped ? 'Cut short by the total time limit for all attempts, so it is no evidence about the check and does not count towards a flaky mark' : null].filter(Boolean);
+  return `${CLASS_TITLES[f.class] ?? f.class}${f.reason ? `: ${f.reason}` : ''}${extra.length ? `. ${extra.join('. ')}` : ''}`;
+}

@@ -116,7 +116,7 @@ const policyDef = obj({
     maxReviewers: policyCount(1, 200, 'concurrency.reviewers must not be higher'),
     modes: policySet(['advisory', 'autonomous', 'strict'], 'The modes the project may use'),
     generatedCapabilities: policyFlag('false: capabilities.enabled must be off, so no skills, agents or scripts are generated'),
-    tools: obj(Object.fromEntries(AGENT_ROLES.map((r) => [r, policySet(AGENT_TOOLS)])), { description: 'The tools each kind of worker may use. Edits and shell commands outside the list are refused; the list is written into each packet' }),
+    tools: obj(Object.fromEntries(AGENT_ROLES.map((r) => [r, policySet(AGENT_TOOLS)])), { description: 'The tools each kind of worker may use (stage: the agents of the planning and design stages). Edits, shell commands, WebFetch and WebSearch outside the list are refused before they run; Read, Grep and Glob are named in the packet but not refused. The list is written into each packet' }),
   }),
   delivery: obj({
     allowed: policyFlag('false: delivery.authorized must be off'),
@@ -262,7 +262,7 @@ const schemas = {
         retryOn: list(['environment', 'resource', 'external-service', 'runtime-limit'], { type: 'string', enum: ['environment', 'resource', 'external-service', 'runtime-limit'] }, 'Failure classes that are retried. Only transient classes are allowed'),
         retryDelaySeconds: int(2, 0, 300, 'Seconds between two attempts'),
         totalTimeoutSeconds: int(0, 0, 86400, 'The budget for everything one check may take: every attempt, the waits between them and stopping a process, measured on the monotonic clock. Attempts are cut to fit. 0: each attempt keeps the check\'s own time limit'),
-        flakyThreshold: int(1, 1, 20, 'Changes of result between separate runs on the same content before a check is flaky. A pass on a retry alone never counts'),
+        flakyThreshold: int(1, 0, 20, 'Changes of result between separate runs on the same content before a check is flaky. A pass on a retry alone never counts. 0 turns flaky detection off'),
         metrics: bool(true, 'Show performance metrics measured from the recorded state. They stay on this computer. Off hides them'),
       }),
       migrations: obj({
@@ -487,7 +487,7 @@ schemas.extension = {
     version: { type: 'string', pattern: '^\\d{1,4}\\.\\d{1,4}\\.\\d{1,6}$' },
     description: { type: 'string', maxLength: 1000 },
     kind: { type: 'string', enum: ['generator', 'review-tool', 'test-tool', 'security-tool', 'git-provider', 'deployment-adapter', 'skill', 'agent', 'template'] },
-    devpilot: { type: 'string', pattern: '^>=\\d{1,3}\\.\\d{1,3}(?:\\.\\d{1,4})?$', description: 'The oldest DevPilot version it works with, such as ">=0.3"' },
+    devpilot: { type: 'string', pattern: '^>=\\d{1,3}\\.\\d{1,3}(?:\\.\\d{1,4})?$', description: 'The oldest DevPilot version it works with, such as ">=0.2"' },
     capabilities: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: text(120) },
     permissions: obj({
       read: { type: 'array', maxItems: 50, items: text(200), description: 'Patterns of project files it reads' },

@@ -698,7 +698,7 @@
               "maxItems": 8
             }
           },
-          "description": "The tools each kind of worker may use. Edits and shell commands outside the list are refused; the list is written into each packet"
+          "description": "The tools each kind of worker may use (stage: the agents of the planning and design stages). Edits, shell commands, WebFetch and WebSearch outside the list are refused before they run; Read, Grep and Glob are named in the packet but not refused. The list is written into each packet"
         }
       }
     },

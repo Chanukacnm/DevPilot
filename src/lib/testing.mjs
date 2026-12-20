@@ -168,10 +168,27 @@ export function resolveCommand(command) {
   return { file: bin, args };
 }
 
-function stopTree(child) {
+/**
+ * Stop a check with everything it started. On Windows taskkill ends the tree; if taskkill itself cannot start, the error
+ * is handled here (an unhandled one would end the runner) and the check's own process is stopped instead. Elsewhere the
+ * check runs in a process group of its own, which is stopped as a whole. `spawnKill` stands in for spawn in tests.
+ */
+export function stopTree(child, { spawnKill = spawn } = {}) {
   if (!child.pid) return;
-  if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-  else { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } }
+  if (process.platform === 'win32') {
+    const fallback = () => { try { child.kill('SIGKILL'); } catch { /* already gone */ } };
+    try { const k = spawnKill('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); k.on('error', fallback); } catch { fallback(); }
+  } else { try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* already gone */ } } }
+}
+/**
+ * After the check's own process ended, what it left running (a server holding a port, say) is stopped before anything
+ * else runs, so a retry does not meet it. Outside Windows the check's process group is stopped; the group exists only
+ * while one of its processes still lives. On Windows a process ID is reused quickly once its process ended, so nothing is
+ * stopped by number there: the note says that a process was left behind.
+ */
+function stopLeftovers(child) {
+  if (process.platform === 'win32' || !child.pid) return false;
+  try { process.kill(-child.pid, 'SIGKILL'); return true; } catch { return false; }
 }
 
 /**
@@ -194,7 +211,8 @@ export async function execute(unit, dir, extra = {}, { limitMs = unit.timeoutSec
     const child = spawn(cmd.file, cmd.args, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], windowsVerbatimArguments: !!cmd.verbatim, detached: process.platform !== 'win32' });
     const add = (b) => { if (out.length < OUTPUT_LIMIT) out += b; else { cut = true; tail = (tail + b).slice(-65_536); } }; // the totals are at the end
     child.stdout.setEncoding('utf8').on('data', add); child.stderr.setEncoding('utf8').on('data', add);
-    const done = (x) => { clearTimeout(timer); clearTimeout(late); child.stdout.destroy(); child.stderr.destroy(); resolve({ ...x, out: cut ? `${out}\n[output cut at ${OUTPUT_LIMIT} characters]\n${tail}` : out, timedOut, signal }); };
+    // Whatever the check started and left behind is stopped as soon as the check is over (see stopLeftovers).
+    const done = (x) => { clearTimeout(timer); clearTimeout(late); child.stdout.destroy(); child.stderr.destroy(); const stopped = stopLeftovers(child); resolve({ ...x, ...(x.left ? { leftStopped: stopped } : {}), out: cut ? `${out}\n[output cut at ${OUTPUT_LIMIT} characters]\n${tail}` : out, timedOut, signal }); };
     // A process that the check leaves behind keeps the output open. The check itself is over, so nobody waits for that process.
     const endsIn = (ms, code) => { clearTimeout(late); late = setTimeout(() => done({ code, left: true }), ms); };
     // Setting up took time too: with a deadline, the limit is what is left of it once the process runs, less the time to stop it.
@@ -214,7 +232,7 @@ export async function execute(unit, dir, extra = {}, { limitMs = unit.timeoutSec
   else if (status === 'PASSED' && counts && counts.passed + counts.failed === 0) { status = counts.skipped ? 'SKIPPED' : 'NOT_RUN'; note = counts.skipped ? 'Every test was skipped' : 'The command ran no tests'; }
   else if (status === 'PASSED' && counts?.passed === 1 && emptyFile(unit, dir, r.out)) { status = 'NOT_RUN'; note = 'The file contains no tests'; }
   else if (status === 'PASSED' && counts?.failed) { status = 'FAILED'; note = 'The command exited with 0 but reported failed tests'; }
-  if (r.left && !r.timedOut) note = [note, 'It left a process running that still holds its output'].filter(Boolean).join('. ');
+  if (r.left && !r.timedOut) note = [note, `It left a process running that still holds its output${r.leftStopped ? '; that process was stopped' : process.platform === 'win32' ? '; it may still be running' : ''}`].filter(Boolean).join('. ');
   // Why it failed, from the time limit, the exit code, a signal and the output. A time limit is the runtime-limit class.
   const failure = status === 'FAILED' ? classifyFailure({ output: r.out, exitCode: r.code, signal: r.signal, timedOut: r.timedOut, error: r.error, counts }) : null;
   return { status, exitCode: r.code, counts, note, startedAt: nowIso(started), endedAt: nowIso(), durationMs: Math.round(clock() - t0), output: redact(r.out), timedOut: !!r.timedOut, signal: r.signal ?? null, failure, ...(r.timedOut && byBudget ? { budgetStopped: true } : {}) };
@@ -252,7 +270,11 @@ export async function executeWithRetries(unit, dir, { settings, moved = () => nu
       opts = { ...opts, graceMs, limitMs, deadline: end, byBudget: limitMs < own ? budget : null };
     }
     const r = await run(unit, dir, {}, opts); attempts.push(r);
-    if (r.status !== 'FAILED' || !mayRetry(r.failure, attempts.length, settings)) break;
+    if (r.status !== 'FAILED') break;
+    // A cause another attempt cannot fix (a missing program, a refused permission, a host name that does not resolve) is
+    // said, so a reader of the evidence and the report sees why a check that retries got one attempt only.
+    if (r.failure?.permanent && settings.retries >= attempts.length && settings.retryOn.includes(r.failure.class)) { stop = `Not retried: ${r.failure.permanent}`; break; }
+    if (!mayRetry(r.failure, attempts.length, settings)) break;
     if (r.budgetStopped) { stop = `Not retried: ${budget} is used up`; break; }
     if (moved()) break;
     const why = cancelled(); if (why) { stop = `Not retried: ${why}`; break; }
@@ -323,12 +345,15 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
       id, n, unit: s.unit.id, kind: s.unit.kind, item: item?.id ?? null, cycle: item?.cycle ?? null, purpose, acceptance: (d.items[item?.id]?.acceptance ?? []).map((a) => a.id), findings: relatedFindings(d, item, s.unit), phase: purpose === 'delivery' ? 'delivery suite' : failedBefore ? 'corrected or repeated run' : 'first run', reason: s.reason, command: s.unit.command.join(' '),
       commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, environment: environmentOf(ctx.config, s.unit), status: r.status, state: r.status === 'CHANGED' ? 'REQUIRES_RETEST' : r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, ...(r.elapsedMs != null ? { elapsedMs: r.elapsedMs } : {}), ...(r.overBudgetMs ? { overBudgetMs: r.overBudgetMs } : {}), log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
       ...(r.visual ? { visual: r.visual } : {}),
-      result: ['PASSED', 'FAILED'].includes(r.status) ? r.status : null, outcome: r.outcome ?? (r.status === 'CHANGED' ? 'changed' : String(r.status).toLowerCase()), failure: r.status === 'FAILED' ? r.failure ?? (r.visual?.commandOk && r.visual.results?.some((x) => !x.error && x.verdict && x.verdict !== 'pass') ? { class: 'application-defect', transient: false, reason: 'the screens differ from the approved design' } : classifyFailure({ output: r.output, exitCode: r.exitCode, counts: r.counts })) : null,
+      // A run that DevPilot's own total time budget cut short keeps its result and says so: it is no evidence about the check.
+      ...(r.budgetStopped && r.status === 'FAILED' ? { budgetStopped: true } : {}),
+      result: ['PASSED', 'FAILED'].includes(r.status) ? r.status : null, outcome: r.outcome ?? (r.status === 'CHANGED' ? 'changed' : String(r.status).toLowerCase()), failure: r.status === 'FAILED' ? (r.failure && r.budgetStopped ? { ...r.failure, budgetStopped: true } : r.failure) ?? (r.visual?.commandOk && r.visual.results?.some((x) => !x.error && x.verdict && x.verdict !== 'pass') ? { class: 'application-defect', transient: false, reason: 'the screens differ from the approved design' } : classifyFailure({ output: r.output, exitCode: r.exitCode, counts: r.counts })) : null,
       ...(r.attempts ? { attempts: r.attempts.slice(0, 6) } : {}),
     };
     // Different results on exactly this content in separate runs: the check is flaky, and this result does not count as passing.
     // Checks declared non-deterministic and visual checks are left out: their results are expected to vary, or are compared by pixels.
-    if (d.evidence[id].result && s.unit.deterministic !== false && !s.visual && reliability.flakyThreshold > 0) {
+    // A run cut short by the total time budget is left out too, and flakyThreshold 0 turns the detection off.
+    if (d.evidence[id].result && !d.evidence[id].budgetStopped && s.unit.deterministic !== false && !s.visual && reliability.flakyThreshold > 0) {
       const found = flakyEvidence(d.evidence, s.unit.id, s.fingerprint, reliability.flakyThreshold);
       if (found.flaky) {
         const f = recordFlaky(d, { unit: s.unit.id, fingerprint: s.fingerprint, found, now: ctx.now() });

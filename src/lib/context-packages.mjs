@@ -22,7 +22,9 @@ export const MANDATORY_RULES = [
   'Where this context differs from the code or a recorded decision, the code and the decision are right. Context can be out of date.',
 ];
 export const CONTEXT_LIMIT = 12 * 1024;
-const SUMMARIES = `${KNOWLEDGE_DIR}/summaries.json`; const MAX_SUMMARIES = 1000; const SUMMARY_READ = 256 * 1024; const SUMMARY_FILES = 16;
+// A function, not a constant: this module is part of an import cycle with knowledge.mjs, and a value read from that module
+// while it loads would not be there yet.
+const summariesFile = () => `${KNOWLEDGE_DIR}/summaries.json`; const MAX_SUMMARIES = 1000; const SUMMARY_READ = 256 * 1024; const SUMMARY_FILES = 16;
 const AUTH_PATH = /(?:^|[/._-])(?:auth\w*|login|session|passport|guards?|jwt|permissions?|security)(?:[/._-]|$)/i;
 
 // The graph and the knowledge are read once for each state a dispatch works on, however many packets it writes.
@@ -33,6 +35,17 @@ function sources(ctx, d) {
   try { m.graph = dependencyGraph({ ...ctx, state: d }, { state: d, knowledge: m.knowledge }); } catch (e) { m.problems.push(`the dependency graph could not be built (${clip(e.message, 120)})`); }
   memo.set(d, m); return m;
 }
+/**
+ * Read the graph and the knowledge for a state before a transaction, and use them for the packets written inside it on
+ * `d`, so reading the knowledge (which hashes its evidence) does not hold the state lock. They describe the state as it was
+ * just before; a packet's context may be a moment old, which its rules already say.
+ */
+export function prepareSources(ctx, state = ctx.state) {
+  if (ctx.space === 'capabilities') return null;
+  const m = sources(ctx, state); return { knowledge: m.knowledge, graph: m.graph, problems: [...m.problems] };
+}
+/** Use what prepareSources read for the packets written on `d`. */
+export function useSources(d, prepared) { if (prepared && d && typeof d === 'object') memo.set(d, prepared); }
 
 // ---- file summaries ------------------------------------------------------------------------------------------------
 
@@ -48,7 +61,7 @@ export function summarize(text) {
   for (const l of all) { if (exports.length < 20) for (const re of EXPORTS) { const m = re.exec(l); if (m) { exports.push(m[1]); break; } } if (imports.length < 12) for (const re of IMPORTS) { const m = re.exec(l); if (m && /^\./.test(m[1])) { imports.push(m[1]); break; } } }
   return { exports: uniq(exports), imports: uniq(imports), lines };
 }
-const loadCache = (root) => { try { const c = JSON.parse(fs.readFileSync(path.join(root, SUMMARIES), 'utf8')); return c?.schema === 1 && c.entries && typeof c.entries === 'object' ? c : null; } catch { return null; } };
+const loadCache = (root) => { try { const c = JSON.parse(fs.readFileSync(path.join(root, summariesFile()), 'utf8')); return c?.schema === 1 && c.entries && typeof c.entries === 'object' ? c : null; } catch { return null; } };
 /**
  * Summaries of these project files. A cached summary is used only while the file has the SHA-256 it was made from; any
  * other is made again and replaces it. Missing, large or outside files get none.
@@ -64,7 +77,7 @@ export function fileSummaries(root, files) {
   }
   if (made || reused) {
     const keep = Object.entries(cache.entries).sort((a, b) => (b[1].used ?? 0) - (a[1].used ?? 0)).slice(0, MAX_SUMMARIES);
-    try { fs.mkdirSync(path.join(root, KNOWLEDGE_DIR), { recursive: true }); writeFileAtomic(path.join(root, SUMMARIES), `${JSON.stringify({ schema: 1, seq: cache.seq, entries: Object.fromEntries(keep) })}\n`); } catch { /* the summaries are still used; only the cache is not kept */ }
+    try { fs.mkdirSync(path.join(root, KNOWLEDGE_DIR), { recursive: true }); writeFileAtomic(path.join(root, summariesFile()), `${JSON.stringify({ schema: 1, seq: cache.seq, entries: Object.fromEntries(keep) })}\n`); } catch { /* the summaries are still used; only the cache is not kept */ }
   }
   return { list: out, reused, made, invalidated };
 }

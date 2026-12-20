@@ -13,6 +13,7 @@ import { UNCHECKED, addFinding, findingsOf, isBlocking, readyToVerify, recordRev
 import { draftsDir, leftBehind, openWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { gitLock } from './commit.mjs';
 import { writePacket } from './packets.mjs';
+import { prepareSources, useSources } from './context-packages.mjs';
 import { PERMANENT, addBlocker, classifyFailure } from './blockers.mjs';
 import { modelRequest, valueAt } from './config.mjs';
 import { loadPolicies } from './policy.mjs';
@@ -21,7 +22,7 @@ import { restricted } from './activation.mjs';
 import { renewLease } from './context.mjs';
 import { inspectCapability, matchCapabilities, recordProcedures, recordUse, requestCapability } from './capabilities.mjs';
 import { refsOf } from './artifacts.mjs';
-import { designOverlap } from './graph.mjs';
+import { designOverlap, overlapIndex } from './graph.mjs';
 import { visualProblems } from './testing.mjs';
 import { contractProblems } from './contract.mjs';
 
@@ -114,22 +115,27 @@ export function reserve(ctx, d, emit, { role, item = null, stage = null, agent, 
   d.workers[w.id] = w;
   const fit = matchCapabilities(ctx, d, emit, item, role); w.capabilities = fit.skills.map((s) => s.id);
   if (fit.agent) Object.assign(w, { profile: fit.agent.id, agent: 'specialist', capabilities: [...w.capabilities, fit.agent.id], tools: fit.agent.tools });
-  // Agent permissions of the policy: only the tools it allows for this kind of worker, also within a specialization.
-  const allowed = ['builder', 'reviewer', 'fixer', 'analyst', 'stage'].includes(role) ? valueAt(loadPolicies({ config: ctx.config }).effective, `agents.tools.${role}`) : undefined;
+  // Agent permissions of the policy: only the tools it allows for this kind of worker, also within a specialization. The
+  // agent of a planning or design stage is reserved as an analyst, and its limit is the policy's "stage" list.
+  const kind = stage ? 'stage' : role;
+  const allowed = ['builder', 'reviewer', 'fixer', 'analyst', 'stage'].includes(kind) ? valueAt(loadPolicies({ config: ctx.config }).effective, `agents.tools.${kind}`) : undefined;
   if (allowed) Object.assign(w, { tools: w.tools?.length ? w.tools.filter((t) => allowed.includes(t)) : [...allowed], policyTools: [...allowed] });
   Object.assign(w, writePacket(scoped({ ...ctx, state: d }, item), d, w, { item, scope, fit }));
   emit('worker.reserved', { item: item?.id, summary: `${w.id}: ${agent} for ${item?.id ?? stage}${cycle ? `, review ${cycle}` : ''}` });
   return w;
 }
 
-/** Why a builder may not start on a ready task right now, or null. Shared by dispatch, the stop hook and the runner. */
-export const builderObstacle = (ctx, d, item) => obstacleOf(ctx, d, item)?.why ?? null;
+/**
+ * Why a builder may not start on a ready task right now, or null. Shared by dispatch, the stop hook and the runner.
+ * `index` (overlapIndex of d.items) is passed by callers that ask for many tasks of one state, so the plan is read once.
+ */
+export const builderObstacle = (ctx, d, item, index = null) => obstacleOf(ctx, d, item, index)?.why ?? null;
 /** The obstacle, and whether it is a conflict with another task's work (shared files or design elements), which is recorded. */
-function obstacleOf(ctx, d, item) { const why = otherObstacle(ctx, d, item); if (why) return { why }; const c = conflictOf(d, item); return c ? { why: c.why, conflict: c } : null; }
+function obstacleOf(ctx, d, item, index = null) { const why = otherObstacle(ctx, d, item); if (why) return { why }; const c = conflictOf(d, item, index); return c ? { why: c.why, conflict: c } : null; }
 /** Another task holds files or design elements this one would change too, and neither waits for the other: wait for it. */
-function conflictOf(d, item) {
+function conflictOf(d, item, index = null) {
   const other = ownershipConflict(d, item); if (other) return { with: other.id, why: `${other.id} is working on the same files` };
-  const g = designOverlap(d.items, item, owners(d).filter((o) => isCapability(o) === isCapability(item)));
+  const g = designOverlap(d.items, item, owners(d).filter((o) => isCapability(o) === isCapability(item)), index ?? overlapIndex(d.items));
   return g ? { with: g.task, element: g.element, why: `${g.task} builds ${g.element} too, so they run one after the other` } : null;
 }
 function otherObstacle(ctx, d, item) {
@@ -151,11 +157,13 @@ function otherObstacle(ctx, d, item) {
 function fill(ctx, d, { open, begin, skip = () => {} }) {
   let { free, reviewers } = capacity(ctx, d);
   if (restricted(d, 'agents') || ctx.config.workflow === 'recovery') return;
+  // Worked out once for the whole pass: the plan's dependencies do not change while workers are handed out.
+  const index = overlapIndex(d.items);
   for (const { item, role } of candidates(ctx, d)) {
     if (free <= 0) { skip(item, 'all workers are busy'); continue; }
     if (role === 'reviewer' && reviewers >= ctx.config.concurrency.reviewers) { skip(item, 'all reviewers are busy'); continue; }
     if (role === 'builder') {
-      const o = obstacleOf(ctx, d, item); const why = o?.why ?? open(item); if (why) { skip(item, why, o?.conflict ?? null); continue; }
+      const o = obstacleOf(ctx, d, item, index); const why = o?.why ?? open(item); if (why) { skip(item, why, o?.conflict ?? null); continue; }
       move(item, 'impl', 'assigned', '', ctx.now());
     }
     if (role === 'reviewer') reviewers++;
@@ -177,8 +185,11 @@ export function dispatch(ctx) {
     },
     begin(item, role) { draft.workers[`draft-${++n}`] = { id: `draft-${n}`, role, item: item.id, workstream: item.workstream, status: 'reserved' }; },
   });
+  // The knowledge and the dependency graph for the packets are read here too, outside the lock: checking the knowledge
+  // against its evidence grows with the project.
+  const prepared = n ? prepareSources(ctx, draft) : null;
   return ctx.store.transact((d, emit) => {
-    ctx.assertCoordinator(d);
+    ctx.assertCoordinator(d); useSources(d, prepared);
     const started = []; const skipped = []; const waiting = new Set();
     fill(ctx, d, {
       // A task that waits for another one's files or design elements says so once, and keeps the reason until it starts.

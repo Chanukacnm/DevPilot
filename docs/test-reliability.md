@@ -1,6 +1,6 @@
 # Test reliability, failure classes and measured metrics
 
-> **Experimental.** Failure classes, retries, flaky detection, the measured metrics and the verification levels of the report are covered by unit tests and by tests that run small scripted checks. None of it has been seen working in a real Claude Code session yet. [How each capability was verified](verification-status.md) will list it once there is evidence.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** Failure classes, retries, flaky detection, the measured metrics and the verification levels of the report are covered by unit tests and by tests that run small scripted checks on sample projects, not by real projects. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 ## Why a check failed
 
@@ -29,7 +29,7 @@ The report shows the class of each failing check, and `devpilot ci failures` sho
 
 A check that fails for a **transient** reason is run again, a limited number of times. Transient means `environment`, `resource`, `external-service` or `runtime-limit`. A defect, a configuration or dependency problem, a concurrency conflict, an authentication failure or an unknown failure is never retried: another attempt would only hide it.
 
-Some causes inside those four classes are permanent, and are never retried whatever `retryOn` says: a program that does not exist (`command not found`, exit code 127), a refused permission (`EACCES`, `EPERM`), an unsupported engine, and a host name that does not resolve (`ENOTFOUND`, nearly always a wrong address). The record names the permanent cause. A temporary name lookup failure (`EAI_AGAIN`) and a briefly busy machine (`EAGAIN`) are still retried.
+Some causes inside those four classes are permanent, and are never retried whatever `retryOn` says: a program that does not exist (`command not found`, exit code 127), a refused permission (`EACCES`, `EPERM`), an unsupported engine, and a host name that does not resolve (`ENOTFOUND`, nearly always a wrong address). The record names the permanent cause, and its note and the report say "Not retried:" with that cause, so it is clear why a check that may retry got one attempt. A temporary name lookup failure (`EAI_AGAIN`) and a briefly busy machine (`EAGAIN`) are still retried.
 
 When the output names more than one cause, every cause is kept in the record (`signals`), each with its reason and whether it counted:
 - A failed assertion outranks words about access anywhere in the output.
@@ -42,6 +42,7 @@ When the output names more than one cause, every cause is kept in the record (`s
 - `reliability.totalTimeoutSeconds` (default 0, off) is the budget for everything one check may take: the first attempt, every retry, the waits between them and stopping a process that ran too long. It is measured on the monotonic clock, so a change of the system time does not move it. Each attempt's time limit is cut so that stopping it still fits in what is left. A retry starts only when the time left after its wait is at least what the last attempt took. The record keeps the elapsed time, and its note says when the budget cut an attempt or ended the run. If stopping a process still runs past the budget, the note gives the overrun in milliseconds.
 - Before every retry, and during the wait before it, the run checks three things. It stops, and says why, when work was paused, stopped or turned off; when another process took over the check; or when project files changed.
 - No retry starts when project files changed during the attempt.
+- A process that an attempt left running (a server holding a port, for example) is stopped as soon as the attempt is over, before a retry starts: outside Windows the attempt's whole process group is stopped. On Windows a process ID can be reused at once by another program, so nothing is stopped by number; the note says that a process was left behind. A check that runs past its time limit is stopped with everything it started on every system.
 
 Every attempt is kept in the evidence record (`attempts`), and the log shows each one. A check that passes on a retry is recorded with the outcome `passed-on-retry` and a note that names the failed attempts. It is not shown as a plain pass. A check that fails on every attempt is recorded as failed, with the class of its last attempt.
 
@@ -49,12 +50,16 @@ Visual checks are not retried.
 
 ## Flaky checks
 
-A check is flaky only on evidence: separate runs on exactly the same content gave different results. "The same content" is the check's fingerprint, which already covers the command, every file the check depends on, the shared configuration files and the environment. Retries inside one run are not separate runs, so **a pass on a retry is never enough to call a check flaky**. A failure that something outside the test explains (configuration, environment, dependency, resource, a service or access) is not counted either.
+A check is flaky only on evidence: separate runs on exactly the same content gave different results. "The same content" is the check's fingerprint, which already covers the command, every file the check depends on, the shared configuration files and the environment. Retries inside one run are not separate runs, so **a pass on a retry is never enough to call a check flaky**. Not counted either:
+- a failure that something outside the test explains (configuration, environment, dependency, resource, a service or access);
+- a run that DevPilot's own total time limit (`totalTimeoutSeconds`) cut short. The test did nothing wrong, so the record keeps the result with `budgetStopped`, and the report says that the budget ended it;
+- a run recorded by version 0.2.3 or earlier. Those records have no failure class, so a failure caused by a database that was not running looks like any other. After an upgrade the first run on the same content is therefore judged on its own, not against them.
 
-- `reliability.flakyThreshold` (default 1) is how many changes of result between runs on the same content make a check flaky. With 1, a failure followed by a pass on unchanged content is enough.
+- `reliability.flakyThreshold` (default 1) is how many changes of result between runs on the same content make a check flaky. With 1, a failure followed by a pass on unchanged content is enough. 0 turns flaky detection off: every run then counts with its own result.
 - A flaky check never counts as passing. Its result has the status `FLAKY`, so it is never reused, it becomes a finding for the task, it keeps the "checks" release condition open and it does not count for "locally verified".
 - The flaky record keeps the runs that show it: each run's evidence ID, result, class and time. Up to 200 records are kept in the state; the oldest go first.
 - A change to the check's files gives it a new fingerprint, and it is judged again from new runs.
+- **Clearing a flaky mark.** The mark belongs to the content, so running the check again on the same content keeps it. It clears when the check runs on new content: fix the cause (a shared port, a race, an order between tests) in the test or the code, and the next run judges the new content. Three settings also stop it from blocking, each a decision you make in the configuration: mark the check `"deterministic": false` (its results are then never reused or judged as flaky), raise `reliability.flakyThreshold`, or set it to 0. The next run then counts with its own result.
 
 Checks marked `"deterministic": false` and visual checks are left out of flaky detection. Their results are expected to vary, or are compared by pixels.
 
