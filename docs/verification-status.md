@@ -64,7 +64,7 @@ Environment of the native runs: Windows 10, Node.js 22.21.1, Git 2.40, Claude Co
 | Project classification, automatic knowledge refresh, graph-based scheduling, context packages, requirement impact | Tested | Command-line and unit tests on sample projects. Not yet seen in a real session. |
 | Model drift, API calls, breaking API changes, feature layers | Tested | Fixture projects. Not yet run on a real project. |
 | Design stages by dependencies, content checks, version dependencies, deployment design | Tested | Scripted agents. Not yet run with a real model. |
-| Dashboard cards, VS Code sections, Mermaid drawing, version summaries | Tested | Dashboard server and Node tests of data and safety. The VS Code window tests have not run. |
+| Dashboard cards, VS Code sections, Mermaid drawing, version summaries | Tested | Dashboard server and Node tests of data and safety. The dashboard was also loaded in a real browser (headless Microsoft Edge, 1280 and 420 pixels, light and dark) for a sample project with real engine data: every card was drawn, with no script errors. The VS Code window tests have not run. |
 | Approval roles, separation of duties, policy rules, agent tool limits | Tested | Sample policies; the tool limits through the hook in tests. Not seen with real agents. |
 | Configuration format 2 and migration; workflow templates; extensions | Tested | Unit and command-line tests. No extension was used in a real session. Release 0.2.3 refuses a format 2 file: its schema allows only format 1. |
 | Sharing blockers, approvals and pull requests with the team | Tested | Two developers on a test remote; not two real machines. |
