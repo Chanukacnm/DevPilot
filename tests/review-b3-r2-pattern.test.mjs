@@ -9,9 +9,19 @@ const waiting = (...subjects) => ({ items: {}, commits: Object.fromEntries(subje
 const timed = (fn) => { const t = performance.now(); const value = fn(); return { value, ms: performance.now() - t }; };
 // The limit plus the time V8 takes to stop a match, with room for a slow, busy test machine.
 const SLACK_MS = 900;
+// Patterns the static check lets through whose work grows as the fifth power of the name's length: billions of steps on
+// a 200-character name, so they reach the time limit on any machine. (The patterns of the re-review grow as the third
+// power: seconds on a busy machine, but a fast one can finish them within the limit.)
+const SLOW = ['\\w+(\\w+)(\\w+)(\\w+)(\\w+)x', '^.*a.*a.*a.*a.*a.*b$'];
 
 test('C3-10/C4-4 re-review: patterns the static check let through are stopped at the time limit and fail the check, naming the pattern', () => {
   for (const p of ['\\w+(\\w+)(\\w+)x', '^.*a.*a.*a.*b$']) {
+    // The re-review's own patterns: whatever the machine, the check ends within the bound, by a result or by the limit.
+    const { value: out, ms } = timed(() => namingViolations(ctx, waiting('a'.repeat(MAX_NAME)), { commit: [p] }));
+    assert.ok(ms < 2 * MATCH_MS + SLACK_MS, `${p} took ${Math.round(ms)} ms`); assert.equal(out.length, 1, JSON.stringify(out)); assert.ok(['POLICY_PATTERN_TIMEOUT', 'COMMIT_NAME'].includes(out[0].code), out[0].code);
+  }
+  for (const p of SLOW) {
+    assert.equal(unsafePattern(p), null, `${p} passes the static check`);
     const { value: out, ms } = timed(() => namingViolations(ctx, waiting('a'.repeat(MAX_NAME)), { commit: [p] }));
     assert.ok(ms < MATCH_MS + SLACK_MS, `${p} took ${Math.round(ms)} ms`);
     assert.equal(out.length, 1, JSON.stringify(out)); assert.equal(out[0].code, 'POLICY_PATTERN_TIMEOUT'); assert.equal(out[0].field, 'policy.naming.commit');
@@ -26,7 +36,7 @@ test('C3-10/C4-4 re-review: the time limit does not depend on the static check, 
 });
 
 test('C3-10/C4-4 re-review: all naming patterns together stay within one total time limit, and the patterns not run fail the check', () => {
-  const patterns = 'bcdefghijk'.split('').map((c) => `^.*a.*a.*a.*${c}$`);
+  const patterns = 'bcdefghijk'.split('').map((c) => `^.*a.*a.*a.*a.*a.*${c}$`);
   const { value: out, ms } = timed(() => namingViolations(ctx, waiting('a'.repeat(MAX_NAME)), { commit: patterns }));
   assert.ok(ms < NAMING_MS + MATCH_MS + SLACK_MS, `took ${Math.round(ms)} ms`);
   assert.equal(out.length, patterns.length, JSON.stringify(out.map((v) => v.code)));
