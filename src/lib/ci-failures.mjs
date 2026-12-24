@@ -22,6 +22,7 @@ import { requestScopeApproval } from './approvals.mjs';
 import { addBlocker, openBlockers, resolveBlocker } from './blockers.mjs';
 import { isVerified } from './lifecycle.mjs';
 import { clip, hashOf, nowIso, uniq } from './util.mjs';
+import { CLASS_TITLES, classifyFailure } from './test-reliability.mjs';
 
 /** Conclusions that are a failure. GitHub check runs, plus "error" and "failure" of commit statuses. */
 export const FAILED_CONCLUSIONS = new Set(['failure', 'cancelled', 'timed_out', 'startup_failure', 'action_required', 'stale', 'error']);
@@ -43,9 +44,23 @@ const FINAL_PR = new Set(['closed', 'merged']);
  * is infrastructure; a job that ran past its time limit without a runner problem is treated as code (a hang or a slow test).
  */
 export function classifyCiFailure({ conclusion = 'failure', text = '' } = {}) {
+  const c = ciClass({ conclusion, text }); return { ...c, failure: failureOf(conclusion, text, c) };
+}
+/**
+ * The failure class of the job in the taxonomy that test runs use too: application or test defect, configuration, environment,
+ * dependency, resource, concurrency, external service, authentication, runtime limit, or unknown when its text names no cause.
+ */
+function failureOf(conclusion, text, c) {
+  const f = classifyFailure({ output: text, timedOut: conclusion === 'timed_out' && c.class === 'code' });
+  if (f.class !== 'unknown') return f.class;
+  return c.class === 'infrastructure' ? (conclusion === 'action_required' || conclusion === 'startup_failure' ? 'configuration' : 'environment') : 'unknown';
+}
+function ciClass({ conclusion, text }) {
   const t = String(text ?? '');
   if (conclusion === 'action_required') return { class: 'infrastructure', permanent: true, reason: 'the run waits for someone on the host to allow it' };
   if (conclusion === 'startup_failure' || PERMANENT.some((re) => re.test(t))) return { class: 'infrastructure', permanent: true, reason: conclusion === 'startup_failure' ? 'the job could not start' : `the job cannot run as configured: ${clip(PERMANENT.find((re) => re.test(t)).exec(t)[0], 80)}` };
+  // Access that was refused is not fixed by a change to the code: somebody with access has to act.
+  const access = classifyFailure({ output: t }); if (access.class === 'authentication') return { class: 'infrastructure', permanent: true, reason: access.reason };
   const infra = INFRA.find((re) => re.test(t));
   if (infra) return { class: 'infrastructure', permanent: false, reason: `the log names a runner or service problem: ${clip(infra.exec(t)[0], 80)}` };
   if (['cancelled', 'stale', 'error'].includes(conclusion)) return { class: 'infrastructure', permanent: false, reason: `the job was ${conclusion === 'error' ? 'stopped by an error of the service' : conclusion} without a code failure in its log` };
@@ -168,7 +183,7 @@ export function recordCheckRuns(ctx, d, emit, { route, key, sha, runs, required 
     f ??= openCiFailures(d).find((x) => mine(x) && x.signature === sig);
     if (!f) {
       const c = classifyCiFailure({ conclusion, text });
-      box.seq = (box.seq ?? 0) + 1; f = { id: `CIF-${box.seq}`, signature: sig, job: run.name, test, class: c.class, permanent: c.permanent, reason: c.reason, conclusion, text, status: 'open', required: required ? required.includes(run.name) : true, items, route, pr: key, rechecks: 0, checkedAt: nowIso(now), firstSeen: nowIso(now), occurrences: [] };
+      box.seq = (box.seq ?? 0) + 1; f = { id: `CIF-${box.seq}`, signature: sig, job: run.name, test, class: c.class, failure: c.failure, permanent: c.permanent, reason: c.reason, conclusion, text, status: 'open', required: required ? required.includes(run.name) : true, items, route, pr: key, rechecks: 0, checkedAt: nowIso(now), firstSeen: nowIso(now), occurrences: [] };
       d.ciFailures[f.id] = f; emit('ci.failed', { summary: `${f.id}: CI job "${run.name}" ${conclusion} on ${sha.slice(0, 12)} (${c.class})` });
     }
     seen.push(f.id);
@@ -225,7 +240,7 @@ export async function followChecks(ctx, provider, route, key, pr) {
 /** For the dashboard, the report and the extension: the open failures first, then the newest resolved or closed ones. */
 export function ciView(d) {
   const all = failures(d); const open = all.filter(isOpen); const done = all.filter((f) => !isOpen(f)).slice(-10);
-  return { open: open.length, held: [...ciHeld(d)], failures: [...open, ...done].map(({ id, job, test, class: cls, conclusion, status, required, items, rechecks, task, blocker, occurrences, reason, permanent, closedReason }) => ({ id, job, test, class: cls, conclusion, status, required, items: items ?? [], rechecks, task: task ?? null, blocker: blocker ?? null, runs: occurrences.length, commits: uniq(occurrences.map((o) => o.sha)).length, lastSha: occurrences.at(-1)?.sha ?? null, url: occurrences.at(-1)?.url ?? null, reason, permanent, closedReason: closedReason ?? null })) };
+  return { open: open.length, held: [...ciHeld(d)], failures: [...open, ...done].map(({ id, job, test, class: cls, failure, conclusion, status, required, items, rechecks, task, blocker, occurrences, reason, permanent, closedReason }) => ({ id, job, test, class: cls, failure: failure ?? null, conclusion, status, required, items: items ?? [], rechecks, task: task ?? null, blocker: blocker ?? null, runs: occurrences.length, commits: uniq(occurrences.map((o) => o.sha)).length, lastSha: occurrences.at(-1)?.sha ?? null, url: occurrences.at(-1)?.url ?? null, reason, permanent, closedReason: closedReason ?? null })) };
 }
 
-export const ciText = (v) => (v.failures.length ? v.failures.map((f) => `${f.id} [${f.status}] ${f.job}${f.test ? ` (${f.test})` : ''}: ${f.conclusion}, ${f.class}${f.required ? ', required' : ''}; ${f.runs} run(s) on ${f.commits} commit(s)${f.task ? `; corrective task ${f.task}` : ''}${f.blocker ? `; blocker ${f.blocker}` : ''}${f.items.length ? `; affects ${f.items.join(', ')}` : ''}${f.closedReason ? `; closed: ${f.closedReason}` : ''}`).join('\n') : 'No CI failures recorded');
+export const ciText = (v) => (v.failures.length ? v.failures.map((f) => `${f.id} [${f.status}] ${f.job}${f.test ? ` (${f.test})` : ''}: ${f.conclusion}, ${f.class}${f.failure ? ` (${CLASS_TITLES[f.failure] ?? f.failure})` : ''}${f.required ? ', required' : ''}; ${f.runs} run(s) on ${f.commits} commit(s)${f.task ? `; corrective task ${f.task}` : ''}${f.blocker ? `; blocker ${f.blocker}` : ''}${f.items.length ? `; affects ${f.items.join(', ')}` : ''}${f.closedReason ? `; closed: ${f.closedReason}` : ''}`).join('\n') : 'No CI failures recorded');

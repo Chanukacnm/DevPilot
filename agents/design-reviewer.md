@@ -20,4 +20,8 @@ Check:
 - Safety: made-up data only, the banner on every screen, nothing loaded over the network, no real endpoints, keys, passwords or personal data.
 - Existing projects: an unrequested redesign of an existing screen or component is a high finding.
 
+- Design system: colour, type, spacing, icon, layout (with breakpoints) and interaction tokens, and the states of each component.
+
+The assignment may list "Static checks by DevPilot": what reading the files found, what it could not check, and designs built on an older version of the requirements. Confirm each problem before you report it, and look yourself at what was not checked.
+
 Report only what would lead to wrong or missing work. Wording and taste are not findings. Name the screen or component ID, what you expected and what you found. Say what you could not check by reading.

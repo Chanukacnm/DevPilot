@@ -87,11 +87,16 @@
             "enum": [
               "dependencies",
               "licences",
-              "secrets"
+              "secrets",
+              "sast",
+              "iac",
+              "config",
+              "auth",
+              "tools"
             ]
           },
           "uniqueItems": true,
-          "maxItems": 3,
+          "maxItems": 8,
           "description": "Scans that must be recorded, complete and up to date before delivery"
         },
         "maxAllowedSeverity": {
@@ -113,6 +118,36 @@
           "minimum": 1,
           "maximum": 365,
           "description": "The longest time an accepted risk counts before it blocks again. 90 when not set"
+        },
+        "acceptanceDays": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "critical": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "description": "The longest acceptance of a critical finding (or one without a severity), in days"
+            },
+            "high": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "description": "The longest acceptance of a high finding, in days"
+            },
+            "medium": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "description": "The longest acceptance of a medium finding, in days"
+            },
+            "low": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "description": "The longest acceptance of a low finding, in days"
+            }
+          }
         },
         "licenses": {
           "type": "object",
@@ -195,6 +230,342 @@
           "uniqueItems": true,
           "maxItems": 3,
           "description": "Design gates that must be on: design.firstEnabled and design.gates"
+        },
+        "roles": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "scope": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "task": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "requirements": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "ui-design": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "architecture": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "security": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "migration": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "policy-change": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "commit": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "release": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "deployment": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            },
+            "extension": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "product-owner",
+                  "architecture",
+                  "ui",
+                  "security",
+                  "migration",
+                  "compliance",
+                  "code-review",
+                  "release",
+                  "deployment"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 9
+            }
+          },
+          "description": "Approval roles each kind of decision needs. Without roles a decision needs the user's answer alone, as before"
+        },
+        "people": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "product-owner": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "uniqueItems": true,
+              "maxItems": 50
+            },
+            "architecture": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "uniqueItems": true,
+              "maxItems": 50
+            },
+            "ui": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "uniqueItems": true,
+              "maxItems": 50
+            },
+            "security": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "uniqueItems": true,
+              "maxItems": 50
+            },
+            "migration": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "uniqueItems": true,
+              "maxItems": 50
+            },
+            "compliance": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "uniqueItems": true,
+              "maxItems": 50
+            },
+            "code-review": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "uniqueItems": true,
+              "maxItems": 50
+            },
+            "release": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "uniqueItems": true,
+              "maxItems": 50
+            },
+            "deployment": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "uniqueItems": true,
+              "maxItems": 50
+            }
+          },
+          "description": "Who holds each role: local Git e-mail addresses or names, or team.developer names. This is not authentication"
+        },
+        "separationOfDuties": {
+          "type": "boolean",
+          "description": "true: whoever requested a decision, or wrote the change it is about, cannot approve it"
         }
       }
     },
@@ -231,6 +602,103 @@
         "generatedCapabilities": {
           "type": "boolean",
           "description": "false: capabilities.enabled must be off, so no skills, agents or scripts are generated"
+        },
+        "tools": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "builder": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "Read",
+                  "Grep",
+                  "Glob",
+                  "Edit",
+                  "Write",
+                  "Bash",
+                  "WebFetch",
+                  "WebSearch"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 8
+            },
+            "reviewer": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "Read",
+                  "Grep",
+                  "Glob",
+                  "Edit",
+                  "Write",
+                  "Bash",
+                  "WebFetch",
+                  "WebSearch"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 8
+            },
+            "fixer": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "Read",
+                  "Grep",
+                  "Glob",
+                  "Edit",
+                  "Write",
+                  "Bash",
+                  "WebFetch",
+                  "WebSearch"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 8
+            },
+            "analyst": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "Read",
+                  "Grep",
+                  "Glob",
+                  "Edit",
+                  "Write",
+                  "Bash",
+                  "WebFetch",
+                  "WebSearch"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 8
+            },
+            "stage": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "Read",
+                  "Grep",
+                  "Glob",
+                  "Edit",
+                  "Write",
+                  "Bash",
+                  "WebFetch",
+                  "WebSearch"
+                ]
+              },
+              "uniqueItems": true,
+              "maxItems": 8
+            }
+          },
+          "description": "The tools each kind of worker may use (stage: the agents of the planning and design stages). Edits, shell commands, WebFetch and WebSearch outside the list are refused before they run; Read, Grep and Glob are named in the packet but not refused. The list is written into each packet"
         }
       }
     },
@@ -271,6 +739,152 @@
         "teamSharing": {
           "type": "boolean",
           "description": "false: team.enabled must be off, so no task data is shared through a Git branch"
+        },
+        "fixtureNames": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 120
+          },
+          "uniqueItems": true,
+          "maxItems": 500,
+          "description": "Names that must not appear in test fixtures, such as names of real people. Keep them in the organization file, outside the repository"
+        },
+        "fixturePaths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "uniqueItems": true,
+          "maxItems": 50,
+          "description": "Where fixtures are, as patterns. Added to the usual places (fixtures, __fixtures__, testdata, seeds)"
+        }
+      }
+    },
+    "standards": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9@][A-Za-z0-9@/._+-]{0,79}$"
+          },
+          "uniqueItems": true,
+          "maxItems": 50,
+          "description": "Linters and formatters (such as eslint, prettier, ruff) that a configured check in tests.units must run"
+        }
+      }
+    },
+    "architecture": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "forbiddenImports": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "from": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "pattern": "^[^:*?\"<>|]+$"
+              },
+              "to": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "pattern": "^[^:*?\"<>|]+$"
+              },
+              "reason": {
+                "type": "string",
+                "maxLength": 300
+              }
+            },
+            "required": [
+              "from",
+              "to"
+            ]
+          },
+          "description": "Code in \"from\" must not import code in \"to\". Folders relative to the project"
+        }
+      }
+    },
+    "naming": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "uniqueItems": true,
+          "maxItems": 20,
+          "description": "Regular expressions every branch DevPilot delivers from must match"
+        },
+        "commit": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "uniqueItems": true,
+          "maxItems": 20,
+          "description": "Regular expressions the subject of every commit DevPilot delivers must match"
+        }
+      }
+    },
+    "deployment": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "environments": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][\\w.-]{0,39}$"
+          },
+          "uniqueItems": true,
+          "maxItems": 20,
+          "description": "The environments a deployment may be authorized for. A deployment must then name one of them"
+        },
+        "requiredApprovals": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "description": "Different people who must approve a deployment"
+        },
+        "roles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "product-owner",
+              "architecture",
+              "ui",
+              "security",
+              "migration",
+              "compliance",
+              "code-review",
+              "release",
+              "deployment"
+            ]
+          },
+          "uniqueItems": true,
+          "maxItems": 9,
+          "description": "Roles that must approve a deployment, besides approvals.roles.deployment"
         }
       }
     }

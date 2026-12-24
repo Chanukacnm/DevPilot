@@ -8,6 +8,8 @@ import { findingsOf, isBlocking, reviewsOf } from './review.mjs';
 import { relevantInstructions } from './registry.mjs';
 import { taskDir } from './workspace.mjs';
 import { designReferences, refsOf } from './artifacts.mjs';
+import { addedLineHits } from './codescan.mjs';
+import { MANDATORY_RULES, contextPackage } from './context-packages.mjs';
 
 const DIFF_LIMIT = 400 * 1024;
 const bullets = (list, empty = 'None') => (list?.length ? list.map((x) => `- ${x}`).join('\n') : `- ${empty}`);
@@ -42,7 +44,7 @@ export function writePacket(ctx, d, w, { item, scope, fit = null }) {
   const rel = `.devpilot/packets/${w.id}.md`;
   const body = item ? taskPacket(ctx, d, w, item, scope, dir, fit) : scope?.body ?? '';
   fs.writeFileSync(path.join(ctx.root, rel), body);
-  const prompt = `DEVPILOT-TICKET: ${w.id}\n\nYour assignment is in ${path.join(ctx.root, rel)}. Read that file first and follow it.${item ? `\nWork in: ${taskDir(ctx, item)}` : ''}\nFinish with the JSON result block it describes.`;
+  const prompt = `DEVPILOT-TICKET: ${w.id}\n\nYour assignment is in ${path.join(ctx.root, rel)}. Read that file first and follow it.${item ? `\nWork in: ${taskDir(ctx, item)}` : ''}${w.policyTools ? `\nTools the policy allows you: ${w.tools.join(', ') || 'none'}. Do not use others.` : ''}\nFinish with the JSON result block it describes.`;
   return { packet: rel, packetBytes: Buffer.byteLength(body) + (w.diffBytes ?? 0), prompt };
 }
 
@@ -56,6 +58,11 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   out.push(section('Acceptance criteria', bullets(criteria)));
   if (item.requirements.length) out.push(section('Requirements', bullets(item.requirements.map((r) => { const q = d.instructions[r]; return q ? `${r}: ${q.text}${d.instructions[q.overriddenBy]?.status === 'active' ? ` (overridden by ${q.overriddenBy}: ${d.instructions[q.overriddenBy].text})` : ''}` : r; }))));
   if (rules.length) out.push(section('Rules that apply', bullets(rules.map((r) => `${r.id}: ${r.text}`))));
+  // The context package: what the dependency graph and the knowledge model say this task needs, bounded in size. The
+  // mandatory rules are always there, also when the package could not be made.
+  let pack = null; try { pack = contextPackage(ctx, d, item); } catch (e) { w.context = { error: clip(e.message, 200) }; }
+  out.push(section('Rules that always apply', bullets(MANDATORY_RULES)));
+  if (pack) { out.push(section('Project context', pack.text)); w.context = { bytes: pack.bytes, truncated: pack.truncated, sections: pack.sections, knowledge: pack.knowledge, summaries: pack.summaries }; }
   // Tasks traced to the design get the approved files by path, not their content, so the packet stays small.
   const design = w.role === 'fixer' ? null : designReferences(ctx.root, d.items, item);
   if (design) out.push(section('Approved design', `${design}\n\n${w.role === 'builder' ? 'Build what these name as designed. The prototype shows layout and behaviour; its data is made up. Use real data from real endpoints. No mock data in production code, no dead buttons, placeholder endpoints or fake success. A screen is done only when its actions work end to end.' : 'Check the change against these files. A screen without the endpoint and data behind it, mock data in production code, a dead button or fake success is a finding.'}`));
@@ -99,12 +106,15 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   const how = {
     full: 'This is the complete first review. Check the whole task: requirements, correctness, architecture, permissions, security, privacy, error handling, concurrency, repeated calls, maintainability, performance, regressions, tests and documentation. Do not review unrelated parts of the project.',
     delta: 'This is a focused review. Check only the change since the last review, the findings below, and what that change could break. Do not review the rest again.',
-    expanded: `This is a focused review with a wider scope, because ${scope.moved ? 'the task was moved onto newer commits' : scope.sensitive?.length ? `the change touches a sensitive area (${scope.sensitive.slice(0, 5).join(', ')})` : 'the task is high risk'}. Check the change since the last review, the findings below, and every caller or dependant that the change could affect.`,
+    expanded: `This is a focused review with a wider scope, because ${scope.moved ? 'the task was moved onto newer commits' : scope.sensitive?.length ? `the change touches a sensitive area (${scope.sensitive.slice(0, 5).join(', ')})` : scope.unmapped?.length ? `the dependency graph could not map part of the change (${scope.unmapped.join('; ')})` : 'the task is high risk'}. Check the change since the last review, the findings below, and every caller or dependant that the change could affect.`,
     confirm: `Nothing has changed since the last clean review, so this is a short independent confirmation. Focus on: ${scope.focus}. Read only the code you need for that. If it is sound, say so. Do not look for something to report.`,
   }[scope.mode];
   out.push(section(`Review ${scope.cycle} of ${ctx.config.review.cycles}`, `${how}${scope.mode !== 'confirm' && scope.focus ? `\n\nThis is also the final standard cycle: confirm ${scope.focus}.` : ''}${scope.lens && scope.mode !== 'confirm' && scope.focus !== scope.lens ? `\n\nYour responsibility in this cycle (${scope.responsibility}): ${scope.lens}.${scope.mode === 'full' ? ' Cover the whole task as described above, and judge it first of all through this responsibility.' : ' Keep to the change and the findings named here, and judge them through this responsibility.'}` : ''}`));
   if (diff) out.push(section('Change to review', `${diffFile}${cut ? '\n\nThe file was cut because the change is very large. Read the remaining files in the working folder.' : ''}\n\nFiles:\n${bullets(scope.files)}`));
   else if (scope.mode === 'full') out.push(section('Change to review', 'The builder found that the behaviour already exists and changed nothing. Confirm that against the code.'));
+  // DevPilot's built-in security patterns on the added lines. They can be wrong both ways, so the reviewer decides.
+  const hits = (() => { try { return diff ? addedLineHits(ctx.git.added(scope.from, scope.to)) : []; } catch { return []; } })();
+  if (hits.length) out.push(section('Security patterns in the added lines', `DevPilot's pattern checks matched these lines. Check each against the code: report it as a finding (category security) when it is a real problem, or say in your summary why it is not. A pattern can also miss problems.\n\n${bullets(hits.map((h) => `${h.file}: ${h.title} [${h.severity}${h.cwe ? `, ${h.cwe}` : ''}]. Line: ${clip(h.text, 200)}`))}`));
   // From the dependency graph: an addition to the change above, never a replacement for it.
   if (scope.related?.tasks?.length) out.push(section('Also affected, by the dependency graph', `${scope.related.scope === 'all' ? 'Some changed files could not be mapped, so every task counts as possibly affected. ' : ''}The change may affect these tasks through the design or plan they share. Check that it keeps them working where it touches what they use. Do not review their own code otherwise.\n\n${bullets(scope.related.tasks.slice(0, 15).map((t) => `${t.id} (${t.status}) ${clip(t.title, 80)}: ${clip(t.reason, 160)}${t.files.length ? `. Files: ${t.files.slice(0, 6).join(', ')}` : ''}`))}${scope.related.tasks.length > 15 ? `\n\n...and ${scope.related.tasks.length - 15} more` : ''}`));
   const snap = d.snapshots[item.snapshot];

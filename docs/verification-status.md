@@ -55,5 +55,18 @@ Environment of the native runs: Windows 10, Node.js 22.21.1, Git 2.40, Claude Co
 | Design Studio (requirements, prototype, architecture, data and API designs) | Tested | Stages, gates and versions are tested with scripted agents, and the previews at the dashboard server. Not yet run with a real model; the VS Code previews were not opened in a real window. |
 | Bill of materials, licence check, dependency audit | Tested | npm audit, pip-audit and dotnet reports are tested with recorded output; other lockfiles are listed as not parsed. Not yet run against many real projects. |
 | Audit trail verification and export | Tested | Hash chain checks and redacted export are tested. Tamper-evident, not tamper-proof. |
+| Workflows and model choice by tier | Tested | Scripted agents (`tests/modes.test.mjs`). Not yet run with a real model. |
+| Test failure classes, retries, time budget, flaky checks, measured metrics, verification levels | Tested | Unit tests and small scripted checks on sample projects. Not yet seen in a real session. |
+| Migration governance | Tested | Migration files written by the tests; the verification command is a test script. Never run against a real database. |
+| Development environment proposal | Tested | The proposed files are checked as text; none was started with Docker or opened in a dev container. |
+| Code, container, configuration and authentication scans; finding owners, fix tasks and re-review | Tested | Fixture files and the engine with scripted agents. Not yet run against many real projects. |
+| semgrep, trivy, checkov and gitleaks | Simulated | Hand-written reports through an injected runner. No tool was run; command lines and report formats are unverified. |
+| Project classification, automatic knowledge refresh, graph-based scheduling, context packages, requirement impact | Tested | Command-line and unit tests on sample projects. Not yet seen in a real session. |
+| Model drift, API calls, breaking API changes, feature layers | Tested | Fixture projects. Not yet run on a real project. |
+| Design stages by dependencies, content checks, version dependencies, deployment design | Tested | Scripted agents. Not yet run with a real model. |
+| Dashboard cards, VS Code sections, Mermaid drawing, version summaries | Tested | Dashboard server and Node tests of data and safety. The dashboard was also loaded in a real browser (headless Microsoft Edge, 1280 and 420 pixels, light and dark) for a sample project with real engine data: every card was drawn, with no script errors. The VS Code window tests have not run. |
+| Approval roles, separation of duties, policy rules, agent tool limits | Tested | Sample policies; the tool limits through the hook in tests. Not seen with real agents. |
+| Configuration format 2 and migration; workflow templates; extensions | Tested | Unit and command-line tests. No extension was used in a real session. Release 0.2.3 refuses a format 2 file: its schema allows only format 1. |
+| Sharing blockers, approvals and pull requests with the team | Tested | Two developers on a test remote; not two real machines. |
 
 See [limitations.md](limitations.md) for what each capability cannot do.

@@ -17,6 +17,7 @@ import { ARTIFACT_DIR, approvedVersion, artifactFile, readManifest, refsOf } fro
 import { VISUAL_CATEGORY, comparePng, encodePng, percent, visualSettings, visualVerdict } from './visual.mjs';
 import { pruneVisualRuns } from './retention.mjs';
 import { relatedTests } from './graph.mjs';
+import { classifyFailure, flakyEvidence, mayRetry, recordFlaky, retrySettings, runOutcome } from './test-reliability.mjs';
 
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
 
@@ -64,7 +65,8 @@ export const fingerprint = (ctx, graph, unit) => hashOf({ unit: unit.id, command
 /** The newest result for a check with this fingerprint, if it can be relied on. `tree` accepts only results for exactly this content of the whole project. */
 export function validEvidence(state, unit, print, tree = null) {
   if (unit.deterministic === false) return null;
-  const found = Object.values(state.evidence).filter((e) => e.unit === unit.id && e.fingerprint === print && ['PASSED', 'FAILED'].includes(e.status) && (!tree || e.tree === tree));
+  // A flaky result is the newest of its content too, so an older pass of the same content is not reused past it.
+  const found = Object.values(state.evidence).filter((e) => e.unit === unit.id && e.fingerprint === print && ['PASSED', 'FAILED', 'FLAKY'].includes(e.status) && (!tree || e.tree === tree));
   return found.sort((a, b) => b.n - a.n)[0] ?? null;
 }
 
@@ -104,7 +106,7 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
     else if (gone.length) reason = `file removed: ${gone[0]}`;
     else { const hit = [...c.files].find((f) => touched.has(f)); if (hit) reason = hit === u.file ? 'the test changed' : `uses ${hit}`; }
     // The dependency graph can only add a check (tests of verified tasks the change may affect), never drop one.
-    if (!reason) reason = related.find((r) => r.pattern === u.id || (u.file && matchesAny(u.file, r.pattern)))?.reason ?? null;
+    if (!reason) reason = related.find((r) => r.all || r.pattern === u.id || (u.file && matchesAny(u.file, r.pattern)))?.reason ?? null;
     if (!reason) continue;
     const print = fingerprint(ctx, graph, u);
     const prior = validEvidence(state, u, print, whole);
@@ -166,14 +168,35 @@ export function resolveCommand(command) {
   return { file: bin, args };
 }
 
-function stopTree(child) {
+/**
+ * Stop a check with everything it started. On Windows taskkill ends the tree; if taskkill itself cannot start, the error
+ * is handled here (an unhandled one would end the runner) and the check's own process is stopped instead. Elsewhere the
+ * check runs in a process group of its own, which is stopped as a whole. `spawnKill` stands in for spawn in tests.
+ */
+export function stopTree(child, { spawnKill = spawn } = {}) {
   if (!child.pid) return;
-  if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-  else { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } }
+  if (process.platform === 'win32') {
+    const fallback = () => { try { child.kill('SIGKILL'); } catch { /* already gone */ } };
+    try { const k = spawnKill('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); k.on('error', fallback); } catch { fallback(); }
+  } else { try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* already gone */ } } }
+}
+/**
+ * After the check's own process ended, what it left running (a server holding a port, say) is stopped before anything
+ * else runs, so a retry does not meet it. Outside Windows the check's process group is stopped; the group exists only
+ * while one of its processes still lives. On Windows a process ID is reused quickly once its process ended, so nothing is
+ * stopped by number there: the note says that a process was left behind.
+ */
+function stopLeftovers(child) {
+  if (process.platform === 'win32' || !child.pid) return false;
+  try { process.kill(-child.pid, 'SIGKILL'); return true; } catch { return false; }
 }
 
-/** `extra` adds variables for this run only, such as where a visual check writes its screenshots. */
-export async function execute(unit, dir, extra = {}) {
+/**
+ * `extra` adds variables for this run only, such as where a visual check writes its screenshots. `limitMs` replaces the
+ * check's own time limit when the total time for all attempts leaves less (`byBudget` then names that limit in the note),
+ * and `graceMs` bounds the wait for the stopped process to let go of its output. Durations come from the monotonic clock.
+ */
+export async function execute(unit, dir, extra = {}, { limitMs = unit.timeoutSeconds * 1000, deadline = null, graceMs = 5000, byBudget = null, clock = () => performance.now() } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'devpilot-run-'));
   const cmd = resolveCommand(unit.command);
   const cwd = insideRoot(dir, unit.cwd || '.').abs;
@@ -182,18 +205,21 @@ export async function execute(unit, dir, extra = {}) {
   delete env.NODE_TEST_CONTEXT; // set by an outer "node --test"; it would make an inner run report nothing
   for (const k of Object.keys(env)) if (k.startsWith('DEVPILOT_VISUAL_')) delete env[k]; // only what this run sets
   Object.assign(env, extra);
-  const started = Date.now();
+  const started = Date.now(); const t0 = clock();
   const r = await new Promise((resolve) => {
-    let out = ''; let tail = ''; let cut = false; let timedOut = false; let timer = null; let late = null;
+    let out = ''; let tail = ''; let cut = false; let timedOut = false; let timer = null; let late = null; let signal = null;
     const child = spawn(cmd.file, cmd.args, { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], windowsVerbatimArguments: !!cmd.verbatim, detached: process.platform !== 'win32' });
     const add = (b) => { if (out.length < OUTPUT_LIMIT) out += b; else { cut = true; tail = (tail + b).slice(-65_536); } }; // the totals are at the end
     child.stdout.setEncoding('utf8').on('data', add); child.stderr.setEncoding('utf8').on('data', add);
-    const done = (x) => { clearTimeout(timer); clearTimeout(late); child.stdout.destroy(); child.stderr.destroy(); resolve({ ...x, out: cut ? `${out}\n[output cut at ${OUTPUT_LIMIT} characters]\n${tail}` : out, timedOut }); };
+    // Whatever the check started and left behind is stopped as soon as the check is over (see stopLeftovers).
+    const done = (x) => { clearTimeout(timer); clearTimeout(late); child.stdout.destroy(); child.stderr.destroy(); const stopped = stopLeftovers(child); resolve({ ...x, ...(x.left ? { leftStopped: stopped } : {}), out: cut ? `${out}\n[output cut at ${OUTPUT_LIMIT} characters]\n${tail}` : out, timedOut, signal }); };
     // A process that the check leaves behind keeps the output open. The check itself is over, so nobody waits for that process.
     const endsIn = (ms, code) => { clearTimeout(late); late = setTimeout(() => done({ code, left: true }), ms); };
-    timer = setTimeout(() => { timedOut = true; stopTree(child); endsIn(5000, null); }, unit.timeoutSeconds * 1000);
+    // Setting up took time too: with a deadline, the limit is what is left of it once the process runs, less the time to stop it.
+    const lim = deadline === null ? limitMs : Math.min(limitMs, deadline - graceMs - clock());
+    timer = setTimeout(() => { timedOut = true; stopTree(child); endsIn(graceMs, null); }, Math.max(1, lim));
     child.on('error', (e) => { out += `\n${e.message}`; done({ code: null, error: e.message }); });
-    child.on('exit', (code) => { clearTimeout(timer); endsIn(3000, code); });
+    child.on('exit', (code, sig) => { clearTimeout(timer); signal = sig ?? null; endsIn(Math.min(3000, graceMs), code); });
     child.on('close', (code) => done({ code }));
   });
   try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 }); } catch { /* a stray handle: the system cleans its temp folder */ }
@@ -201,13 +227,79 @@ export async function execute(unit, dir, extra = {}) {
   for (const [k, v] of Object.entries(env)) if (SECRET_NAME.test(k) && v && v.length >= 8) r.out = r.out.split(v).join(`[redacted ${k}]`);
   const counts = countTests(r.out);
   let status = r.code === 0 ? 'PASSED' : 'FAILED'; let note = null;
-  if (r.timedOut) { status = 'FAILED'; note = `Stopped after ${unit.timeoutSeconds} seconds`; }
+  if (r.timedOut) { status = 'FAILED'; note = byBudget ? `Stopped after ${Math.round(limitMs / 100) / 10} seconds, at ${byBudget}` : `Stopped after ${unit.timeoutSeconds} seconds`; }
   else if (r.error) { status = 'FAILED'; note = `Could not start: ${r.error}`; }
   else if (status === 'PASSED' && counts && counts.passed + counts.failed === 0) { status = counts.skipped ? 'SKIPPED' : 'NOT_RUN'; note = counts.skipped ? 'Every test was skipped' : 'The command ran no tests'; }
   else if (status === 'PASSED' && counts?.passed === 1 && emptyFile(unit, dir, r.out)) { status = 'NOT_RUN'; note = 'The file contains no tests'; }
   else if (status === 'PASSED' && counts?.failed) { status = 'FAILED'; note = 'The command exited with 0 but reported failed tests'; }
-  if (r.left && !r.timedOut) note = [note, 'It left a process running that still holds its output'].filter(Boolean).join('. ');
-  return { status, exitCode: r.code, counts, note, startedAt: nowIso(started), endedAt: nowIso(), durationMs: Date.now() - started, output: redact(r.out) };
+  if (r.left && !r.timedOut) note = [note, `It left a process running that still holds its output${r.leftStopped ? '; that process was stopped' : process.platform === 'win32' ? '; it may still be running' : ''}`].filter(Boolean).join('. ');
+  // Why it failed, from the time limit, the exit code, a signal and the output. A time limit is the runtime-limit class.
+  const failure = status === 'FAILED' ? classifyFailure({ output: r.out, exitCode: r.code, signal: r.signal, timedOut: r.timedOut, error: r.error, counts }) : null;
+  return { status, exitCode: r.code, counts, note, startedAt: nowIso(started), endedAt: nowIso(), durationMs: Math.round(clock() - t0), output: redact(r.out), timedOut: !!r.timedOut, signal: r.signal ?? null, failure, ...(r.timedOut && byBudget ? { budgetStopped: true } : {}) };
+}
+
+/** Wait `ms`, in steps of at most 250 ms, and stop early with the reason when `cancelled()` gives one. */
+export async function cancellableWait(ms, cancelled = () => null, { sleep = (n) => new Promise((res) => setTimeout(res, n)), clock = () => performance.now() } = {}) {
+  const end = clock() + ms;
+  for (;;) { const why = cancelled(); if (why) return why; const left = end - clock(); if (left <= 0) return null; await sleep(Math.min(250, left)); }
+}
+
+/**
+ * Run a check, and run it again while it fails for a transient reason (the machine, a service, a time limit), up to the
+ * configured number of retries. A defect, and a permanent cause inside a retried class, is never retried. Every attempt is
+ * returned, so none is hidden.
+ *
+ * With `settings.totalMs`, that is the budget for everything: the first attempt, each retry, the waits between them and
+ * stopping a process that ran too long. It is measured on the monotonic clock, from the start of the first attempt. Each
+ * attempt's time limit is cut so that stopping it still fits, a retry starts only when the time left after its wait is at
+ * least what the last attempt took, and the record keeps the elapsed time and says when and why the budget ended the run.
+ * Before every retry, and during its wait, the run checks that it was not cancelled (`cancelled()` gives a reason), that it
+ * still owns the check (`owned()`), and that the files it depends on did not change (`moved()`).
+ */
+export async function executeWithRetries(unit, dir, { settings, moved = () => null, cancelled = () => null, owned = () => true, run = execute, sleep, clock = () => performance.now() } = {}) {
+  const attempts = []; let stop = null; const t0 = clock(); const end = settings.totalMs ? t0 + settings.totalMs : null;
+  const budget = `the total time limit of ${Math.round((settings.totalMs ?? 0) / 1000)} s for all attempts`;
+  const delays = [];
+  for (;;) {
+    const own = unit.timeoutSeconds * 1000; let opts = { clock };
+    if (end !== null) {
+      const left = end - clock();
+      if (left <= 0) { stop = `Not retried: ${budget} is used up`; break; }
+      const graceMs = Math.min(5000, Math.max(200, Math.floor(left * 0.05)));
+      const limitMs = Math.max(1, Math.min(own, left - graceMs));
+      opts = { ...opts, graceMs, limitMs, deadline: end, byBudget: limitMs < own ? budget : null };
+    }
+    const r = await run(unit, dir, {}, opts); attempts.push(r);
+    if (r.status !== 'FAILED') break;
+    // A cause another attempt cannot fix (a missing program, a refused permission, a host name that does not resolve) is
+    // said, so a reader of the evidence and the report sees why a check that retries got one attempt only.
+    if (r.failure?.permanent && settings.retries >= attempts.length && settings.retryOn.includes(r.failure.class)) { stop = `Not retried: ${r.failure.permanent}`; break; }
+    if (!mayRetry(r.failure, attempts.length, settings)) break;
+    if (r.budgetStopped) { stop = `Not retried: ${budget} is used up`; break; }
+    if (moved()) break;
+    const why = cancelled(); if (why) { stop = `Not retried: ${why}`; break; }
+    if (!owned()) { stop = 'Not retried: this run no longer holds the check, another process may run it'; break; }
+    if (end !== null) {
+      const need = settings.delayMs + Math.min(own, Math.max(1000, r.durationMs ?? 0));
+      if (clock() + need > end) { stop = `Not retried: less of ${budget} is left than the wait and the last attempt took`; break; }
+    }
+    if (settings.delayMs) {
+      const w0 = clock(); const why2 = await cancellableWait(settings.delayMs, () => cancelled() || (moved() ? 'project files changed' : null), { ...(sleep ? { sleep } : {}), clock });
+      delays.push(Math.round(clock() - w0));
+      if (why2) { stop = `Not retried: ${why2} during the wait before attempt ${attempts.length + 1}`; break; }
+      if (!owned()) { stop = 'Not retried: this run no longer holds the check, another process may run it'; break; }
+    }
+  }
+  const elapsedMs = Math.round(clock() - t0);
+  const over = end !== null && clock() > end ? Math.round(clock() - end) : 0;
+  const overNote = over ? `It ended ${over} ms after ${budget}: stopping the process took that long` : null;
+  if (attempts.length === 0) return { status: 'FAILED', exitCode: null, counts: null, note: stop, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, elapsedMs, output: '', failure: { class: 'runtime-limit', transient: false, reason: stop } };
+  const last = attempts.at(-1);
+  if (attempts.length === 1) return { ...last, elapsedMs, note: [last.note, stop, overNote].filter(Boolean).join('. ') || null, ...(over ? { overBudgetMs: over } : {}) };
+  const o = runOutcome(attempts);
+  return { ...last, startedAt: attempts[0].startedAt, durationMs: attempts.reduce((n, a) => n + a.durationMs, 0), elapsedMs, note: [last.note, o.note, stop, overNote].filter(Boolean).join('. ') || null, outcome: o.outcome, ...(over ? { overBudgetMs: over } : {}),
+    output: attempts.map((a, i) => `[attempt ${i + 1} of ${attempts.length}: ${a.status.toLowerCase()}${a.failure ? `, ${a.failure.class}` : ''}]\n${a.output}`).join('\n'),
+    attempts: attempts.map((a, i) => ({ n: i + 1, status: a.status, exitCode: a.exitCode, failure: a.failure, durationMs: a.durationMs, ...(i > 0 ? { waitedMs: delays[i - 1] ?? 0 } : {}), note: a.note })) };
 }
 
 /**
@@ -227,7 +319,7 @@ export const evidenceLinks = (e) => ({ acceptance: e.acceptance ?? [], findings:
  * content at once: the second waits for the first result. Returns one row per check.
  */
 export async function runChecks(ctx, { dir, selection, item = null, purpose = 'task', commit = null, force = false }) {
-  const results = []; const queue = [...selection.selected];
+  const results = []; const queue = [...selection.selected]; const reliability = retrySettings(ctx.config);
   const limit = ctx.config.concurrency.testRunners; const me = `${process.pid}-${shortId(3)}`;
   const claim = (s) => ctx.store.transact((d) => {
     const key = `${s.unit.id}@${s.fingerprint.slice(0, 16)}`;
@@ -238,7 +330,8 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
     const active = Object.values(d.runs);
     if (d.runs[key] || active.length >= limit) return { wait: true };
     for (const res of s.unit.resources ?? []) if (active.filter((r) => r.resources.includes(res)).length >= (ctx.config.concurrency.resources[res] ?? 1)) return { wait: true };
-    d.runs[key] = { unit: s.unit.id, item: item?.id ?? null, owner: me, pid: process.pid, at: nowIso(now), resources: s.unit.resources ?? [], timeoutSeconds: s.unit.timeoutSeconds };
+    const hold = s.unit.timeoutSeconds * (1 + reliability.retries) + Math.ceil(reliability.delayMs / 1000) * reliability.retries; // retries hold the claim too
+    d.runs[key] = { unit: s.unit.id, item: item?.id ?? null, owner: me, pid: process.pid, at: nowIso(now), resources: s.unit.resources ?? [], timeoutSeconds: reliability.totalMs ? Math.min(hold, Math.ceil(reliability.totalMs / 1000) + 5) : hold };
     return { key };
   });
   const record = (s, r, key) => ctx.store.transact((d, emit) => {
@@ -250,16 +343,41 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
     fs.writeFileSync(path.join(ctx.root, log), `$ ${s.unit.command.join(' ')}\n${r.output}\n[exit ${r.exitCode}${r.note ? `: ${r.note}` : ''}]\n`);
     d.evidence[id] = {
       id, n, unit: s.unit.id, kind: s.unit.kind, item: item?.id ?? null, cycle: item?.cycle ?? null, purpose, acceptance: (d.items[item?.id]?.acceptance ?? []).map((a) => a.id), findings: relatedFindings(d, item, s.unit), phase: purpose === 'delivery' ? 'delivery suite' : failedBefore ? 'corrected or repeated run' : 'first run', reason: s.reason, command: s.unit.command.join(' '),
-      commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, environment: environmentOf(ctx.config, s.unit), status: r.status, state: r.status === 'CHANGED' ? 'REQUIRES_RETEST' : r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
+      commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, environment: environmentOf(ctx.config, s.unit), status: r.status, state: r.status === 'CHANGED' ? 'REQUIRES_RETEST' : r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, ...(r.elapsedMs != null ? { elapsedMs: r.elapsedMs } : {}), ...(r.overBudgetMs ? { overBudgetMs: r.overBudgetMs } : {}), log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
       ...(r.visual ? { visual: r.visual } : {}),
+      // A run that DevPilot's own total time budget cut short keeps its result and says so: it is no evidence about the check.
+      ...(r.budgetStopped && r.status === 'FAILED' ? { budgetStopped: true } : {}),
+      result: ['PASSED', 'FAILED'].includes(r.status) ? r.status : null, outcome: r.outcome ?? (r.status === 'CHANGED' ? 'changed' : String(r.status).toLowerCase()), failure: r.status === 'FAILED' ? (r.failure && r.budgetStopped ? { ...r.failure, budgetStopped: true } : r.failure) ?? (r.visual?.commandOk && r.visual.results?.some((x) => !x.error && x.verdict && x.verdict !== 'pass') ? { class: 'application-defect', transient: false, reason: 'the screens differ from the approved design' } : classifyFailure({ output: r.output, exitCode: r.exitCode, counts: r.counts })) : null,
+      ...(r.attempts ? { attempts: r.attempts.slice(0, 6) } : {}),
     };
+    // Different results on exactly this content in separate runs: the check is flaky, and this result does not count as passing.
+    // Checks declared non-deterministic and visual checks are left out: their results are expected to vary, or are compared by pixels.
+    // A run cut short by the total time budget is left out too, and flakyThreshold 0 turns the detection off.
+    if (d.evidence[id].result && !d.evidence[id].budgetStopped && s.unit.deterministic !== false && !s.visual && reliability.flakyThreshold > 0) {
+      const found = flakyEvidence(d.evidence, s.unit.id, s.fingerprint, reliability.flakyThreshold);
+      if (found.flaky) {
+        const f = recordFlaky(d, { unit: s.unit.id, fingerprint: s.fingerprint, found, now: ctx.now() });
+        Object.assign(d.evidence[id], { status: 'FLAKY', state: 'FLAKY', failure: { class: 'flaky', transient: false, reason: `${found.changes} change(s) of result on the same content: ${found.passed} run(s) passed, ${found.failed} failed`, previous: d.evidence[id].failure }, note: [`Flaky: ${found.passed} run(s) passed and ${found.failed} failed on the same content (${found.runs.slice(-4).map((x) => `${x.id} ${x.result.toLowerCase()}`).join(', ')}). It does not count as passing`, r.note].filter(Boolean).join('. ') });
+        emit('test.flaky', { item: item?.id, summary: `${s.unit.id} is flaky: ${f.passed} run(s) passed and ${f.failed} failed on the same content` });
+      }
+    }
     for (const e of Object.values(d.evidence)) if (e.unit === s.unit.id && e.n < n && e.validity === 'valid' && e.fingerprint !== s.fingerprint) Object.assign(e, { validity: 'superseded by newer content', state: 'INVALIDATED' });
     delete d.runs[key];
-    emit('test.finished', { item: item?.id, summary: `${s.unit.id}: ${r.status.toLowerCase()}${r.counts ? ` (${r.counts.passed} passed, ${r.counts.failed} failed)` : ''}` });
+    emit('test.finished', { item: item?.id, summary: `${s.unit.id}: ${d.evidence[id].status.toLowerCase()}${r.outcome === 'passed-on-retry' ? ' on a retry' : ''}${r.counts ? ` (${r.counts.passed} passed, ${r.counts.failed} failed)` : ''}` });
     return d.evidence[id];
   });
   // A result belongs to the content it was worked out for. When files changed since then, it says nothing.
   const moved = (unit) => { const files = selection.graph?.moved(unit) ?? []; return files.length ? { status: 'CHANGED', exitCode: null, counts: null, note: `Project files changed while it was running: ${files.slice(0, 3).join(', ')}`, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, output: '' } : null; };
+  // Before a retry: was the work paused, stopped or turned off since these checks started, and does this run still hold the claim?
+  const at0 = ctx.store.read(); const run0 = at0.meta.run?.state ?? 'running'; const active0 = at0.meta.activation?.status !== 'INACTIVE';
+  const cancelled = () => {
+    const d = ctx.store.read(); const st = d.meta.run?.state ?? 'running';
+    if (active0 && d.meta.activation?.status === 'INACTIVE') return 'DevPilot was turned off for this project';
+    if (st !== run0 && st !== 'running') return `the work was ${st}`;
+    if (item && !d.items[item.id]) return `task ${item.id} no longer exists`;
+    return null;
+  };
+  const owned = (key) => ctx.store.transact((d) => { const r = d.runs[key]; if (!r || r.owner !== me) return false; r.at = nowIso(ctx.now()); return true; });
   const worker = async () => {
     for (;;) {
       const s = queue.shift(); if (!s) return;
@@ -267,9 +385,9 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
         const c = claim(s);
         if (c.prior) { results.push({ unit: s.unit.id, status: 'VALID_REUSED', evidence: c.prior.id, reason: s.reason, why: `Nothing this check depends on has changed since ${c.prior.id}` }); break; }
         if (c.wait) { await new Promise((r) => setTimeout(r, 150)); continue; }
-        let r; try { r = moved(s.unit) ?? (s.visual ? await runVisual(ctx, s, dir, { item, purpose }) : await execute(s.unit, dir)); const now = r.status === 'CHANGED' ? null : moved(s.unit); if (now) r = { ...r, status: 'CHANGED', note: now.note }; } catch (e) { r = { status: 'FAILED', exitCode: null, counts: null, note: e.message, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, output: redact(e.message) }; }
+        let r; try { r = moved(s.unit) ?? (s.visual ? await runVisual(ctx, s, dir, { item, purpose }) : await executeWithRetries(s.unit, dir, { settings: reliability, moved: () => moved(s.unit), cancelled, owned: () => owned(c.key) })); const now = r.status === 'CHANGED' ? null : moved(s.unit); if (now) r = { ...r, status: 'CHANGED', note: now.note }; } catch (e) { r = { status: 'FAILED', exitCode: null, counts: null, note: e.message, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, output: redact(e.message), failure: classifyFailure({ error: e.message }) }; }
         const ev = record(s, r, c.key);
-        results.push({ unit: s.unit.id, status: ev.status, evidence: ev.id, reason: s.reason, durationMs: ev.durationMs, note: ev.note });
+        results.push({ unit: s.unit.id, status: ev.status, evidence: ev.id, reason: s.reason, durationMs: ev.durationMs, note: ev.note, ...(ev.failure ? { failure: ev.failure.class } : {}), ...(ev.outcome === 'passed-on-retry' ? { outcome: ev.outcome } : {}) });
         break;
       }
     }

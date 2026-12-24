@@ -68,6 +68,9 @@ const scenarios = {
       assert.equal(api.nodes('devpilot.overview').find((n) => n.id === 'progress').label, `${real.progress.verified} of ${real.progress.total} tasks verified`);
       const flat = (ns) => ns.flatMap((n) => [n, ...flat(n.children ?? [])]);
       assert.ok(flat(api.nodes('devpilot.attention')).some((n) => n.id === `approval/${real.approvals[0].id}`));
+      // The scope approval is one that only a typed answer gives, and the Approvals view says so.
+      const typed = flat(api.nodes('devpilot.approvals')).find((n) => n.id === `approvals/${real.approvals[0].id}`); assert.match(typed.description, /typed answer only/);
+      await until(() => flat(api.nodes('devpilot.security')).some((n) => n.id === 'security/counts'), 'the security section', 20_000);
     });
     await check('approving only copies text: the clipboard gets "approve <id>", no program runs and nothing is approved', async () => {
       const saved = await vscode.env.clipboard.readText();
@@ -123,8 +126,8 @@ const scenarios = {
       await until(() => api.status().state === 'connected' && api.overview()?.design?.enabled, 'connected to a project that designs first', 45_000);
       conn = api.connection(cfg.designProject); assert.ok(conn);
       const nodes = await until(() => { const n = api.nodes('devpilot.design'); return n.some((x) => x.id === 'design/ui') ? n : null; }, 'the design tree', 20_000);
-      assert.deepEqual(nodes.map((n) => n.id).filter((id) => id !== 'design/coverage'), ['design/requirements', 'design/ui', 'design/system', 'design/architecture', 'design/data', 'design/api']);
-      for (const n of nodes.filter((x) => x.id !== 'design/coverage')) assert.equal(n.description, 'v1 · draft', n.id);
+      assert.deepEqual(nodes.map((n) => n.id).filter((id) => id !== 'design/coverage'), ['design/requirements', 'design/ui', 'design/system', 'design/architecture', 'design/data', 'design/api', 'design/deployment']);
+      for (const n of nodes.filter((x) => !['design/coverage', 'design/deployment'].includes(x.id))) assert.equal(n.description, 'v1 · draft', n.id);
       const s1 = flat(nodes).find((n) => n.id === 'design/screen/S-1'); assert.equal(s1.label, 'S-1 My requests'); assert.deepEqual(s1.command.args, ['ui-design', 1, 'prototype/index.html', 'S-1']);
       assert.ok(flat(nodes).some((n) => n.id === 'design/endpoint/API-1' && n.label === 'API-1 GET /leave'));
     });

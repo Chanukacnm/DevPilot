@@ -1,0 +1,14 @@
+# Insecure on purpose: each line after an "expect-next" marker must be reported with that rule.
+# expect-next: container-latest-tag
+FROM node:latest AS build
+# expect-next: container-secret-variable
+ARG NPM_TOKEN
+RUN npm ci
+# expect-next: container-latest-tag
+FROM nginx
+# expect-next: container-add-url
+ADD https://example.com/tool.tar.gz /opt/
+# expect-next: container-secret-variable
+ENV API_TOKEN=notarealvaluejustletters
+# expect-next: container-root-user
+USER root

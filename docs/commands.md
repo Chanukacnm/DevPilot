@@ -61,9 +61,19 @@ devpilot blockers               open blockers with risks, who has to act, and ST
 devpilot blocker analyse B-2 --risk "..." --owner user --recommended "..."   record an analysis; it changes nothing else
 devpilot decisions              questions with what each option leads to, risks, who may decide and the state of each task
 devpilot decision add --question "..." --option A --option B --consequence "..." --consequence "..." --recommended A --risk "..." --authority "external:finance team"
-devpilot config set <key> <value>
+devpilot config set <key> <value>   design.lifecycle after planning began takes effect only for a new plan (devpilot plan again)
+devpilot config migrate [--write]   move the settings file to the current format; a dry run without --write
+devpilot template [list|check|show <name>|apply <name>]   workflow templates (in development, see policies)
+devpilot extension [list|enable|disable|remove|run] <id>  local extensions (in development, see extensions)
 devpilot plan apply plan.json   use a plan you wrote yourself
+devpilot migrations check       changed migrations, what each needs, and whether delivery is held (in development, see migrations.md)
+devpilot env [--write]          propose a local development environment; --write creates only missing files (in development, see dev-environment.md)
+devpilot security scan [--only kinds | --all]   dependencies, licences, secrets and the scans the policy requires; --all runs every scan (see security-scanning.md)
+devpilot contract [part] [--against file]       the code against the approved contracts; exit 1 drift, 3 not checked (see contracts.md)
+devpilot impact FR-1 [FR-2 ...]  what a requirement change reaches; a word that is not a requirement is named, and nothing is assessed
 ```
+
+A flag that needs a value (`--only`, `--against`, `--base`), given without one, and a word a command does not take (`devpilot env extra`), print the command's syntax and exit 2.
 
 Add `--json` for output that programs can read. How each figure is counted is in [progress](progress.md).
 

@@ -21,14 +21,16 @@ import { detectProject } from './detect.mjs';
 import { ARTIFACT_DIR, approvedVersion, currentVersion, readManifest } from './artifacts.mjs';
 import { ImpactGraph } from './impact.mjs';
 import { listUnits, projectFiles } from './testing.mjs';
+import { authCandidates, authLibraries, authMarkers, classifyProject, codeFilesOf, deploymentDetails, deploymentKind, manifestsOf, projectDependencies, standardsConfigFiles, standardsOf } from './classify.mjs';
 
 export const KNOWLEDGE_DIR = '.devpilot/knowledge';
-export const FACT_KINDS = ['structure', 'stack', 'conventions', 'architecture', 'modules', 'components', 'models', 'schemas', 'contracts', 'tests', 'builds', 'decisions'];
+export const FACT_KINDS = ['structure', 'stack', 'conventions', 'architecture', 'modules', 'components', 'models', 'schemas', 'contracts', 'tests', 'builds', 'decisions', 'project', 'auth', 'logic', 'libraries', 'deployment', 'debt', 'standards'];
 // History: at most KEEP earlier versions, and fewer when together they would pass HISTORY_BYTES. The newest always stays.
 const KEEP = 10; const HISTORY_BYTES = 16 * 1024 * 1024; const CLOSURE_LIMIT = 2000; const LIST_LIMIT = 400; const TEXT_LIMIT = 2 * 1024 * 1024;
 const MANIFEST = `${ARTIFACT_DIR}/manifest.json`; const CONFIG = '.devpilot/config.json'; const OUTSIDE = 'outside';
 // A test fact's closure is stored once: as its evidence after these two entries (see pack and unpack).
 const CLOSURE_REF = '<evidence>'; const TEST_EVIDENCE = ['<listing>', CONFIG];
+const DEFERRED = 'DEFERRED';
 
 // Folders that hold modules rather than being one: src/orders is a module, src alone says little.
 const CONTAINERS = new Set(['src', 'lib', 'libs', 'app', 'apps', 'packages', 'services', 'modules', 'pkg', 'internal', 'cmd']);
@@ -78,9 +80,10 @@ const SETTLED_MS = 2000;
  * has both is not hashed again. A stamp is recorded only for a file that had not changed for a while when it was hashed,
  * so a write within the same moment as the recording cannot keep its old stamp.
  */
-function environment(ctx, state, known = new Map()) {
-  const root = ctx.root; let files = null; let byDir = null; const memo = new Map(); const stamps = new Map(); const texts = new Map();
-  const list = () => (files ??= projectFiles(ctx.git, ctx.config.workspace?.link ?? []).sort());
+function environment(ctx, state, known = new Map(), { deadline = null, clock = Date.now } = {}) {
+  const root = ctx.root; let files = null; let byDir = null; const memo = new Map(); const stamps = new Map(); const texts = new Map(); let newStamps = 0;
+  // Listing the project's files grows with the project, so the time is looked at before it is done.
+  const list = () => { if (!files) { check(); files = projectFiles(ctx.git, ctx.config.workspace?.link ?? []).sort(); } return files; };
   const under = (dir) => { if (!byDir) { byDir = new Map(); for (const f of list()) { let d = path.posix.dirname(f); while (d !== '.') { if (!byDir.has(d)) byDir.set(d, []); byDir.get(d).push(f); d = path.posix.dirname(d); } } } return byDir.get(dir) ?? []; };
   const shape = () => { const l = list(); return { manifests: l.filter((f) => STACK_FILE.test(f)), extensions: uniq(l.map((f) => path.posix.extname(f).toLowerCase())).sort(), python: l.filter((f) => f.endsWith('.py')).length > 2, migrations: l.some((f) => /(^|\/)(migrations?|db\/migrate)\//i.test(f)) }; };
   // Where a project path really is ({ abs, st }), or null when it leads outside. A path without links on the way is checked
@@ -107,7 +110,7 @@ function environment(ctx, state, known = new Map()) {
     const at = locate(rel); if (!at) { if (!memo.has(rel)) memo.set(rel, OUTSIDE); return null; }
     const { abs, st } = at; let buf = null;
     if (st?.isFile()) { try { buf = fs.readFileSync(abs); } catch { /* gone or unreadable: missing */ } }
-    if (!memo.has(rel)) { memo.set(rel, buf ? sha256(buf) : 'missing'); if (buf && Date.now() - st.mtimeMs > SETTLED_MS) stamps.set(rel, stampOf(st)); }
+    if (!memo.has(rel)) { memo.set(rel, buf ? sha256(buf) : 'missing'); if (buf && Date.now() - st.mtimeMs > SETTLED_MS) { stamps.set(rel, stampOf(st)); newStamps++; } }
     return buf;
   };
   const hash = (p) => {
@@ -117,8 +120,9 @@ function environment(ctx, state, known = new Map()) {
     else if (p === '<shape>') h = hashOf(shape());
     else if (p.startsWith('state:')) { const [c, ...id] = p.slice(6).split('/'); h = hashOf(state?.[c]?.[id.join('/')] ?? null); }
     else {
-      const k = known.get(p); const st = k?.stamp ? locate(p)?.st : null;
-      if (st?.isFile() && stampOf(st) === k.stamp) { memo.set(p, k.sha256); stamps.set(p, k.stamp); return k.sha256; }
+      // A path can have two records: the hash its facts were derived from, and the hash it was last seen with (see SEEN).
+      const ks = known.get(p); const st = ks ? locate(p)?.st : null; const k = st?.isFile() ? ks.find((x) => x.stamp === stampOf(st)) : null;
+      if (k) { memo.set(p, k.sha256); stamps.set(p, k.stamp); return k.sha256; }
       load(p); return memo.get(p);
     }
     memo.set(p, h); return h;
@@ -134,7 +138,11 @@ function environment(ctx, state, known = new Map()) {
   const stampFor = (p, sha) => (memo.get(p) === sha ? stamps.get(p) ?? null : null);
   /** One shared { path, sha256 } for each path, as every fact that names it records it. */
   const entries = new Map(); const entry = (p) => { let e = entries.get(p); if (!e) { e = { path: p, sha256: hash(p) }; entries.set(p, e); } return e; };
-  return { root, ctx, state, get files() { return list(); }, under, hash, read, json, changed, stampFor, entry, manifest: readManifest(root) };
+  /** Time is up for this refresh: what is left waits for the next one. The first unit of work of a refresh may always finish. */
+  let lenient = false; function check() { if (!lenient && deadline !== null && clock() > deadline) throw Object.assign(new Error('out of time'), { code: DEFERRED }); }
+  /** Files hashed with their size and time recorded: what a later check need not read again. */
+  const observed = () => [...stamps].filter(([p]) => !p.startsWith('<') && !p.startsWith('state:')).map(([p, stamp]) => ({ path: p, sha256: memo.get(p), stamp }));
+  return { root, ctx, state, get files() { return list(); }, under, hash, read, json, changed, stampFor, entry, check, allowOverrun: (v) => { lenient = v; }, newStamps: () => newStamps, observed, manifest: readManifest(root) };
 }
 
 const art = (id, v, rel) => `${ARTIFACT_DIR}/${id}/v${v}/${rel}`;
@@ -236,6 +244,7 @@ const EXTRACTORS = [
     const out = [fact('tests', 'configuration', { discover: config.tests.discover.map((d) => d.pattern), units: config.tests.units.map((u) => u.id), mappings: config.tests.mappings.length }, [CONFIG])];
     for (const u of units.slice(0, 2000)) {
       const prev = kept.get(`tests:${u.id}`); if (prev) { out.push(prev); continue; }
+      env.check();
       if (!graph) { for (const f of env.files) env.hash(f); graph = new ImpactGraph(env.root, env.files, config.tests); }
       const whole = !u.file && (u.inputs ?? ['**']).includes('**');
       const c = whole ? { files: new Set(), uncertain: 'it runs on the whole project' } : graph.closure(u); const files = [...c.files].sort();
@@ -247,7 +256,91 @@ const EXTRACTORS = [
   { name: 'decisions', key: (env) => hashOf(Object.keys(env.state?.decisions ?? {}).sort()), run(env) {
     return Object.values(env.state?.decisions ?? {}).slice(0, LIST_LIMIT).map((q) => fact('decisions', q.id, { question: clip(q.question, 300), status: q.status, answer: q.answer ? clip(q.answer, 300) : null, source: 'decision register' }, [`state:decisions/${q.id}`]));
   } },
+  // Greenfield or existing, the kinds of project and what was found for data, sign-in and CI. Every file it read is evidence.
+  { name: 'project', key: (env) => hashOf([env.hash('<listing>'), manifestsOf(env.files).map((f) => env.hash(f))]), run(env) {
+    const c = classifyProject(env.files, env.read); const { read: _read, ...value } = c;
+    return [fact('project', 'classification', value, ['<listing>', ...c.read])];
+  } },
+  // Libraries that sign people in or check tokens, and code files whose names point at authentication and that enforce it.
+  // The summary names every manifest and candidate file, so a new marker in any of them makes it stale.
+  { name: 'auth', key: (env) => hashOf([manifestsOf(env.files).map((f) => env.hash(f)), authCandidates(env.files)]), run(env) {
+    const { deps, manifests } = projectDependencies(env.files, env.read); const out = []; const libs = authLibraries(deps); const found = [];
+    for (const a of libs) out.push(fact('auth', a.name, { kind: 'library', mechanism: a.name, evidence: a.evidence }, a.files));
+    const candidates = authCandidates(env.files);
+    for (const f of candidates) { env.check(); const markers = authMarkers(env.read(f)); if (markers) { found.push(f); out.push(fact('auth', f, { kind: 'middleware', file: f, markers }, [f])); } }
+    out.push(fact('auth', 'project', { mechanisms: libs.map((a) => a.name), middleware: found.slice(0, 50), scanned: candidates.length }, [...manifests, ...candidates]));
+    return out;
+  } },
+  // Folders that hold business logic by their name (domain, services, use cases, rules, policies, workflows).
+  { name: 'logic', key: (env) => hashOf(namedDirs(env.files, LOGIC_DIR).map(([d]) => d)), run(env) {
+    const modules = moduleFolders(env.files);
+    return namedDirs(env.files, LOGIC_DIR).slice(0, LIST_LIMIT).map(([d, n]) => fact('logic', d, { path: d, kind: path.posix.basename(d).toLowerCase().replace(/[-_]/g, ''), files: n, module: moduleOf(`${d}/x`, modules) }, [`<listing:${d}>`]));
+  } },
+  // Shared libraries: packages or projects that other parts of the project use, and folders named as shared code.
+  { name: 'libraries', key: (env) => hashOf([namedDirs(env.files, SHARED_DIR).map(([d]) => d), env.files.filter((f) => /(^|\/)package\.json$|\.csproj$/.test(f)).slice(0, 200).map((f) => [f, env.hash(f)])]), run(env) {
+    const out = []; const pkgFiles = env.files.filter((f) => /(^|\/)package\.json$/.test(f)).slice(0, 200); const names = new Map(); const needs = new Map();
+    for (const f of pkgFiles) { const p = env.json(f); const d = path.posix.dirname(f); if (typeof p?.name === 'string') names.set(p.name, d); needs.set(d, Object.keys({ ...p?.dependencies, ...p?.devDependencies, ...p?.peerDependencies })); }
+    const usedBy = new Map(); for (const [d, list] of needs) for (const n of list) if (names.has(n) && names.get(n) !== d) usedBy.set(names.get(n), uniq([...(usedBy.get(names.get(n)) ?? []), d]));
+    for (const [d, by] of usedBy) out.push(fact('libraries', d, { path: d, kind: 'package', name: [...names].find(([, x]) => x === d)?.[0] ?? null, usedBy: by.sort() }, pkgFiles));
+    const projects = env.files.filter((f) => f.endsWith('.csproj')).slice(0, 200); const refs = new Map();
+    for (const f of projects) for (const m of (env.read(f) ?? '').matchAll(/<ProjectReference[ \t]+Include[ \t]*=[ \t]*"([^"]+)"/gi)) { const to = path.posix.dirname(path.posix.normalize(path.posix.join(path.posix.dirname(f), m[1].replace(/\\/g, '/')))); refs.set(to, uniq([...(refs.get(to) ?? []), path.posix.dirname(f)])); }
+    for (const [d, by] of refs) if (!usedBy.has(d)) out.push(fact('libraries', d, { path: d, kind: 'project', name: null, usedBy: by.sort() }, projects));
+    for (const [d, n] of namedDirs(env.files, SHARED_DIR).slice(0, 100)) if (!usedBy.has(d) && !refs.has(d)) out.push(fact('libraries', d, { path: d, kind: 'folder', name: null, usedBy: [], files: n, reason: `the folder is named ${path.posix.basename(d)}` }, [`<listing:${d}>`]));
+    return out;
+  } },
+  // Containers, compose files, infrastructure as code, Kubernetes, hosting settings and CI pipelines, with what each states.
+  { name: 'deployment', key: (env) => hashOf(env.files.filter((f) => deploymentKind(f))), run(env) {
+    return env.files.filter((f) => deploymentKind(f)).slice(0, LIST_LIMIT).map((f) => { const k = deploymentKind(f); return fact('deployment', f, { file: f, kind: k.kind, tool: k.tool, ...deploymentDetails(f, env.read(f)) }, [f]); });
+  } },
+  // Linters, formatters, type checkers and commit hooks that are configured. A tool is listed only with a file that shows it.
+  { name: 'standards', key: (env) => hashOf([standardsConfigFiles(env.files), manifestsOf(env.files).map((f) => env.hash(f))]), run(env) {
+    const { deps, manifests } = projectDependencies(env.files, env.read); const list = standardsOf(env.files, env.read, deps);
+    const filesOf = (s) => uniq([...s.config.map((c) => c.split(' [')[0]), ...[...s.dependencies, ...Object.keys(s.scripts)].map((x) => x.split(/ depends on |#/)[0])]).filter((f) => env.files.includes(f));
+    return [...list.map((s) => fact('standards', s.tool, s, filesOf(s))), fact('standards', 'project', { tools: list.map((s) => s.tool) }, [...manifests, ...standardsConfigFiles(env.files).slice(0, LIST_LIMIT)])];
+  } },
+  // Technical debt as the project states it: counts of marker comments and deprecation notes per module, and the results in
+  // reports that tools wrote (SARIF, ESLint JSON). Nothing is estimated. A module whose files are unchanged is not read again.
+  { name: 'debt', key: (env) => hashOf([codeFilesOf(env.files).length, moduleFolders(env.files), env.files.filter((f) => DEBT_REPORT.test(f))]), run(env, kept) {
+    const modules = moduleFolders(env.files); const code = codeFilesOf(env.files); const scan = code.slice(0, DEBT_FILES); const by = new Map(); const out = [];
+    for (const f of scan) { const m = moduleOf(f, modules); if (!by.has(m)) by.set(m, []); by.get(m).push(f); }
+    const left = code.length - scan.length;
+    for (const [m, files] of [...by].sort()) {
+      const prev = kept.get(`debt:${m}`); if (prev && !left) { out.push(prev); continue; }
+      env.check(); const markers = {}; const top = []; let deprecated = 0;
+      for (const f of files) { const t = env.read(f); if (t === null || t.length > DEBT_READ_LIMIT) continue; const c = debtMarks(t); for (const [k, n] of Object.entries(c.markers)) markers[k] = (markers[k] ?? 0) + n; deprecated += c.deprecated; const n = c.total + c.deprecated; if (n) top.push({ file: f, count: n }); }
+      out.push(fact('debt', m, { module: m, markers, deprecated, files: files.length, withMarkers: top.length, top: top.sort((a, b) => b.count - a.count || (a.file < b.file ? -1 : 1)).slice(0, 10), ...(left ? { partial: `${left} code files beyond the first ${DEBT_FILES} were not read` } : {}) }, [m === '.' ? '<listing>' : `<listing:${m}>`, ...files]));
+    }
+    for (const f of env.files.filter((x) => DEBT_REPORT.test(x)).slice(0, 50)) out.push(fact('debt', `report:${f}`, { file: f, ...debtReport(f, env.read(f)) }, [f]));
+    return out;
+  } },
 ];
+const LOGIC_DIR = /^(?:domain|domains|services?|usecases?|use-cases|use_cases|business|logic|rules|policies|workflows?|interactors?)$/i;
+const SHARED_DIR = /^(?:shared|common|commons|lib|libs|utils?|helpers|kernel)$/i;
+const SKIP_DIR = /(^|\/)(?:node_modules|vendor|dist|build|out|target|coverage|\.venv|venv|__pycache__|\.devpilot)(\/|$)/;
+/** Folders whose own name matches, with how many files lie below them. Only folders that hold code. */
+function namedDirs(files, re) {
+  const out = new Map(); for (const f of codeFilesOf(files)) { let d = path.posix.dirname(f); while (d !== '.') { if (re.test(path.posix.basename(d)) && !SKIP_DIR.test(d)) out.set(d, (out.get(d) ?? 0) + 1); d = path.posix.dirname(d); } }
+  return [...out].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+}
+const DEBT_FILES = 3000; const DEBT_READ_LIMIT = 512 * 1024;
+// The marker words are put together here, so that this file does not carry them itself.
+const MARK_WORDS = [['TO', 'DO'], ['FIX', 'ME'], ['HA', 'CK'], ['X', 'XX']].map((p) => p.join(''));
+// A marker counts only in a comment: after //, #, /*, * or <!-- on the same line. Each line is matched on its own.
+const DEBT_LINE = new RegExp(`(?:\\/\\/|#|\\/\\*|^[ \\t]*\\*|<!--|--)[ \\t]*(?:@|\\\\)?(${MARK_WORDS.join('|')})\\b`);
+const DEPRECATED = /@deprecated\b|@Deprecated\b|\[Obsolete\b|#\[deprecated\b/;
+const DEBT_REPORT = /\.sarif(?:\.json)?$|(^|\/)eslint[\w.-]*(?:report|results?)[\w.-]*\.json$/i;
+export function debtMarks(text) {
+  const markers = {}; let total = 0; let deprecated = 0;
+  for (const line of String(text).split(/\r?\n/)) { const m = DEBT_LINE.exec(line); if (m) { markers[m[1]] = (markers[m[1]] ?? 0) + 1; total++; } if (DEPRECATED.test(line)) deprecated++; }
+  return { markers, total, deprecated };
+}
+/** The counts a tool report states. A report that cannot be read is listed as such, with no counts. */
+export function debtReport(file, text) {
+  let j; try { j = JSON.parse(String(text ?? '').replace(/^\uFEFF/, '')); } catch { return { tool: null, readable: false }; }
+  if (Array.isArray(j?.runs)) { const levels = {}; let n = 0; for (const r of j.runs) for (const x of Array.isArray(r?.results) ? r.results : []) { n++; const l = x?.level ?? 'warning'; levels[l] = (levels[l] ?? 0) + 1; } return { tool: uniq(j.runs.map((r) => r?.tool?.driver?.name).filter((x) => typeof x === 'string')).join(', ') || 'SARIF', format: 'sarif', readable: true, results: n, byLevel: levels }; }
+  if (Array.isArray(j) && j.every((x) => x && typeof x === 'object' && 'errorCount' in x)) { const e = j.reduce((a, x) => a + (Number(x.errorCount) || 0), 0); const w = j.reduce((a, x) => a + (Number(x.warningCount) || 0), 0); return { tool: 'ESLint', format: 'eslint-json', readable: true, results: e + w, byLevel: { error: e, warning: w } }; }
+  return { tool: null, readable: false };
+}
 
 const dir = (root) => path.join(root, KNOWLEDGE_DIR);
 
@@ -293,11 +386,34 @@ function loadModel(root) {
     if (value?.closure === CLOSURE_REF) value = { ...value, closure: evidence.slice(TEST_EVIDENCE.length).map((e) => e.path) };
     facts[id] = { ...f, value, evidence };
   }
-  const known = new Map(m.evidence.filter((e) => e.stamp).map((e) => [e.path, e]));
-  return { model: { ...m, evidence: table, facts }, known, damaged: null };
+  const known = new Map(); const add = (p, e) => { if (!known.has(p)) known.set(p, []); known.get(p).push({ sha256: e.sha256, stamp: e.stamp }); };
+  for (const e of m.evidence) if (e.stamp) add(e.path, e);
+  const seen = loadSeen(root); for (const [p, e] of Object.entries(seen)) add(p, e);
+  return { model: { ...m, evidence: table, facts }, known, stamped: new Set(m.evidence.filter((e) => e.stamp).map((e) => `${e.path}\0${e.stamp}`)), seen, damaged: null };
+}
+
+// What the last check saw of files whose content changed since their facts were derived: their new hash, with their size
+// and time. The facts stay stale (their recorded hash is unchanged), but the next check need not read those files again,
+// so a refresh that ran out of time after checking starts further along the next time. Kept apart from the model, which
+// records only what facts were derived from.
+const SEEN = 'seen.json'; const SEEN_LIMIT = 50_000;
+const SHA = /^[0-9a-f]{64}$/;
+function loadSeen(root) {
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(dir(root), SEEN), 'utf8'));
+    if (j?.schema !== 1 || !j.entries || typeof j.entries !== 'object' || Array.isArray(j.entries)) return {};
+    return Object.fromEntries(Object.entries(j.entries).filter(([, e]) => SHA.test(e?.sha256 ?? '') && typeof e.stamp === 'string').slice(0, SEEN_LIMIT));
+  } catch { return {}; }
+}
+/** Keep what this refresh saw of evidence paths whose hash differs from the recorded one. Written only when it changed. */
+function saveSeen(base, env, stored, before) {
+  const recorded = new Map(stored.evidence.map((e) => [e.path, e.sha256]));
+  const entries = Object.fromEntries(env.observed().filter((o) => recorded.has(o.path) && recorded.get(o.path) !== o.sha256 && SHA.test(o.sha256 ?? '')).slice(0, SEEN_LIMIT).map((o) => [o.path, { sha256: o.sha256, stamp: o.stamp }]));
+  if (hashOf(entries) === hashOf(before ?? {})) return;
+  try { writeFileAtomic(path.join(base, SEEN), `${JSON.stringify({ schema: 1, entries })}\n`); } catch { /* the next check reads those files again */ }
 }
 /** The entries of the evidence list that no longer hold. */
-const changedEntries = (env, table) => new Set(table.filter((e) => env.changed(e)));
+const changedEntries = (env, table) => new Set(table.filter((e, i) => { if (i && i % 256 === 0) env.check(); return env.changed(e); }));
 const changedOf = (f, bad) => f.evidence.filter((e) => bad.has(e)).map((e) => e.path);
 
 /**
@@ -310,7 +426,7 @@ export function readKnowledge(ctx, { state = ctx.state } = {}) {
   const env = environment(ctx, state, known); const bad = changedEntries(env, model.evidence);
   const facts = Object.values(model.facts).map((f) => { const changed = changedOf(f, bad); return changed.length ? { ...f, status: 'stale', changed } : { ...f, status: 'current' }; });
   const outdated = EXTRACTORS.filter((x) => { try { return model.extractors[x.name]?.key !== x.key(env); } catch { return true; } }).map((x) => x.name);
-  return { version: model.version, builtAt: model.builtAt, facts, stale: facts.filter((f) => f.status === 'stale').map((f) => f.id), outdated, missing: false, damaged: null };
+  return { version: model.version, builtAt: model.builtAt, facts, stale: facts.filter((f) => f.status === 'stale').map((f) => f.id), outdated, missing: false, damaged: null, auto: lastAutoRefresh(ctx.root) };
 }
 
 /** Stored values are redacted like everything else DevPilot writes. A closure is a list of project paths, as the evidence is. */
@@ -329,23 +445,38 @@ function pruneHistory(base, names) {
  * Bring the knowledge up to date. Facts whose evidence is unchanged are kept; an extractor runs again only when one of its
  * facts is stale or its inputs changed. A changed result is stored as a new version. Returns what was done.
  */
-export function refreshKnowledge(ctx, { state = ctx.state } = {}) {
+export function refreshKnowledge(ctx, { state = ctx.state, budgetMs = null, clock = Date.now, wait = true } = {}) {
   const base = dir(ctx.root); fs.mkdirSync(base, { recursive: true });
   return withLock(path.join(base, 'refresh.lock'), () => {
+    // With a budget, what is left when the time is up is kept exactly as it was (stale facts stay stale) for the next refresh.
+    const deadline = budgetMs === null ? null : clock() + budgetMs; const over = () => deadline !== null && clock() > deadline;
     // A damaged model is not used, and its history is kept: the numbering goes on after the highest version recorded.
     let names = []; try { names = fs.readdirSync(path.join(base, 'history')).filter((x) => /^v\d+\.json$/.test(x)); } catch { /* none yet */ }
-    const { model: old, known, damaged } = loadModel(ctx.root); const prev = old ?? { schema: 1, version: Math.max(0, ...names.map((n) => Number(n.slice(1, -5)))), builtAt: null, extractors: {}, evidence: [], facts: {} };
-    const env = environment(ctx, state, known); const at = nowIso(ctx.now?.() ?? Date.now());
-    const fresh = new Map(); const stale = []; const bad = changedEntries(env, prev.evidence);
+    const { model: old, known, stamped: wasStamped = new Set(), seen, damaged } = loadModel(ctx.root); const prev = old ?? { schema: 1, version: Math.max(0, ...names.map((n) => Number(n.slice(1, -5)))), builtAt: null, extractors: {}, evidence: [], facts: {} };
+    const env = environment(ctx, state, known, { deadline, clock }); const at = nowIso(ctx.now?.() ?? Date.now());
+    // Checking the recorded evidence is the first unit of work, and it always finishes: a refresh stopped in the middle of
+    // it would keep nothing and stop at the same place the next time. What it read is saved below (stamps in the model,
+    // new hashes in SEEN), so when the check alone took the whole budget the next refresh checks quickly and derives.
+    env.allowOverrun(true); const bad = changedEntries(env, prev.evidence); env.allowOverrun(false);
+    const checked = env.newStamps() > 0;
+    /** Has this refresh done its one unit of work that may run past the deadline: a check that saved progress, or an extractor? */
+    const progressed = () => checked || ran.length > 0;
+    const fresh = new Map(); const stale = [];
     for (const f of Object.values(prev.facts)) { const changed = changedOf(f, bad); if (changed.length) stale.push({ id: f.id, changed }); else fresh.set(f.id, f); }
     const staleOwners = new Set(stale.map((s) => prev.facts[s.id].owner));
-    const facts = {}; const extractors = {}; const ran = []; const errors = []; let derived = 0; let reused = 0; let differs = false;
+    const facts = {}; const extractors = {}; const ran = []; const errors = []; const deferred = []; let derived = 0; let reused = 0; let differs = false;
     for (const x of EXTRACTORS) {
       const mine = [...fresh.values()].filter((f) => f.owner === x.name); const before = prev.extractors[x.name];
-      let key = null; try { key = x.key(env); } catch (e) { errors.push(`${x.name}: ${clip(redact(e.message), 200)}`); }
+      const defer = () => { for (const f of Object.values(prev.facts)) if (f.owner === x.name) facts[f.id] = f; if (before) extractors[x.name] = before; deferred.push(x.name); };
+      env.allowOverrun(!progressed());
+      let key = null; try { key = x.key(env); } catch (e) { if (e.code === DEFERRED) { defer(); continue; } errors.push(`${x.name}: ${clip(redact(e.message), 200)}`); }
       if (key && before?.key === key && !before.error && !staleOwners.has(x.name)) { for (const f of mine) facts[f.id] = f; extractors[x.name] = before; reused += mine.length; continue; }
-      ran.push(x.name); let list;
+      // Each refresh makes progress: unless the check already saved some, the first extractor that has work runs to its end
+      // even when the time is short.
+      if (progressed() && over()) { defer(); continue; }
+      env.allowOverrun(!progressed()); ran.push(x.name); let list;
       try { list = x.run(env, new Map(mine.map((f) => [f.id, f]))); } catch (e) {
+        if (e.code === DEFERRED) { ran.pop(); defer(); continue; }
         // What it had and is still current stays. The extractor is tried again next time, and readers see it as outdated.
         errors.push(`${x.name}: ${clip(redact(e.message), 200)}`); for (const f of mine) facts[f.id] = f; extractors[x.name] = { key: '', ranAt: at, facts: mine.length, error: clip(redact(e.message), 300) }; continue;
       }
@@ -362,17 +493,51 @@ export function refreshKnowledge(ctx, { state = ctx.state } = {}) {
     const changed = !old || differs || Object.keys(prev.facts).some((id) => !facts[id]);
     const head = { schema: 1, version: changed ? prev.version + 1 : prev.version, builtAt: changed ? at : prev.builtAt ?? at, extractors };
     const stored = pack(head, facts, env);
-    // Written again also when files became stamped since: the next reads then need not hash them.
-    const stamped = (m) => m.evidence.filter((e) => e.stamp).length;
-    if (changed || hashOf(extractors) !== hashOf(prev.extractors) || stamped(stored) > (known?.size ?? 0)) writeFileAtomic(path.join(base, 'model.json'), modelText(stored));
+    // Written again also when a file got a stamp it did not have: the next reads then need not hash it. Every stamp the
+    // check recorded is kept, here or in SEEN, so a refresh that stopped after its check is not repeated.
+    const gained = stored.evidence.some((e) => e.stamp && !wasStamped.has(`${e.path}\0${e.stamp}`));
+    if (changed || hashOf(extractors) !== hashOf(prev.extractors) || gained) writeFileAtomic(path.join(base, 'model.json'), modelText(stored));
+    saveSeen(base, env, stored, seen);
     if (changed) {
       writeFileAtomic(path.join(base, 'history', `v${stored.version}.json`), modelText(stored)); names = [...new Set([...names, `v${stored.version}.json`])];
       pruneHistory(base, names);
     }
     const removed = Object.keys(prev.facts).filter((id) => !facts[id]);
-    return { version: stored.version, builtAt: stored.builtAt, changed, ran, derived, reused, stale, removed, errors, damaged, facts: Object.values(facts).map((f) => ({ ...f, status: 'current' })), outdated: errors.length ? ran.filter((n) => errors.some((e) => e.startsWith(`${n}:`))) : [] };
-  }, { what: 'The knowledge model' });
+    // Facts kept by a deferred extractor may still be stale: they say so, as readKnowledge would.
+    const staleIds = new Map(stale.map((x) => [x.id, x.changed]));
+    return { version: stored.version, builtAt: stored.builtAt, changed, ran, derived, reused, stale, removed, errors, damaged, deferred, facts: Object.values(facts).map((f) => (staleIds.has(f.id) && facts[f.id] === prev.facts[f.id] && deferred.includes(f.owner) ? { ...f, status: 'stale', changed: staleIds.get(f.id) } : { ...f, status: 'current' })), outdated: uniq([...(errors.length ? ran.filter((n) => errors.some((e) => e.startsWith(`${n}:`))) : []), ...deferred]) };
+  }, { what: 'The knowledge model', timeoutMs: wait ? 15_000 : 0 });
 }
+
+export const AUTO_BUDGET_MS = 1500;
+const autoSummary = (r) => ({
+  refreshed: `Knowledge kept current (${r.trigger}): version ${r.version}, derived again: ${r.ran?.join(', ') || 'nothing'}${r.errors?.length ? `. Problems: ${r.errors.join('; ')}` : ''}`,
+  partial: `Knowledge refreshed in part (${r.trigger}): version ${r.version}. Left for the next refresh, because the time was up: ${r.deferred?.join(', ')}`,
+  skipped: `Knowledge refresh skipped (${r.trigger}): ${r.reason}`,
+  failed: `Knowledge refresh failed (${r.trigger}): ${r.reason}. Work goes on; facts whose evidence changed stay marked stale`,
+}[r.outcome]);
+/**
+ * Keep the knowledge current without being asked: at session start and before planning. Only what is stale or new is
+ * derived again, within budgetMs; the rest waits for the next refresh. A refresh that is already running is not waited for:
+ * this one is skipped. Never throws. The outcome is written to .devpilot/knowledge/auto.json each time, and to the journal
+ * when something happened (a new version, work left over, a skip or a failure).
+ */
+export function autoRefreshKnowledge(ctx, { trigger = 'automatic', budgetMs = AUTO_BUDGET_MS, clock = Date.now } = {}) {
+  const t0 = clock(); let rec;
+  try {
+    const r = refreshKnowledge(ctx, { budgetMs, clock, wait: false });
+    rec = { outcome: r.deferred.length ? 'partial' : 'refreshed', version: r.version, changed: r.changed, ran: r.ran, deferred: r.deferred, stale: r.stale.length, errors: r.errors.slice(0, 5) };
+  } catch (e) { rec = e?.code === 'LOCKED' ? { outcome: 'skipped', reason: 'another refresh of the knowledge model is running' } : { outcome: 'failed', reason: clip(redact(e?.message ?? String(e)), 300) }; }
+  rec = redactDeep({ trigger: clip(trigger, 80), at: nowIso(ctx.now?.() ?? Date.now()), ms: Math.max(0, clock() - t0), ...rec });
+  try { fs.mkdirSync(dir(ctx.root), { recursive: true }); writeFileAtomic(path.join(dir(ctx.root), 'auto.json'), `${JSON.stringify(rec)}\n`); } catch { /* the journal entry below still says it */ }
+  if (ctx.store && (rec.outcome !== 'refreshed' || rec.changed || rec.errors?.length)) {
+    const wait = ctx.store.lockWaitMs;
+    try { ctx.store.lockWaitMs = Math.min(wait ?? 1500, 1500); ctx.store.transact((d, emit) => { d.meta.knowledge = rec; emit('knowledge.refreshed', { summary: autoSummary(rec) }); }); rec.recorded = true; } catch { rec.recorded = false; } finally { ctx.store.lockWaitMs = wait; }
+  }
+  return rec;
+}
+/** The last automatic refresh, as written by autoRefreshKnowledge. */
+export function lastAutoRefresh(root) { try { return JSON.parse(fs.readFileSync(path.join(dir(root), 'auto.json'), 'utf8')); } catch { return null; } }
 
 /** Facts of one kind that are current. Stale facts are left out: they are never used as if they still held. */
 export const currentFacts = (k, kind) => (k?.facts ?? []).filter((f) => f.status === 'current' && (!kind || f.kind === kind));
@@ -386,5 +551,7 @@ export function knowledgeText(k) {
     ...FACT_KINDS.filter((x) => by.has(x)).map((x) => `  ${x.padEnd(12)} ${by.get(x).current} current${by.get(x).stale ? `, ${by.get(x).stale} STALE` : ''}`),
     ...(k.stale?.length && !k.ran ? [`Stale (their evidence changed, so they are not used): ${k.stale.slice(0, 12).join(', ')}${k.stale.length > 12 ? ', ...' : ''}`] : []),
     ...(k.outdated?.length ? [`Inputs changed since the last refresh: ${k.outdated.join(', ')}`] : []),
-    ...(k.errors?.length ? [`Problems: ${k.errors.join('; ')}`] : [])].join('\n');
+    ...(k.errors?.length ? [`Problems: ${k.errors.join('; ')}`] : []),
+    ...(k.deferred?.length ? [`Left for the next refresh (out of time): ${k.deferred.join(', ')}`] : []),
+    ...(k.auto ? [`Last automatic refresh: ${k.auto.at} (${k.auto.trigger}), ${k.auto.outcome}${k.auto.reason ? `: ${k.auto.reason}` : ''}${k.auto.deferred?.length ? `, left for later: ${k.auto.deferred.join(', ')}` : ''}`] : [])].join('\n');
 }

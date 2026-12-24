@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { clip, globsOverlap, hashOf, matchesAny, nowIso, toPosix, uniq } from './util.mjs';
 import { ARTIFACTS, REF_KINDS, approvedVersion, artifactFile, currentVersion, gateArtifacts, readManifest, refsOf } from './artifacts.mjs';
-import { leaves } from './plan.mjs';
+import { dependencyMap, effectiveDeps, leaves } from './plan.mjs';
 import { currentFacts, moduleFolders, moduleOf } from './knowledge.mjs';
 
 export const NODE_TYPES = ['requirement', 'screen', 'component', 'architecture', 'decision', 'entity', 'dto', 'endpoint', 'artifact', 'approval', 'task', 'finding', 'test', 'file', 'module', 'deployment'];
@@ -172,10 +172,11 @@ export function dependencyGraph(ctx, { state = ctx.state, knowledge = null } = {
     else { g.node(`test:${p}`, 'test', p, { file: /[*?{]/.test(p) ? null : p, named: true, ...(knowledge ? { uncertain: 'no check of the project matches this name' } : {}) }); g.edge(`test:${p}`, `task:${it.id}`, 'tests'); }
   }
   // Deployment files ship the modules. Which module a deployment really needs is not worked out, so it depends on all.
-  for (const f of currentFacts(knowledge, 'builds').filter((x) => x.value?.deploy)) {
-    const id = `deployment:${f.subject}`; g.node(id, 'deployment', f.subject, { kind: f.value.kind });
+  for (const f of [...currentFacts(knowledge, 'builds').filter((x) => x.value?.deploy), ...currentFacts(knowledge, 'deployment')]) {
+    const id = `deployment:${f.subject}`; g.node(id, 'deployment', f.subject, { kind: f.value.kind, ...(f.value.tool ? { tool: f.value.tool } : {}) });
     for (const mod of g.modules) { g.node(`module:${mod}`, 'module', mod); g.edge(id, `module:${mod}`, 'depends-on'); }
   }
+  g.items = items; // the plan itself, for conflictsOf: the same rule as the scheduler
   g.builtAt = nowIso(ctx.now?.() ?? Date.now());
   return g;
 }
@@ -275,17 +276,70 @@ export function traceOf(g, requirement) {
   return { requirement: r.id.slice(12), known: !r.missing, text: r.label, design: sorted(design), tasks: sorted(tasks), tests: sorted(tests), gaps };
 }
 
-/** Unfinished tasks that build the same design element and do not wait for each other: their changes may collide. */
-export function conflictsOf(g) {
-  const reaches = (a, b) => { const seen = new Set([a]); const q = [a]; while (q.length) { const x = q.shift(); if (x === b) return true; for (const e of g.out.get(x) ?? []) if (e.type === 'depends-on' && !seen.has(e.to)) { seen.add(e.to); q.push(e.to); } } return false; };
-  const open = (id) => { const n = g.nodes.get(id); return n?.type === 'task' && n.leaf && !n.deferred && n.verification !== 'verified'; };
-  const out = [];
-  for (const n of g.nodes.values()) {
-    if (!['entity', 'dto', 'endpoint', 'component'].includes(n.type)) continue;
-    const builders = uniq((g.in.get(n.id) ?? []).filter((e) => e.type === 'implements' && open(e.from)).map((e) => e.from)).sort();
-    for (let i = 0; i < builders.length; i++) for (let j = i + 1; j < builders.length; j++) if (!reaches(builders[i], builders[j]) && !reaches(builders[j], builders[i])) out.push({ tasks: [builders[i].slice(5), builders[j].slice(5)], shared: n.id });
+// ---- tasks that build the same design element ---------------------------------------------------------------------
+// One rule, used by the scheduler (designOverlap) and by the views (conflictsOf): two tasks build the same element when
+// both name it themselves (an entity, DTO, endpoint or component) and neither waits for the other. Elements a parent
+// names are shared context and do not count.
+
+const OVERLAP_KINDS = [['entities', 'entity'], ['dtos', 'dto'], ['endpoints', 'endpoint'], ['components', 'component']];
+/** The design elements a task names itself, as node IDs. */
+export const ownElements = (x) => uniq(OVERLAP_KINDS.flatMap(([k, t]) => list(x?.[k]).map((y) => `${t}:${y}`)));
+
+/**
+ * What the rule needs to know about a plan, worked out at most once per pass over it: each leaf's dependencies, what each
+ * task waits for (all the way down, made on first use and kept), and each task's own elements. The plan's dependencies do
+ * not change while the scheduler fills its workers, so one index serves a whole dispatch. Asking whether a waits for b is
+ * then a set lookup instead of a walk through the plan for every pair.
+ */
+export function overlapIndex(items) {
+  let deps = null; const reach = new Map(); const own = new Map();
+  const depsOf = (id) => { deps ??= dependencyMap(items); return deps.get(id) ?? (items[id] ? effectiveDeps(items, items[id]) : []); };
+  const reachOf = (id) => {
+    let r = reach.get(id); if (r) return r; r = new Set(); const q = [...depsOf(id)];
+    while (q.length) { const x = q.pop(); if (r.has(x)) continue; r.add(x); const done = reach.get(x); if (done) { for (const y of done) r.add(y); continue; } for (const y of depsOf(x)) q.push(y); }
+    reach.set(id, r); return r;
+  };
+  return { items, waits: (a, b) => reachOf(a).has(b), ownOf: (x) => { let e = own.get(x.id); if (!e) { e = ownElements(x); own.set(x.id, e); } return e; } };
+}
+
+/** The elements both tasks build themselves, in the order `b` names them; none when one waits for the other. */
+export function sharedElements(index, a, b) {
+  if (a.id === b.id) return []; const mine = new Set(index.ownOf(a)); const shared = index.ownOf(b).filter((e) => mine.has(e));
+  return shared.length && !index.waits(a.id, b.id) && !index.waits(b.id, a.id) ? shared : [];
+}
+
+/**
+ * For scheduling: the first task holding work that builds a design element this task builds too, when neither waits for
+ * the other. Such tasks run one after the other. Null when there is none. Pass the `index` of the pass (overlapIndex) when
+ * asking for many tasks of one plan.
+ */
+export function designOverlap(items, item, holders, index = overlapIndex(items)) {
+  const mine = new Set(index.ownOf(item)); if (!mine.size) return null;
+  for (const o of holders) {
+    if (o.id === item.id || !index.ownOf(o).some((e) => mine.has(e))) continue;
+    const shared = sharedElements(index, item, o)[0]; if (shared) return { task: o.id, element: shared };
   }
-  return out;
+  return null;
+}
+
+/**
+ * Unfinished tasks that build the same design element and do not wait for each other, by the rule above. The scheduler
+ * runs each such pair one after the other, so this lists where their changes would collide if run together.
+ */
+export function conflictsOf(g) {
+  const items = g.items ?? {}; const index = overlapIndex(items);
+  const open = (x) => { const n = g.nodes.get(`task:${x.id}`); return n?.type === 'task' && n.leaf && !n.deferred && n.verification !== 'verified'; };
+  // Tasks by element, so only tasks that share one are compared.
+  const by = new Map(); for (const x of leaves(items)) if (open(x)) for (const e of index.ownOf(x)) { if (!by.has(e)) by.set(e, []); by.get(e).push(x); }
+  const pairs = new Map();
+  for (const holders of by.values()) {
+    const sorted = [...holders].sort((a, b) => (a.id < b.id ? -1 : 1));
+    for (let i = 0; i < sorted.length; i++) for (let j = i + 1; j < sorted.length; j++) pairs.set(`${sorted[i].id}\0${sorted[j].id}`, [sorted[i], sorted[j]]);
+  }
+  const out = [];
+  for (const [a, b] of pairs.values()) for (const e of sharedElements(index, a, b)) out.push({ tasks: [a.id, b.id], shared: e });
+  const key = (c) => `${c.tasks.join('\0')}\0${c.shared}`;
+  return out.sort((x, y) => (key(x) < key(y) ? -1 : 1));
 }
 
 // ---- what changed with a new design version --------------------------------------------------------------------------
@@ -356,7 +410,12 @@ export function relatedWork(ctx, d, item, files = []) {
     const g = dependencyGraph({ ...ctx, state: d }, { state: d }); const r = impactOf(g, [`task:${item.id}`, ...files]);
     const tasks = r.nodes.filter((n) => n.type === 'task' && n.id !== `task:${item.id}` && !n.missing && g.nodes.get(n.id)?.leaf).map((n) => ({ id: n.id.slice(5), title: n.label, status: g.nodes.get(n.id).status, reason: n.path.map((x) => x.replace(/^[a-z]+:/, '')).join(' <- '), files: (d.snapshots?.[d.items[n.id.slice(5)]?.snapshot]?.files ?? g.nodes.get(n.id).files ?? []).slice(0, 12) }));
     return { scope: r.scope, widened: r.widened, tasks, design: r.nodes.filter((n) => DESIGN_TYPES.has(n.type)).map((n) => n.id.replace(/^[a-z]+:/, '')) };
-  } catch (e) { return { scope: 'unknown', error: clip(e.message, 200), tasks: [], design: [] }; }
+  } catch (e) {
+    // A graph that cannot be built maps nothing, so every other task counts as possibly affected. Nothing is dropped.
+    const why = `the dependency graph could not be built (${clip(e.message, 160)})`;
+    const tasks = leaves(d.items ?? {}).filter((x) => x.id !== item.id).map((x) => ({ id: x.id, title: x.title, status: x.verification === 'verified' ? 'verified' : x.impl ?? 'proposed', reason: why, files: (d.snapshots?.[x.snapshot]?.files ?? x.files ?? []).slice(0, 12) }));
+    return { scope: 'all', error: clip(e.message, 200), widened: [{ input: `task:${item.id}`, to: 'all', why }], tasks, design: [] };
+  }
 }
 /**
  * Tests of verified tasks that a change to this task can affect: regression checks the selection adds. Unfinished tasks
@@ -365,6 +424,8 @@ export function relatedWork(ctx, d, item, files = []) {
 export function relatedTests(ctx, item, files = []) {
   const r = relatedWork(ctx, ctx.state, item, files); const d = ctx.state; const out = [];
   for (const t of r.tasks) { const x = d.items[t.id]; if (x?.verification !== 'verified') continue; for (const p of list(x.tests)) out.push({ pattern: p, reason: `dependency graph: ${t.id} is verified and may be affected (${clip(t.reason, 160)})` }); }
+  // Where the graph had to widen to everything (a change it cannot map, or no graph at all), every check is added.
+  if (r.scope === 'all') out.push({ pattern: '**', all: true, reason: `dependency graph: widened to every check, because ${clip(r.widened?.[0]?.why ?? r.error ?? 'the change could not be mapped', 160)}` });
   return out;
 }
 
@@ -386,7 +447,7 @@ export function graphText(g, { knowledge = null, recheck = null } = {}) {
   return [`Nodes: ${line(x.summary.nodes)}`, `Edges: ${line(x.summary.edges)}`,
     ...(x.knowledge ? [`Knowledge: version ${x.knowledge.version}, ${x.knowledge.facts} facts${x.knowledge.stale.length ? `, ${x.knowledge.stale.length} stale` : ''}`] : []),
     ...(x.incomplete.length ? [`Incomplete (impact is widened where these matter):\n${x.incomplete.map((i) => `  - ${i}`).join('\n')}`] : []),
-    ...(x.conflicts.length ? [`Possible conflicts (unfinished tasks that build the same element and do not wait for each other):\n${x.conflicts.slice(0, 20).map((c) => `  - ${c.tasks.join(' and ')}: ${c.shared}`).join('\n')}`] : []),
+    ...(x.conflicts.length ? [`Possible conflicts (unfinished tasks that name the same element themselves and do not wait for each other; they run one after the other):\n${x.conflicts.slice(0, 20).map((c) => `  - ${c.tasks.join(' and ')}: ${c.shared}`).join('\n')}`] : []),
     ...Object.values(x.recheck).filter((r) => r?.artifacts).map((r) => `To re-check after a design revision (${r.gate}): approvals ${r.approvals.join(', ') || 'none'}; tasks ${r.tasks.map((t) => t.id).join(', ') || 'none'}`),
   ].join('\n');
 }

@@ -66,6 +66,14 @@ const policySet = (values, description) => ({ type: 'array', items: { type: 'str
 const policyFlag = (description) => ({ type: 'boolean', ...note(description) });
 const policyCount = (minimum, maximum, description) => ({ type: 'integer', minimum, maximum, ...note(description) });
 const policyIds = (description) => ({ type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9.+-]{0,79}$' }, uniqueItems: true, maxItems: 200, ...note(description) });
+// Approval roles, the decisions they approve, worker roles and the tools a policy can allow them.
+const ROLES = ['product-owner', 'architecture', 'ui', 'security', 'migration', 'compliance', 'code-review', 'release', 'deployment'];
+const DECISIONS = ['scope', 'task', 'requirements', 'ui-design', 'architecture', 'security', 'migration', 'policy-change', 'commit', 'release', 'deployment', 'extension'];
+const AGENT_ROLES = ['builder', 'reviewer', 'fixer', 'analyst', 'stage'];
+const AGENT_TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'WebFetch', 'WebSearch'];
+const person = { type: 'string', minLength: 1, maxLength: 120 };
+const folder = { type: 'string', minLength: 1, maxLength: 200, pattern: '^[^:*?"<>|]+$' };
+const patterns = (description) => ({ type: 'array', items: { type: 'string', minLength: 1, maxLength: 200 }, uniqueItems: true, maxItems: 20, ...note(description) });
 const policyDef = obj({
   version: { type: 'integer', const: 1, description: 'Version of the policy format. Required' },
   revision: { type: 'string', minLength: 1, maxLength: 80, description: 'Your own label for this version of the policy, shown with every check' },
@@ -82,10 +90,11 @@ const policyDef = obj({
     types: policyFlag('true: a check of kind types must be configured'),
   }),
   security: obj({
-    scans: policySet(['dependencies', 'licences', 'secrets'], 'Scans that must be recorded, complete and up to date before delivery'),
+    scans: policySet(['dependencies', 'licences', 'secrets', 'sast', 'iac', 'config', 'auth', 'tools'], 'Scans that must be recorded, complete and up to date before delivery'),
     maxAllowedSeverity: { type: 'string', enum: ['high', 'medium', 'low', 'none'], description: 'Unresolved findings above this severity block delivery. Critical findings, denied licences and secrets always block. medium when not set' },
     allowRiskAcceptance: policyFlag('false: the user cannot accept the risk of a security finding'),
     maxAcceptanceDays: policyCount(1, 365, 'The longest time an accepted risk counts before it blocks again. 90 when not set'),
+    acceptanceDays: obj({ critical: policyCount(1, 365, 'The longest acceptance of a critical finding (or one without a severity), in days'), high: policyCount(1, 365, 'The longest acceptance of a high finding, in days'), medium: policyCount(1, 365, 'The longest acceptance of a medium finding, in days'), low: policyCount(1, 365, 'The longest acceptance of a low finding, in days') }),
     licenses: obj({ deny: policyIds('Licence IDs that are added to security.licenses.deny'), review: policyIds('Licence IDs that are added to security.licenses.review') }),
   }),
   branches: obj({
@@ -98,12 +107,16 @@ const policyDef = obj({
     everyTask: policyFlag('true: mode must be strict, so each task needs its own approval'),
     highRiskSecurityApproval: policyFlag('true: the enterprise workflow, which gives each high-risk task a security approval gate'),
     designGates: policySet(['requirements', 'design', 'architecture'], 'Design gates that must be on: design.firstEnabled and design.gates'),
+    roles: obj(Object.fromEntries(DECISIONS.map((k) => [k, policySet(ROLES)])), { description: 'Approval roles each kind of decision needs. Without roles a decision needs the user\'s answer alone, as before' }),
+    people: obj(Object.fromEntries(ROLES.map((r) => [r, { type: 'array', items: person, uniqueItems: true, maxItems: 50 }])), { description: 'Who holds each role: local Git e-mail addresses or names, or team.developer names. This is not authentication' }),
+    separationOfDuties: policyFlag('true: whoever requested a decision, or wrote the change it is about, cannot approve it'),
   }),
   agents: obj({
     maxWorkers: policyCount(1, 200, 'concurrency.maxWorkers must not be higher'),
     maxReviewers: policyCount(1, 200, 'concurrency.reviewers must not be higher'),
     modes: policySet(['advisory', 'autonomous', 'strict'], 'The modes the project may use'),
     generatedCapabilities: policyFlag('false: capabilities.enabled must be off, so no skills, agents or scripts are generated'),
+    tools: obj(Object.fromEntries(AGENT_ROLES.map((r) => [r, policySet(AGENT_TOOLS)])), { description: 'The tools each kind of worker may use (stage: the agents of the planning and design stages). Edits, shell commands, WebFetch and WebSearch outside the list are refused before they run; Read, Grep and Glob are named in the packet but not refused. The list is written into each packet' }),
   }),
   delivery: obj({
     allowed: policyFlag('false: delivery.authorized must be off'),
@@ -113,6 +126,16 @@ const policyDef = obj({
   data: obj({
     classification: { type: 'string', enum: ['public', 'internal', 'confidential', 'restricted'], description: 'confidential or restricted also requires the secrets scan' },
     teamSharing: policyFlag('false: team.enabled must be off, so no task data is shared through a Git branch'),
+    fixtureNames: { type: 'array', items: { type: 'string', minLength: 2, maxLength: 120 }, uniqueItems: true, maxItems: 500, description: 'Names that must not appear in test fixtures, such as names of real people. Keep them in the organization file, outside the repository' },
+    fixturePaths: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 200 }, uniqueItems: true, maxItems: 50, description: 'Where fixtures are, as patterns. Added to the usual places (fixtures, __fixtures__, testdata, seeds)' },
+  }),
+  standards: obj({ tools: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9@][A-Za-z0-9@/._+-]{0,79}$' }, uniqueItems: true, maxItems: 50, description: 'Linters and formatters (such as eslint, prettier, ruff) that a configured check in tests.units must run' } }),
+  architecture: obj({ forbiddenImports: { type: 'array', uniqueItems: true, maxItems: 100, items: obj({ from: folder, to: folder, reason: { type: 'string', maxLength: 300 } }, { required: ['from', 'to'] }), description: 'Code in "from" must not import code in "to". Folders relative to the project' } }),
+  naming: obj({ branch: patterns('Regular expressions every branch DevPilot delivers from must match'), commit: patterns('Regular expressions the subject of every commit DevPilot delivers must match') }),
+  deployment: obj({
+    environments: { type: 'array', items: { type: 'string', pattern: '^[A-Za-z0-9][\\w.-]{0,39}$' }, uniqueItems: true, maxItems: 20, description: 'The environments a deployment may be authorized for. A deployment must then name one of them' },
+    requiredApprovals: policyCount(1, 10, 'Different people who must approve a deployment'),
+    roles: policySet(ROLES, 'Roles that must approve a deployment, besides approvals.roles.deployment'),
   }),
 }, { required: ['version'] });
 
@@ -120,7 +143,7 @@ const schemas = {
   config: {
     title: 'DevPilot project configuration',
     ...obj({
-      schema: { type: 'integer', const: 1, default: 1 },
+      schema: { type: 'integer', const: 2, default: 2, description: 'Version of the configuration format. Older versions are migrated when read; "devpilot config migrate --write" saves the result' },
       project: obj({ name: str('', undefined, { maxLength: 120 }), type: oneOf('existing', ['new', 'existing', 'hybrid']), description: str('') }),
       mode: oneOf('autonomous', ['advisory', 'autonomous', 'strict'], 'advisory: analysis and planning only. autonomous: implement the approved scope. strict: every task needs its own approval'),
       workflow: oneOf('auto', ['auto', 'quick-fix', 'feature', 'full', 'enterprise', 'team', 'audit', 'recovery'], 'How the work is run, mapped onto the settings below. auto: as before. Change it with "devpilot mode set <name>"'),
@@ -197,6 +220,7 @@ const schemas = {
         sharedLimit: int(0, 0, 500, 'Combined worker limit across developers. 0 turns it off'),
         leaseMinutes: int(60, 5, 1440),
         skills: list([], { type: 'string', pattern: '^[A-Za-z0-9][\\w.-]{0,39}$' }, 'Workstreams this developer takes. A task of a workstream that another active developer names, and this one does not, is left to them. Empty takes any'),
+        share: list([], { type: 'string', enum: ['blockers', 'approvals', 'delivery'] }, 'Also share open blockers, approvals and pull requests with the team, besides claims. Empty shares claims only'),
       }),
       capabilities: obj({
         enabled: bool(true, 'Create and improve skills, agents and helper scripts for repeated work'),
@@ -212,6 +236,9 @@ const schemas = {
         firstEnabled: bool(false, 'Design first: requirements, UI/UX design, architecture and data model are reviewed and approved before the plan. New setups turn it on. Without this setting, projects keep their earlier stages'),
         gates: list(['requirements', 'design', 'architecture'], { type: 'string', enum: ['requirements', 'design', 'architecture'] }, 'Documents the user approves before the next stage starts. The plan is always approved with the scope'),
         interface: oneOf('auto', ['auto', 'ui', 'none'], 'auto: the requirements stage says whether the product has screens. ui or none decides it here'),
+        // No defaults for these two: a default would be added to every configuration and change what existing projects show.
+        lifecycle: { type: 'string', enum: ['sequential', 'dependencies'], description: 'Experimental. sequential (when not set): one design stage at a time. dependencies: database, domain and models, API and deployment get their own stages, and stages that do not depend on each other run at the same time. Read when the stages are set up' },
+        checks: { type: 'string', enum: ['report', 'enforce'], description: 'Experimental. report (when not set): missing PRD sections, design-system and prototype content go to the review stage. enforce: they send the work back to its agent' },
       }),
       security: obj({
         licenses: obj({
@@ -229,6 +256,21 @@ const schemas = {
       ci: obj({
         infraRechecks: int(3, 0, 20, 'How many times a CI job that failed for an infrastructure reason is read again before it becomes a blocker. A permanent failure, or one that comes back on a later commit, is escalated at once'),
         recheckMinutes: int(10, 1, 1440, 'Minutes between two re-checks of an infrastructure failure'),
+      }),
+      reliability: obj({
+        retries: int(1, 0, 5, 'Extra attempts for a check that failed for a transient reason. 0 turns retries off. A defect is never retried, and every attempt is kept'),
+        retryOn: list(['environment', 'resource', 'external-service', 'runtime-limit'], { type: 'string', enum: ['environment', 'resource', 'external-service', 'runtime-limit'] }, 'Failure classes that are retried. Only transient classes are allowed'),
+        retryDelaySeconds: int(2, 0, 300, 'Seconds between two attempts'),
+        totalTimeoutSeconds: int(0, 0, 86400, 'The budget for everything one check may take: every attempt, the waits between them and stopping a process, measured on the monotonic clock. Attempts are cut to fit. 0: each attempt keeps the check\'s own time limit'),
+        flakyThreshold: int(1, 0, 20, 'Changes of result between separate runs on the same content before a check is flaky. A pass on a retry alone never counts. 0 turns flaky detection off'),
+        metrics: bool(true, 'Show performance metrics measured from the recorded state. They stay on this computer. Off hides them'),
+      }),
+      migrations: obj({
+        verifyCommand: list([], { type: 'string', minLength: 1 }, 'Command that applies the migrations to a disposable development database and checks the result. DevPilot never connects to a database itself; without this command nothing is verified, and with it delivery waits for a passing run'),
+        environment: oneOf('development', ['development', 'test', 'shared', 'staging', 'production'], 'The database verifyCommand runs against. Any other than development or test needs the user\'s typed approval for each run'),
+        paths: list([], undefined, 'More files or folders (globs) that hold migrations, besides the places of the supported tools'),
+        baseBranch: str('', 'The branch whose migrations count as history. Empty: the first delivery target, then main or master'),
+        timeoutSeconds: int(600, 1, 7200, 'Time limit of verifyCommand'),
       }),
       policy: { ...policyDef, description: 'The project policy. It can make the organization policy stricter, never weaker. See docs/policies.md' },
     }),
@@ -279,7 +321,8 @@ const schemas = {
           endpoints: refs('API', 'Endpoints API-n of the approved API contract'),
           architecture: { type: 'array', items: { type: 'string', pattern: '^(?:AC|ADR)-\\d{1,5}$' }, description: 'Architecture components AC-n or decisions ADR-n' },
           feature: { type: 'boolean', description: 'A story that is one user-visible feature. It is complete only when every layer works' },
-          layers: { type: 'array', items: { type: 'string', enum: ['ui', 'api', 'data', 'model', 'integration'] } },
+          layers: { type: 'array', items: { type: 'string', enum: ['ui', 'api', 'data', 'model', 'integration', 'service'] }, description: 'For a feature: the layers it spans. For a task: the layers it builds' },
+          layer: { type: 'string', enum: ['ui', 'api', 'data', 'model', 'integration', 'service'], description: 'The layer a task of a feature builds' },
         }, { required: ['id', 'kind', 'title'] }),
       },
     }, { required: ['items'] }),
@@ -335,7 +378,7 @@ schemas['stage-result'] = {
   title: 'Result of a preparation stage',
   ...obj({
     ticket: text(60),
-    status: { type: 'string', enum: ['completed', 'blocked', 'skipped'], description: 'skipped: only the UI/UX design and data model stages, with the reason in summary' },
+    status: { type: 'string', enum: ['completed', 'blocked', 'skipped'], description: 'skipped: only the UI/UX design and data model (database) stages, with the reason in summary' },
     summary: text(4000),
     interface: obj({ kind: { type: 'string', enum: ['ui', 'none'] }, reason: text(600) }, { required: ['kind'], description: 'Requirements stage: does the product have a user interface' }),
     documents: { type: 'array', items: text(300), description: 'Files that were written' },
@@ -365,6 +408,18 @@ schemas['ui-design'] = {
     tokens: { type: 'object' },
   }, { required: ['screens', 'components', 'tokens'] }),
 };
+// The deployment design: deployment/deployment.json. Configuration is named only: the check refuses values.
+const names = { type: 'array', items: text(120) };
+schemas.deployment = {
+  title: 'Deployment design: deployment/deployment.json',
+  ...obj({
+    environments: { type: 'array', minItems: 1, maxItems: 40, items: loose({ name: text(120), purpose: text(600) }, ['name']) },
+    topology: { type: 'array', minItems: 1, maxItems: 200, items: loose({ name: text(120), kind: text(80), environments: names, connectsTo: names }, ['name', 'kind']), description: 'The parts that run and what each connects to. Outside systems are named "external:<name>"' },
+    configuration: { type: 'array', maxItems: 500, items: loose({ name: text(120), secret: { type: 'boolean' }, environments: names, purpose: text(600) }, ['name']), description: 'Settings by name only, never with values' },
+    rollout: loose({ strategy: text(300), steps: { type: 'array', minItems: 1, items: text(600) } }, ['steps']),
+    rollback: loose({ when: text(600), steps: { type: 'array', minItems: 1, items: text(600) } }, ['steps']),
+  }, { required: ['environments', 'topology', 'configuration', 'rollout', 'rollback'] }),
+};
 const field = loose({ name: text(120), type: text(120), key: { type: 'string', maxLength: 40 }, required: { type: 'boolean' }, references: { type: 'string', pattern: '^E-\\d{1,5}$' } }, ['name', 'type']);
 schemas.models = {
   title: 'Data model: models.json',
@@ -390,12 +445,63 @@ schemas.knowledge = {
     extractors: { type: 'object', additionalProperties: obj({ key: { type: 'string', maxLength: 64 }, ranAt: text(40), facts: { type: 'integer', minimum: 0 }, error: { type: 'string', maxLength: 300 } }, { required: ['key', 'ranAt', 'facts'] }) },
     evidence: { type: 'array', items: evidence, description: 'Every file or state record that a fact names, with its SHA-256 at that time' },
     facts: { type: 'object', additionalProperties: obj({
-      id: text(800), kind: { type: 'string', enum: ['structure', 'stack', 'conventions', 'architecture', 'modules', 'components', 'models', 'schemas', 'contracts', 'tests', 'builds', 'decisions'] }, owner: text(40), subject: text(700),
+      id: text(800), kind: { type: 'string', enum: ['structure', 'stack', 'conventions', 'architecture', 'modules', 'components', 'models', 'schemas', 'contracts', 'tests', 'builds', 'decisions', 'project', 'auth', 'logic', 'libraries', 'deployment', 'debt', 'standards'] }, owner: text(40), subject: text(700),
       value: { description: 'What was found. Its form depends on the kind' },
       evidence: { type: 'array', items: { type: 'integer', minimum: 0 }, description: 'What the fact was derived from: positions in the evidence list. A test fact whose closure is "<evidence>" reads the files after its first two entries' },
       since: { type: 'integer', minimum: 1, description: 'The model version in which this value first appeared' }, derivedAt: text(40),
     }, { required: ['id', 'kind', 'owner', 'subject', 'value', 'evidence', 'since', 'derivedAt'] }) },
   }, { required: ['schema', 'version', 'builtAt', 'extractors', 'evidence', 'facts'] }),
+};
+
+// Workflow templates (src/lib/templates.mjs). The built-in ones are the fixed workflows; a project's own are in
+// .devpilot/templates. A template names settings only through its fields: it cannot turn on delivery, team sharing or
+// anything else that needs the user's authorization.
+const enumList = (values, extra = {}) => ({ type: 'array', items: { type: 'string', enum: values }, uniqueItems: true, maxItems: values.length, ...extra });
+schemas['workflow-template'] = {
+  title: 'DevPilot workflow template',
+  ...obj({
+    version: { type: 'integer', const: 1, description: 'Version of the template format' },
+    name: { type: 'string', pattern: '^[a-z][a-z0-9-]{0,39}$' },
+    revision: { type: 'string', minLength: 1, maxLength: 80, description: 'Your own label for this version of the template' },
+    summary: text(500),
+    extends: { type: 'string', enum: ['auto', 'quick-fix', 'feature', 'full', 'enterprise', 'team', 'audit'], description: 'The built-in workflow whose settings it starts from' },
+    stages: enumList(['requirements', 'design', 'stack', 'architecture', 'data-model', 'plan', 'build', 'review', 'test', 'delivery'], { minItems: 1 }),
+    artifacts: enumList(['requirements', 'ui-design', 'architecture', 'data-model', 'api-contract', 'plan', 'tests', 'report']),
+    taskTypes: enumList(['builder', 'backend', 'frontend', 'database', 'integration', 'documentation']),
+    roles: enumList(ROLES, { description: 'Approval roles this template expects the policy to name people for' }),
+    reviews: obj({ cycles: { type: 'integer', minimum: 1, maximum: 10 } }),
+    tests: obj({ deliveryScope: { type: 'string', enum: ['affected', 'all'] } }),
+    gates: enumList(['requirements', 'design', 'architecture', 'scope', 'task', 'security', 'release', 'deployment'], { minItems: 1, description: 'Approvals the template asks for. scope is always one of them' }),
+    delivery: obj({ draft: { type: 'boolean' } }),
+    completion: enumList(['implemented', 'verified', 'committed', 'delivered', 'merged', 'deployed'], { minItems: 1, description: 'The states a task must reach to count as complete' }),
+  }, { required: ['version', 'name', 'summary', 'extends', 'stages', 'gates', 'completion'] }),
+};
+
+// Extension manifests (src/lib/extensions.mjs) in .devpilot/extensions/<id>/extension.json. No network and no credentials.
+schemas.extension = {
+  title: 'DevPilot extension manifest',
+  ...obj({
+    manifest: { type: 'integer', const: 1, description: 'Version of the manifest format' },
+    id: { type: 'string', pattern: '^[a-z][a-z0-9-]{1,39}$' },
+    name: text(120),
+    version: { type: 'string', pattern: '^\\d{1,4}\\.\\d{1,4}\\.\\d{1,6}$' },
+    description: { type: 'string', maxLength: 1000 },
+    kind: { type: 'string', enum: ['generator', 'review-tool', 'test-tool', 'security-tool', 'git-provider', 'deployment-adapter', 'skill', 'agent', 'template'] },
+    devpilot: { type: 'string', pattern: '^>=\\d{1,3}\\.\\d{1,3}(?:\\.\\d{1,4})?$', description: 'The oldest DevPilot version it works with, such as ">=0.2"' },
+    capabilities: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: text(120) },
+    permissions: obj({
+      read: { type: 'array', maxItems: 50, items: text(200), description: 'Patterns of project files it reads' },
+      write: { type: 'array', maxItems: 50, items: text(200), description: 'Patterns of project files it may change. A change elsewhere disables it' },
+      network: { type: 'boolean', const: false, description: 'Always false: extensions get no network access from DevPilot' },
+      credentials: { type: 'boolean', const: false, description: 'Always false: no tokens or secrets are passed to an extension' },
+      state: { type: 'string', enum: ['none', 'read'], description: 'read: it may read DevPilot\'s summary from "devpilot status --json". It never writes the state' },
+    }, { required: ['write', 'network', 'credentials', 'state'] }),
+    inputs: { type: 'array', maxItems: 30, items: obj({ name: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,39}$' }, description: { type: 'string', maxLength: 300 }, required: { type: 'boolean' } }, { required: ['name'] }) },
+    outputs: { type: 'array', maxItems: 30, items: obj({ name: { type: 'string', pattern: '^[a-z][a-z0-9_]{0,39}$' }, description: { type: 'string', maxLength: 300 }, path: text(200) }, { required: ['name'] }) },
+    entry: obj({ command, file: text(300) }, { description: 'command: what "devpilot extension run" starts. file: a skill, agent or template file of the extension' }),
+    lifecycle: obj({ install: command, enable: command, disable: command, remove: command }, { description: 'Commands run at these steps, only while the manifest is approved, with the same permissions' }),
+    config: { type: 'object', description: 'A JSON Schema of its own settings' },
+  }, { required: ['manifest', 'id', 'name', 'version', 'kind', 'capabilities', 'permissions', 'inputs', 'outputs'] }),
 };
 
 const check = process.argv.includes('--check');

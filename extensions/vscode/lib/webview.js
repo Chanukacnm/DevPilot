@@ -4,6 +4,8 @@
 // check of every message the panel sends. The artifact itself runs in a sandboxed frame with an opaque origin; the panel's
 // own small script is the only one with a nonce. No message can approve anything or reach the plugin's command-line tool.
 
+const { changeText } = require('./model');
+
 const DEVICES = { desktop: 1280, tablet: 834, mobile: 390 };
 const ARTIFACT_ID = /^[a-z][a-z0-9-]{0,40}$/;
 const SCREEN = /^S-\d{1,5}$/;
@@ -65,9 +67,13 @@ function panelState({ design, overview, id, view = {}, labels = null }) {
     const x = labels?.screens?.get?.(s);
     return { id: s, title: clip(x?.title, 120), requirements: list(x?.requirements).map((r) => clip(r, 20)), tasks: list(trace.screens?.[s]).filter((t) => typeof t?.id === 'string').map((t) => ({ id: clip(t.id, 20), status: clip(t.status, 40) })), shot: shots.get(s) ?? null };
   }) : [];
+  // The design review of this artifact, next to it: short texts only, shown with textContent like everything else here.
+  const r = a.review && typeof a.review === 'object' ? a.review : null;
+  const review = r ? { title: clip(r.title, 80), status: clip(r.status, 30), rounds: Number.isInteger(r.rounds) ? r.rounds : 0, verdict: clip(r.verdict, 30), reviewed: typeof r.at === 'string',
+    findings: list(r.findings).slice(0, 30).map((f) => ({ severity: clip(f?.severity, 20), title: clip(f?.title, 300), expected: clip(f?.expected, 600), actual: clip(f?.actual, 600), correction: clip(f?.correction, 600) })) } : null;
   return {
     artifact: { id, title: clip(a.title, 80) || id }, current: a.current, v: v.v, status: clip(v.status, 30), approval, pending,
-    versions: versions.map((x) => ({ v: x.v, status: clip(x.status, 30) })), files, file: pick?.path ?? null,
+    versions: versions.map((x) => ({ v: x.v, status: clip(x.status, 30) })), files, file: pick?.path ?? null, change: changeText(v), summary: clip(v.summary, 500), review,
     screens, screen: screens.some((s) => s.id === view.screen) ? view.screen : '',
     device: Object.hasOwn(DEVICES, view.device) ? view.device : 'desktop', theme: view.theme === 'light' || view.theme === 'dark' ? view.theme : 'dark',
   };
@@ -83,8 +89,9 @@ const el = (t, attrs = {}, ...kids) => { const e = document.createElement(t); fo
 const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
 const url = (a, v, p) => st.origin + '/artifact/' + encodeURIComponent(a) + '/' + Number(v) + '/' + enc(p);
 const isHtml = (p) => /\\.html?$/i.test(p);
+const isMermaid = (p) => /\\.mmd$/i.test(p);
 let frame = null; let shown = '';
-function frameUrl() { let u = url(st.artifact.id, st.v, st.file); if (isHtml(st.file)) { const h = new URLSearchParams({ theme: st.theme }); if (st.screen) h.set('screen', st.screen); u += '#' + h.toString(); } return u; }
+function frameUrl() { let u = url(st.artifact.id, st.v, st.file); if (isMermaid(st.file)) return u + '?view=svg'; if (isHtml(st.file)) { const h = new URLSearchParams({ theme: st.theme }); if (st.screen) h.set('screen', st.screen); u += '#' + h.toString(); } return u; }
 function fit() {
   if (!frame) return; const box = document.getElementById('stage'); const w = isHtml(st.file) ? W[st.device] : box.clientWidth; const k = Math.min(1, (box.clientWidth || w) / w);
   frame.style.width = w + 'px'; frame.style.height = H + 'px'; frame.style.transform = 'scale(' + k + ')'; box.style.height = Math.ceil(H * k) + 'px';
@@ -116,7 +123,15 @@ function draw() {
   const copy = el('button', { type: 'button', class: 'primary' }, 'Copy approval command'); copy.disabled = !st.pending; copy.addEventListener('click', () => vscode.postMessage({ type: 'copyApprove' }));
   const reject = el('button', { type: 'button' }, 'Request changes…'); reject.disabled = !st.pending; reject.addEventListener('click', () => vscode.postMessage({ type: 'copyReject' }));
   ap.replaceChildren(el('span', { class: 'badge ' + st.status }, st.status.replaceAll('-', ' ')), ' ', st.pending ? 'Waiting for your answer in Claude Code (' + st.approval + ').' : st.approval ? 'Approval ' + st.approval + '.' : 'No approval asked for this version.', ' ', copy, ' ', reject);
-  show(); drawScreens();
+  const ch = document.getElementById('changes');
+  ch.replaceChildren(el('p', {}, el('b', {}, 'v' + st.v + ': '), st.change || 'No change summary.', st.summary ? el('span', { class: 'soft' }, ' ' + st.summary) : ''),
+    isMermaid(st.file || '') ? el('p', { class: 'soft' }, 'Drawn by the simple built-in DevPilot renderer (flowchart, sequence and ER diagrams). Anything else is shown as its Mermaid source, with the reason.') : '');
+  show(); drawScreens(); drawReview();
+}
+function drawReview() {
+  const box = document.getElementById('review'); const r = st.review; if (!r) { box.replaceChildren(); return; }
+  const items = r.findings.map((f) => el('li', {}, el('b', {}, f.severity + ' '), f.title, el('div', { class: 'soft' }, 'Expected: ' + f.expected + ' Found: ' + f.actual + (f.correction ? ' Correction: ' + f.correction : ''))));
+  box.replaceChildren(el('h2', {}, r.title + ' (' + r.rounds + ' round' + (r.rounds === 1 ? '' : 's') + (r.verdict ? ', latest verdict: ' + r.verdict.replaceAll('_', ' ') : '') + ')'), items.length ? el('ul', {}, ...items) : el('p', { class: 'soft' }, r.reviewed ? 'No findings in the latest round.' : 'Not reviewed yet.'));
 }
 function drawScreens() {
   const box = document.getElementById('screens'); if (!st.screens.length) { box.replaceChildren(); return; }
@@ -165,7 +180,9 @@ function panelHtml({ port, nonce, state }) {
 <div class="soft">Stored design, shown sandboxed: it cannot reach VS Code, the project or the network. Approving is done only by typing in Claude Code.</div>
 <div id="approval"></div>
 <div id="tools"></div>
+<div id="changes"></div>
 <div id="stage"></div>
+<div id="review"></div>
 <div id="screens"></div>
 <script type="application/json" id="state">${jsonForScript(data)}</script>
 <script nonce="${nonce}">${SCRIPT}</script>

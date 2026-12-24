@@ -7,7 +7,7 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | Setting | Default | Meaning |
 |---|---|---|
 | `mode` * | `autonomous` | `advisory` plans only. `autonomous` carries out the approved scope. `strict` asks before each task |
-| `workflow` * | `auto` | `quick-fix`, `feature`, `full`, `enterprise`, `team`, `audit` or `recovery`. Each is a name for settings in this table, never a way around reviews, tests or approvals. Set it with `devpilot mode set <name>`. See [Workflows and models](modes-and-models.md). New, being verified |
+| `workflow` * | `auto` | `quick-fix`, `feature`, `full`, `enterprise`, `team`, `audit` or `recovery`. Each is a name for settings in this table, never a way around reviews, tests or approvals. Set it with `devpilot mode set <name>`. See [Workflows and models](modes-and-models.md). In development |
 | `concurrency.maxWorkers` * | 4 | Agents at the same time, all kinds together (1 to 200) |
 | `concurrency.reviewers` | 2 | Reviewers at the same time |
 | `concurrency.testRunners` | 1 | Tasks tested at the same time |
@@ -28,20 +28,33 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `commits.trailer` * | | A line to add to every commit message. Lines of the form `Name: value` join the trailers, other text goes above them |
 | `delivery.*` * | off | See below |
 | `models` | | Model by agent, for example `{"code-reviewer": "opus"}`. A model named for an agent or role always wins |
-| `models.policy` | `manual` | `manual` requests only the models named for a role, as before. `auto` requests a tier from the risk of the work. New, being verified |
+| `models.policy` | `manual` | `manual` requests only the models named for a role, as before. `auto` requests a tier from the risk of the work. In development |
 | `models.light`, `models.standard`, `models.strong` | `haiku`, `sonnet`, `opus` | The Claude Code model alias requested for each tier in `auto`. The model is a request to Claude Code, see [Workflows and models](modes-and-models.md) |
 | `capabilities.enabled` * | on | Make skills, agents and scripts for repeated work |
 | `capabilities.threshold` * | 2 | Repetitions before that happens |
+| `design.lifecycle` | `sequential` | `sequential`: one design stage at a time. `dependencies`: the database, the domain and models, the API and the deployment get their own stages, and stages that do not depend on each other run at the same time. Read when the stages are set up; a change after planning began takes effect only for a new plan. See [stages by their dependencies](design-studio.md#stages-by-their-dependencies). In development |
+| `design.checks` | `report` | `report`: missing PRD sections and missing design-system and prototype content go to the review stage. `enforce`: they send the work back to its agent. See [static content checks](design-studio.md#static-content-checks). In development |
 | `team.*` | off | See below |
 | `blockers.staleHours` | 24 | An open blocker nobody touched for this long is shown as stale |
 | `dashboard.port` | 4680 | Another free port is used when it is taken |
 | `identity.termsFile` | | A file outside the repository with names that must never be committed |
-| `policy` | | The project policy, with `"version": 1`. It can make the organization policy (`DEVPILOT_ORG_POLICY`) stricter, never weaker. See [Policies and the security gate](policies.md). New, being verified |
+| `policy` | | The project policy, with `"version": 1`. It can make the organization policy (`DEVPILOT_ORG_POLICY`) stricter, never weaker. See [Policies and the security gate](policies.md). In development |
 | `readiness.deployedCommand`, `readiness.verifyCommand` | | Commands, as lists of words, that show which commit is deployed and whether the deployment works. Without them, "deployed" and "deployment verified" are never reached. See [CI/CD and deployment readiness](ci-cd-and-readiness.md) |
 | `readiness.timeoutSeconds` | 600 | Time limit of those two commands |
 | `retention.visualRuns` | 20 | Visual check runs kept for each task. Expected images, runs a finding or the latest result names, and artifact files are never deleted |
 | `ci.infraRechecks` | 3 | How often a CI job that failed for an infrastructure reason is read again before it becomes a blocker |
 | `ci.recheckMinutes` | 10 | Minutes between two such re-checks |
+| `reliability.retries` | 1 | Extra attempts for a check that failed for a transient reason (0 to 5). A defect is never retried. See [Test reliability](test-reliability.md). In development |
+| `reliability.retryOn` | environment, resource, external-service, runtime-limit | The failure classes that are retried. Only these four are accepted |
+| `reliability.retryDelaySeconds` | 2 | Seconds between two attempts |
+| `reliability.totalTimeoutSeconds` | 0 | The budget for everything one check may take: every attempt, the waits and stopping a process, on the monotonic clock. Attempts are cut to fit and the record says when the budget ended the run. 0: each attempt has the check's own time limit |
+| `reliability.flakyThreshold` | 1 | Changes of result between separate runs on the same content before a check is flaky (0 to 20). A pass on a retry alone never counts. 0 turns flaky detection off |
+| `reliability.metrics` | on | Performance figures measured from the recorded state, shown in the report. They stay on this computer |
+| `migrations.verifyCommand` | | Command, as a list of words, that applies the migrations to a disposable development database and checks them. Once set, delivery needs a passing run for every changed migration. See [database migrations](migrations.md) |
+| `migrations.environment` | development | The database that command runs against. Any but development or test needs your typed approval of each run |
+| `migrations.paths` | | More places with migration files (globs) |
+| `migrations.baseBranch` | | The branch whose migrations count as history. Empty: the first delivery target, then main or master |
+| `migrations.timeoutSeconds` | 600 | Time limit of the verification command |
 
 ## Pull requests
 
@@ -74,3 +87,9 @@ Each developer needs the same plan and a different name. Task claims and worker 
 `skills` lists the workstreams of the plan that a developer takes. A task of a workstream that another active developer names, and you do not, is left to them; your own workstreams come first. An empty list takes any task. `sharedLimit` caps the workers of everybody together.
 
 `devpilot team handoff T7 ben` offers a task that has not started here to ben. Only ben takes it, before his other work, and the offer ends once he holds it. A task that needs another developer's finished task waits until that commit is part of your branch.
+
+`"share": ["blockers", "approvals", "delivery"]` (in development) also shares your open blockers, your approvals and your pull requests in the same file, with the same atomic update. Blocker and approval titles are redacted and shortened, at most 50 of each are shared, and an approval is shared with your developer name, never an e-mail address. Without `share`, only claims are shared, as before. `devpilot team` shows what the others share. How a shared approval counts is described in [policies](policies.md#approval-roles).
+
+## Format version and migration
+
+`schema` is the version of the file's format, now 2. A file of an older format is read as the current one, step by step, without changing it. `devpilot config migrate` shows what would change; `devpilot config migrate --write` saves it and records the migration in the journal. A file of a newer format is refused with a message to update DevPilot. Every change is validated before it is used or saved: a configuration with a problem is refused and names the setting. A setting that is not in the file gets its default, and the defaults are the safe values (delivery, team sharing and early exit off, five review cycles). Version 1 files are valid version 2 files; the new number only keeps an older DevPilot from reading a file with settings it does not know. Release 0.2.3 reads only format 1, so it refuses a file that `devpilot init` of this version wrote or that `config migrate --write` saved; see [going back](updating.md#go-back).

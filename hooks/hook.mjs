@@ -16,6 +16,7 @@ import { applyStage } from '../src/lib/bootstrap.mjs';
 import { applyInbox, recordWakeups, saveCheckpoint } from '../src/lib/engine.mjs';
 import { desktopNotices, takeNotices } from '../src/lib/notify.mjs';
 import { briefing, isContinuePrompt, stopDecision } from '../src/lib/continuation.mjs';
+import { autoRefreshKnowledge } from '../src/lib/knowledge.mjs';
 
 const out = (v) => { process.stdout.write(JSON.stringify(v)); };
 const context = (event, text) => { if (text) out({ hookSpecificOutput: { hookEventName: event, additionalContext: text } }); };
@@ -43,8 +44,13 @@ const FORGED = /\bhook\.mjs\b[^|;&\n]*\b(?:session-start|user-prompt|pre-tool|po
 function lateStart(ctx, e) {
   if (e.agent_id && active(ctx) && /^devpilot:/.test(String(e.agent_type ?? '')) && !Object.values(ctx.state.workers).some((x) => x.agentId === e.agent_id) && isCoordinator(ctx)) agentStarted(ctx, { agentId: e.agent_id, agentType: e.agent_type });
 }
-/** A generated agent declares its tools. MultiEdit and NotebookEdit count as Edit, PowerShell as Bash. Read, Grep and Glob are not checked here. */
-const outsideTools = (w, tool) => Array.isArray(w.tools) && w.tools.length > 0 && !w.tools.includes({ MultiEdit: 'Edit', NotebookEdit: 'Edit', PowerShell: 'Bash' }[tool] ?? tool);
+/**
+ * A generated agent declares its tools, and the policy can limit each kind of worker. MultiEdit and NotebookEdit count as
+ * Edit, PowerShell as Bash. Edits, shell commands, WebFetch and WebSearch are checked; Read, Grep and Glob are not.
+ */
+const outsideTools = (w, tool) => Array.isArray(w.tools) && (w.tools.length > 0 || !!w.policyTools) && !w.tools.includes({ MultiEdit: 'Edit', NotebookEdit: 'Edit', PowerShell: 'Bash' }[tool] ?? tool);
+const toolsText = (w, tool) => (w.policyTools ? `The policy allows ${w.stage ? 'a stage agent' : `a ${w.role}`} only these tools: ${w.policyTools.join(', ') || 'none'}. ${tool} is not one of them, so say in your result what is missing.` : `Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
+const WEB = ['WebFetch', 'WebSearch'];
 const last = (ctx, agent) => Object.values(ctx.state.workers).filter((x) => x.agentId === agent).at(-1) ?? null;
 const WITHDRAWN = (w) => `Your assignment ${w.id} is over (${w.status}${w.note ? `: ${clip(w.note, 200)}` : ''}). Its work may have been handed to another agent, so change nothing more. Stop and say so in one sentence.`;
 
@@ -93,6 +99,8 @@ const handlers = {
     if (['startup', 'resume'].includes(e.source) && !same && isCoordinator(ctx)) ctx.store.transact((d, emit) => interruptSession(ctx, d, emit));
     if (isCoordinator(ctx)) recordWakeups(ctx); // interrupted agents no longer count as awaited
     context('SessionStart', briefing(ctx, e.source));
+    // The knowledge model is brought up to date within a second; a refresh already running is not waited for. Never fails the start.
+    if (e.source !== 'compact') autoRefreshKnowledge(ctx, { trigger: `session ${e.source ?? 'start'}`, budgetMs: 1000 });
   },
 
   'user-prompt'(ctx, e) {
@@ -102,7 +110,7 @@ const handlers = {
     if (a && leaseHeld(ctx, ctx.state) && !isCoordinator(ctx) && !continueSession(ctx)) return context('UserPromptSubmit', `Not recorded: another session coordinates this project, so ${a.ids.join(', ')} can only be answered there.`);
     if (a) {
       const done = []; const bad = [];
-      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
+      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})${r.waiting ? `, which still needs ${r.waiting} before it counts` : ''}` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
       if (a.answer === 'approved' && a.ids.some((id) => ctx.state.approvals[id]?.kind === 'plugin' && ctx.state.approvals[id].status === 'approved')) activate(ctx);
       return context('UserPromptSubmit', `${done.length ? `The user ${a.answer} ${done.join(', ')}. This is recorded. Now run "devpilot next" and continue.` : ''}${bad.length ? ` Not recorded: ${bad.join('; ')}` : ''}`.trim());
     }
@@ -121,12 +129,19 @@ const handlers = {
       if (!w || w.untracked) return;
       if (w.status !== 'running') return deny(WITHDRAWN(w));
       if (w.role === 'reviewer') return deny('A reviewer does not change files. Report a finding instead.');
-      if (outsideTools(w, tool)) return deny(`Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
+      if (outsideTools(w, tool)) return deny(toolsText(w, tool));
       const item = ctx.state.items[w.item];
       // An agent that has not yet shown which ticket it holds may hold another of the same type, so no folder is named.
       const twin = !w.bound && Object.values(ctx.state.workers).some((x) => x.id !== w.id && x.agent === w.agent && x.toolUseId && ['reserved', 'running'].includes(x.status));
       if (item?.workspace && !rel.toLowerCase().startsWith(`${item.workspace}/`.toLowerCase())) return deny(!twin ? `Work on ${item.id} belongs in ${path.join(ctx.root, item.workspace)}. This file is outside it.` : 'Work only in the folder that your packet names. Read your packet first.');
       if (w.stage && !rel.toLowerCase().startsWith('.devpilot/docs/')) return deny('In this stage only documents in .devpilot/docs are written.');
+      return;
+    }
+    // Fetching or searching the web: refused only for an agent of DevPilot whose policy or specialization leaves it out.
+    if (WEB.includes(tool)) {
+      if (!agent) return;
+      const w = last(ctx, agent); if (!w || w.untracked || !['running', 'reserved'].includes(w.status)) return;
+      if (outsideTools(w, tool)) return deny(toolsText(w, tool));
       return;
     }
     if (tool === 'AskUserQuestion') { if (input.answers && Object.keys(input.answers).length) deny('Only the user answers questions. Ask again without answers.'); return; }
@@ -146,7 +161,7 @@ const handlers = {
       const c = String(input.command ?? ''); let w = e.cwd ? settleAgent(ctx, agent, path.resolve(e.cwd)) : null; if (!w?.bound) w = settleAgent(ctx, agent, c, { packetOnly: true }) ?? w; w = w ?? last(ctx, agent); const ours = /^devpilot:/.test(String(e.agent_type ?? ''));
       if ((!w || w.untracked) && !(ours && active(ctx))) return;
       if (w && !w.untracked && w.status !== 'running') return deny(WITHDRAWN(w));
-      if (w && !w.untracked && outsideTools(w, tool)) return deny(`Your specialization ${w.profile} does not use ${tool}. Work with the tools it names, or say in your result what is missing.`);
+      if (w && !w.untracked && outsideTools(w, tool)) return deny(toolsText(w, tool));
       if (GIT_CHANGE.test(c)) return deny('DevPilot makes commits and pushes itself after verification. Leave your changes in the working folder.');
       if (/\bdevpilot\b(?!\s+(capability\s+run|status|show|help))/.test(c.replace(/\.devpilot|devpilot-/g, ''))) return deny('Only the coordinator runs this command. Report your result in your final message.');
       if (w && !w.untracked && sharedItem(ctx, w)) { try { shellBefore(ctx, `${agent}-${e.tool_use_id ?? ''}`); } catch { /* without a note the command's files count as the user's */ } }
@@ -202,6 +217,8 @@ const handlers = {
   'session-end'(ctx, e) { if (active(ctx) && e.reason !== 'clear') { ctx.store.transact((d, emit) => { if (d.meta.coordinator?.session === ctx.session) interruptSession(ctx, d, emit); }); releaseCoordinator(ctx, `session ended (${e.reason ?? 'unknown'})`); } },
 };
 
+// The tools of an agent of the plugin that are refused when its step cannot be checked.
+const GUARDED = ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell', ...WEB];
 // Shorter than the time limits in hooks.json, so that a hook can still say what went wrong.
 const WAIT = { 'user-prompt': 40_000, 'agent-stop': 40_000 };
 const event = process.argv[2]; let root = null; let e = {};
@@ -212,7 +229,7 @@ try {
     // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
     if (!foreignState(ctx)) handlers[event](ctx, e);
     // The copy ID of an active project is gone or changed: an agent of the plugin changes nothing until "devpilot doctor" has looked.
-    else if (event === 'pre-tool' && ctx.state.meta.copy && ctx.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny('The saved state of DevPilot does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
+    else if (event === 'pre-tool' && ctx.state.meta.copy && ctx.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(e.tool_name)) deny('The saved state of DevPilot does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
     else if (event === 'session-start') out({ systemMessage: 'DevPilot: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
   } }
 } catch (err) {
@@ -220,6 +237,9 @@ try {
   process.stderr.write(`DevPilot hook "${event}" failed: ${redact(err.message)}\n`);
   // An agent of the plugin whose step could not be checked does not change anything, unless the last saved summary shows
   // that DevPilot is not active here. Other tools and the user's own work go on.
-  if (event === 'pre-tool' && root && !inactive(root) && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell'].includes(e.tool_name)) deny(`DevPilot could not check this step (${clip(redact(err.message), 200)}). ${err.code === 'LOCKED' ? 'Try again in a moment.' : 'Stop and say so in one sentence. The user can run "devpilot doctor".'}`);
+  if (event === 'pre-tool' && root && !inactive(root) && e.agent_id && /^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(e.tool_name)) deny(`DevPilot could not check this step (${clip(redact(err.message), 200)}). ${err.code === 'LOCKED' ? 'Try again in a moment.' : 'Stop and say so in one sentence. The user can run "devpilot doctor".'}`);
+  // An approval typed while DevPilot's state is locked (an extension run holds it) cannot be recorded. The prompt is held
+  // back with the reason, so the answer is not taken as given; the user types it again once the work is done.
+  else if (event === 'user-prompt' && err.code === 'LOCKED' && looksLikeAnswer(typed(e.prompt))) out({ decision: 'block', reason: 'DevPilot could not record this answer: its state is locked, for example while an extension runs. Nothing was approved or rejected. Type the answer again when that work is done.' });
   else process.exitCode = 1; // shown to the user, does not block
 }

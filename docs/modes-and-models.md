@@ -1,6 +1,6 @@
 # Workflows and models
 
-**Status: new, being verified.** Automated tests cover both features with scripted agents (`tests/modes.test.mjs`). Neither has been seen in a real Claude Code session yet.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** Automated tests cover workflows and model choice by tier with scripted agents (`tests/modes.test.mjs`); no real model was used. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 ## Workflows
 

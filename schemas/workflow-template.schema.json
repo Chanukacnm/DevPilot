@@ -1,0 +1,196 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DevPilot workflow template",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1,
+      "description": "Version of the template format"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,39}$"
+    },
+    "revision": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "description": "Your own label for this version of the template"
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    },
+    "extends": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "quick-fix",
+        "feature",
+        "full",
+        "enterprise",
+        "team",
+        "audit"
+      ],
+      "description": "The built-in workflow whose settings it starts from"
+    },
+    "stages": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "requirements",
+          "design",
+          "stack",
+          "architecture",
+          "data-model",
+          "plan",
+          "build",
+          "review",
+          "test",
+          "delivery"
+        ]
+      },
+      "uniqueItems": true,
+      "maxItems": 10,
+      "minItems": 1
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "requirements",
+          "ui-design",
+          "architecture",
+          "data-model",
+          "api-contract",
+          "plan",
+          "tests",
+          "report"
+        ]
+      },
+      "uniqueItems": true,
+      "maxItems": 8
+    },
+    "taskTypes": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "builder",
+          "backend",
+          "frontend",
+          "database",
+          "integration",
+          "documentation"
+        ]
+      },
+      "uniqueItems": true,
+      "maxItems": 6
+    },
+    "roles": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "product-owner",
+          "architecture",
+          "ui",
+          "security",
+          "migration",
+          "compliance",
+          "code-review",
+          "release",
+          "deployment"
+        ]
+      },
+      "uniqueItems": true,
+      "maxItems": 9,
+      "description": "Approval roles this template expects the policy to name people for"
+    },
+    "reviews": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cycles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        }
+      }
+    },
+    "tests": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "deliveryScope": {
+          "type": "string",
+          "enum": [
+            "affected",
+            "all"
+          ]
+        }
+      }
+    },
+    "gates": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "requirements",
+          "design",
+          "architecture",
+          "scope",
+          "task",
+          "security",
+          "release",
+          "deployment"
+        ]
+      },
+      "uniqueItems": true,
+      "maxItems": 8,
+      "minItems": 1,
+      "description": "Approvals the template asks for. scope is always one of them"
+    },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "draft": {
+          "type": "boolean"
+        }
+      }
+    },
+    "completion": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "implemented",
+          "verified",
+          "committed",
+          "delivered",
+          "merged",
+          "deployed"
+        ]
+      },
+      "uniqueItems": true,
+      "maxItems": 6,
+      "minItems": 1,
+      "description": "The states a task must reach to count as complete"
+    }
+  },
+  "required": [
+    "version",
+    "name",
+    "summary",
+    "extends",
+    "stages",
+    "gates",
+    "completion"
+  ]
+}

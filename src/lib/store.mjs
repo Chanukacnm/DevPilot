@@ -11,7 +11,7 @@ import { clone, fail, nowIso, readJson, redactDeep, sha256, shortId, sleepSync, 
 export const SCHEMA_VERSION = 1;
 // Each entry of a collection is written to the journal on its own when it changes, so data that changes often belongs in
 // a collection rather than in one meta object. A state from before a collection existed gets it empty when it is loaded.
-const COLLECTIONS = ['items', 'findings', 'reviews', 'snapshots', 'workers', 'evidence', 'runs', 'decisions', 'blockers', 'approvals', 'commits', 'prs', 'routes', 'sources', 'instructions', 'notifications', 'stages', 'sessions', 'capabilities', 'patterns', 'wakeups', 'security', 'ciFailures'];
+const COLLECTIONS = ['items', 'findings', 'reviews', 'snapshots', 'workers', 'evidence', 'runs', 'decisions', 'blockers', 'approvals', 'commits', 'prs', 'routes', 'sources', 'instructions', 'notifications', 'stages', 'sessions', 'capabilities', 'patterns', 'wakeups', 'security', 'ciFailures', 'migrations'];
 const LOCK_STALE_MS = 30_000; // for owners that cannot be checked, for example on another computer
 const LOCK_REUSED_MS = 600_000; // after this the process number must belong to another program
 

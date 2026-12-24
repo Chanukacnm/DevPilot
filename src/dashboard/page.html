@@ -17,7 +17,7 @@ section { background: var(--card); border: 1px solid var(--line); border-radius:
 .soft { color: var(--soft); } .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
 .bar { height: 10px; border-radius: 5px; background: var(--track); overflow: hidden; margin: 12px 0; } .bar i { display: block; height: 100%; background: var(--accent); }
 .facts { display: flex; flex-wrap: wrap; gap: 6px 22px; } .facts b { font-variant-numeric: tabular-nums; }
-table { width: 100%; border-collapse: collapse; } th { text-align: left; font-weight: 500; color: var(--soft); } th, td { padding: 5px 12px 5px 0; border-top: 1px solid var(--line); vertical-align: top; } tr:first-child th { border-top: 0; } td { overflow-wrap: anywhere; } td.id { white-space: nowrap; font-variant-numeric: tabular-nums; }
+table { width: 100%; border-collapse: collapse; } th { text-align: left; font-weight: 500; color: var(--soft); } th, td { padding: 5px 12px 5px 0; border-top: 1px solid var(--line); vertical-align: top; } tr:first-child th { border-top: 0; } td { overflow-wrap: break-word; } td.id { white-space: nowrap; font-variant-numeric: tabular-nums; }
 ul { margin: 0; padding: 0; list-style: none; } li { padding: 6px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; } li:first-child { border-top: 0; padding-top: 0; }
 button { font: inherit; color: var(--accent); background: none; border: 0; padding: 6px 0 0; cursor: pointer; } button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 code { font-size: 13px; } a { color: var(--accent); }
@@ -37,6 +37,7 @@ pre { margin: 6px 0; padding: 8px 10px; background: var(--bg); border: 1px solid
 <div id="top"></div>
 <div id="design" hidden></div>
 <div id="body"></div>
+<div id="more"></div>
 </main>
 <script>
 'use strict';
@@ -88,8 +89,9 @@ function draw() {
 }
 // ---- Design Studio and Architecture Studio ----
 // Every artifact is untrusted: an agent wrote it. Its text is shown as text, SVG only through <img> (which runs no script),
-// Mermaid as its source (no diagram library is bundled), and the prototype in a frame sandboxed to an opaque origin, which
-// the server's own sandbox policy repeats. Nothing here can approve: approvals are typed in Claude Code.
+// Mermaid drawn by the server's built-in renderer and also shown through <img>, with its source as text beside it, and the
+// prototype in a frame sandboxed to an opaque origin, which the server's own sandbox policy repeats. Nothing here can
+// approve: approvals are typed in Claude Code.
 const DEVICES = { desktop: ['Desktop', 1280], tablet: ['Tablet', 834], mobile: ['Mobile', 390] }; const FRAME_H = 720;
 const S = { design: null, sig: '', loading: false, again: false, run: 0, files: new Map(), pick: {}, device: 'desktop', theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light', screen: '', url: '' };
 const P = {}; const box = document.getElementById('design');
@@ -126,10 +128,10 @@ async function loadDesign() {
 function skeleton() {
   P.frame = el('iframe', { sandbox: 'allow-scripts', title: 'Prototype with made-up data, sandboxed', referrerpolicy: 'no-referrer' });
   P.stage = el('div', { class: 'proto' }, P.frame);
-  for (const k of ['head', 'list', 'tools', 'protoNote', 'screens', 'system', 'aList', 'diagrams', 'data', 'api']) P[k] = el('div');
+  for (const k of ['head', 'list', 'dChanges', 'tools', 'protoNote', 'screens', 'system', 'aList', 'aChanges', 'diagrams', 'data', 'api']) P[k] = el('div');
   P.tools.className = 'tools';
-  P.ds = el('section', { id: 'design-studio' }, el('h2', {}, 'Design Studio'), P.head, P.list, P.tools, P.protoNote, P.stage, P.screens, P.system);
-  P.as = el('section', { id: 'architecture-studio' }, el('h2', {}, 'Architecture Studio'), P.aList, P.diagrams, P.data, P.api);
+  P.ds = el('section', { id: 'design-studio' }, el('h2', {}, 'Design Studio'), P.head, P.list, P.dChanges, P.tools, P.protoNote, P.stage, P.screens, P.system);
+  P.as = el('section', { id: 'architecture-studio' }, el('h2', {}, 'Architecture Studio'), P.aList, P.aChanges, P.diagrams, P.data, P.api);
   box.replaceChildren(P.ds, P.as); addEventListener('resize', fit);
 }
 function fit() {
@@ -139,6 +141,33 @@ function fit() {
 /** The prototype reads its theme and screen from the address: #theme=light|dark&screen=S-n. Changing only that does not reload it. */
 function frameTo(url) { if (!url) { P.stage.hidden = true; return; } P.stage.hidden = false; const u = `${url}#${new URLSearchParams({ theme: S.theme, ...(S.screen ? { screen: S.screen } : {}) })}`; if (u !== S.url) { S.url = u; P.frame.src = u; } fit(); }
 function seg(name, options, value, set) { return el('span', { class: 'seg', role: 'group', 'aria-label': name }, options.map(([k, text]) => el('button', { type: 'button', 'aria-pressed': String(k === value), onclick: () => { set(k); drawDesign(); } }, text))); }
+/** What changed since the version before: files, and the IDs of JSON files. Only paths and IDs: the server never sends contents. */
+function changeText(v) {
+  const c = v?.changes; if (!c) return v?.v === 1 ? 'The first version.' : '';
+  const part = (name, x) => (x?.count ? `${name} ${arr(x.list).map((y) => str(y, 120)).join(', ')}${x.count > arr(x.list).length ? ` and ${x.count - arr(x.list).length} more` : ''}` : '');
+  const three = (o) => [part('added', o?.added), part('removed', o?.removed), part('changed', o?.changed)].filter(Boolean).join('; ');
+  const ids = c.ids ? (three(c.ids) || 'none changed') : c.compared === false ? 'not compared: a file is not as it was recorded' : '';
+  return `Since v${Number(c.from)}: files ${three(c.files) || 'unchanged'}${ids ? `. IDs ${ids}` : ''}.`;
+}
+const sevTone = (s) => ({ critical: 'bad', high: 'bad', medium: 'warn' }[s] ?? 'soft');
+/** The latest round of the design review of an artifact, with its findings, next to the artifact. */
+function reviewBlock(r) {
+  if (!r) return el('p', { class: 'soft' }, 'No design review for this artifact in this project.');
+  return el('div', {}, el('p', {}, el('b', {}, str(r.title, 80)), ` ${label(r.status)}, ${Number(r.rounds) || 0} round(s)${r.verdict ? `, latest verdict: ${label(r.verdict)}` : ''}${r.at ? ` (${str(r.at, 16).replace('T', ' ')})` : ''}`),
+    arr(r.findings).length ? el('ul', {}, arr(r.findings).map((f) => el('li', {}, el('span', { class: sevTone(f.severity) }, `${str(f.severity, 20)} `), str(f.title, 300), el('div', { class: 'soft' }, `Expected: ${str(f.expected, 600)} Found: ${str(f.actual, 600)}${f.correction ? ` Correction: ${str(f.correction, 600)}` : ''}`)))) : el('p', { class: 'soft' }, r.at ? 'No findings in the latest round.' : 'Not reviewed yet.'),
+    r.more ? el('p', { class: 'soft' }, `${Number(r.more)} more finding(s) not listed.`) : '', arr(r.remarks).length ? el('p', { class: 'soft' }, `Remarks passed on: ${arr(r.remarks).map((x) => str(x, 400)).join(' · ')}`) : '');
+}
+/** For each artifact: the version shown, its change summary and the summary the engine stored, and its design review. */
+function versionsBlock(by, ver, ids) {
+  const seen = new Set(); const out = [];
+  for (const id of ids.filter((x) => by[x])) {
+    const a = by[id]; const v = ver(id); const r = a.review; const key = r?.stage ?? id;
+    out.push(el('div', {}, el('h3', {}, `${str(a.title, 80)}: versions`), el('p', {}, arr(a.versions).flatMap((x, i) => [i ? ' · ' : '', `v${x.v} ${label(x.status)}${x.v === a.current ? ' (current)' : ''}`])),
+      el('p', {}, el('b', {}, `v${v.v}: `), changeText(v), v.summary ? el('div', { class: 'soft' }, str(v.summary, 500)) : ''), seen.has(key) ? el('p', { class: 'soft' }, `Design review: see ${str(r?.title ?? '', 80)} above.`) : reviewBlock(r)));
+    seen.add(key);
+  }
+  return out;
+}
 const leafCount = (x, depth = 0) => (x && typeof x === 'object' && depth < 8 ? Object.values(x).reduce((n, y) => n + leafCount(y, depth + 1), 0) : 1);
 
 async function drawDesign() {
@@ -161,7 +190,8 @@ async function drawDesign() {
     // Only next to the versions a pending design request asks about: the ID in the manifest may belong to another request.
     const asks = arr(data?.approvals).some((x) => x?.id === v.approval && x.kind === 'design' && x.items?.artifacts && typeof x.items.artifacts === 'object' && Object.hasOwn(x.items.artifacts, id) && x.items.artifacts[id] === v.v);
     const approval = v.status === 'awaiting-approval' && v.approval && asks ? el('span', {},'Answer in Claude Code: ', el('code', {}, `approve ${v.approval}`), ' or ', el('code', {}, `reject ${v.approval} …`)) : v.approval ? `${v.approval}` : '';
-    return [a.title, pickV, badge(v.status), approval, el('span', {}, v.files.flatMap((f, i) => [i ? ', ' : '', openLink(id, v.v, f.path)]))];
+    const stale = v.stale && typeof v.stale === 'object' ? el('div', { class: 'soft' }, `Built on an older ${str(v.stale.id, 40)}: v${Number(v.stale.v) || '?'} is newer`) : '';
+    return [a.title, pickV, el('span', {}, badge(v.status), stale), approval, el('span', {}, v.files.flatMap((f, i) => [i ? ', ' : '', openLink(id, v.v, f.path)]))];
   });
   const head = ['Artifact', 'Version', 'Status', 'Approval', 'Files (open as text or sandboxed)'];
 
@@ -170,6 +200,7 @@ async function drawDesign() {
     el('p', { class: 'soft' }, `Gates: ${arr(d.gates).map((g) => `${g.gate} ${label(g.status)}${g.approval ? ` (${g.approval})` : ''}`).join(' · ') || 'none'}.${d.interface ? ` Interface: ${label(d.interface.kind)}${d.interface.reason ? `, ${d.interface.reason}` : ''}.` : ''}`));
   const prd = ver('requirements');
   fill(P.list, table(head, rows(['requirements', 'ui-design']), 'No requirements or screens stored yet'), prd?.requirements?.length ? el('p', { class: 'soft' }, `Requirements in the PRD (v${prd.v}): ${prd.requirements.join(', ')}`) : '');
+  fill(P.dChanges, versionsBlock(by, ver, ['requirements', 'ui-design']));
   const proto = ui?.files.find((f) => f.type === 'html');
   const screens = arr(screensDoc?.screens).filter((s) => /^S-\d{1,5}$/.test(str(s?.id))); if (S.screen && !screens.some((s) => s.id === S.screen)) S.screen = '';
   fill(P.tools, ...(proto ? [seg('Device width', Object.entries(DEVICES).map(([k, [n, w]]) => [k, `${n} ${w}`]), S.device, (k) => { S.device = k; }), seg('Theme', [['light', 'Light'], ['dark', 'Dark']], S.theme, (k) => { S.theme = k; }),
@@ -186,12 +217,20 @@ async function drawDesign() {
     el('p', { class: 'soft' }, tokens.length ? `Tokens: ${tokens.slice(0, 20).map(([k, v]) => `${str(k, 40)} (${leafCount(v)})`).join(', ')}` : 'tokens.json lists no tokens')] : '');
 
   // Architecture Studio
-  fill(P.aList, table(head, rows(['architecture', 'data', 'api']), 'No architecture, data model or API stored yet'));
+  fill(P.aList, table(head, rows(['architecture', 'data', 'api', 'deployment']), 'No architecture, data model, API or deployment design stored yet'));
+  fill(P.aChanges, versionsBlock(by, ver, ['architecture', 'data', 'api', 'deployment']));
   const svgs = new Set(diagramFiles.filter(([, , f]) => f.type === 'svg').map(([id, , f]) => `${id}/${f.path.replace(/\.svg$/i, '')}`));
   fill(P.diagrams, el('h3', {}, 'Diagrams'), ...(diagramFiles.length ? diagramFiles.map(([id, v, f]) => {
     const name = `${id}/${f.path.replace(/\.(svg|mmd)$/i, '')}`;
     if (f.type === 'svg') return el('figure', {}, el('img', { src: aurl(id, v, f.path), alt: `Diagram ${f.path}`, referrerpolicy: 'no-referrer' }), el('figcaption', {}, `${f.path} (v${v})`));
-    if (f.type === 'mermaid') { const t = src[`${id}/${f.path}`]; const shown = el('details', svgs.has(name) ? {} : { open: '' }, el('summary', {}, `${f.path} (v${v}): Mermaid source${svgs.has(name) ? ' of the picture above' : ''}. Shown as text: no diagram library is bundled`), el('pre', {}, t ?? 'The file could not be read.')); return shown; }
+    if (f.type === 'mermaid') {
+      const t = src[`${id}/${f.path}`]; const source = el('details', {}, el('summary', {}, `${f.path} (v${v}): Mermaid source${svgs.has(name) ? ' of the picture above' : ''}, as text`), el('pre', {}, t ?? 'The file could not be read.'));
+      if (svgs.has(name)) return source;
+      // Drawn by the server from the same checked file, and shown through <img>. What it cannot draw comes back as text.
+      const drawn = `${aurl(id, v, f.path)}?view=svg`; const fig = el('figure', {});
+      const img = el('img', { src: drawn, alt: `Diagram ${f.path}, drawn from its Mermaid source`, referrerpolicy: 'no-referrer', onerror: () => fetch(drawn).then((r) => (r.ok ? r.text() : null)).catch(() => null).then((x) => fill(fig, el('pre', {}, x ?? t ?? 'The file could not be read.'), el('figcaption', {}, `${f.path} (v${v}): not drawn, shown as its Mermaid source`))) });
+      fill(fig, img, el('figcaption', {}, `${f.path} (v${v}), drawn from its Mermaid source by DevPilot's simple built-in renderer`), source); return fig;
+    }
     return '';
   }) : [el('span', { class: 'soft' }, 'No diagrams stored yet')]),
   arch?.ids?.decisions?.length ? el('p', {}, 'Decisions: ', arch.ids.decisions.flatMap((x, i) => [i ? ', ' : '', has('architecture', `adr/${x}.md`) ? openLink('architecture', arch.v, `adr/${x}.md`, x) : x])) : '');
@@ -206,10 +245,62 @@ async function drawDesign() {
     : el('p', {}, `Endpoints in API_CONTRACTS.md: ${arr(api.ids?.endpoints).join(', ') || 'none'}. `, has('api', 'API_CONTRACTS.md') ? openLink('api', api.v, 'API_CONTRACTS.md', 'Open it as text') : '')) : el('span', { class: 'soft' }, 'No API contract stored yet'));
 }
 
+// ---- Graph, knowledge, security, policies, team and audit ----
+// Read only, like everything above: the answer of /api/views and nothing else. Commands to change anything are named, never run.
+const V = { views: null, sig: '', loading: false, again: false }; const more = document.getElementById('more');
+async function loadViews() {
+  if (V.loading) { V.again = true; return; } V.loading = true;
+  try { const r = await fetch('/api/views'); const t = await r.text(); if (r.ok && t !== V.sig) { V.sig = t; V.views = JSON.parse(t); drawMore(); } } catch { /* the next update tries again */ }
+  V.loading = false; if (V.again) { V.again = false; loadViews(); }
+}
+const counted = (o) => Object.entries(o && typeof o === 'object' ? o : {}).sort((x, y) => y[1] - x[1]).map(([k, n]) => `${Number(n)} ${str(k, 40)}`).join(', ') || 'none';
+const failed = (x, what) => el('span', { class: 'bad' }, `${what} cannot be read: ${str(x.error, 300)}`);
+const secs = (ms) => (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? (ms < 10000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms / 1000)} s`) : '');
+/** One check's latest result as the engine recorded it: a pass on a retry is not a plain pass, and flaky never counts as passing. */
+const resultText = (e) => (e.state === 'FLAKY' ? 'flaky: does not count as passing' : e.outcome === 'passed-on-retry' && e.state === 'PASSED' ? 'passed on a retry' : label(e.state));
+const resultTone = (e) => (e.state === 'FLAKY' || e.outcome === 'passed-on-retry' ? 'warn' : { PASSED: 'ok', VALID_REUSED: 'ok', FAILED: 'bad' }[e.state] ?? 'soft');
+const resultDetails = (e) => el('span', {}, [e.counts ? `${Number(e.counts.passed) || 0} passed, ${Number(e.counts.failed) || 0} failed` : '', str(e.failureClass, 40) && !(e.failureClass === 'flaky' && e.state === 'FLAKY') ? `${label(e.failureClass)} failure` : '',
+  Number.isInteger(e.attempts) && e.attempts > 1 ? `${e.attempts} attempts` : '', secs(e.elapsedMs)].filter(Boolean).join(' · '), e.failureReason ? el('div', { class: 'soft' }, str(e.failureReason, 300)) : '');
+function drawMore() {
+  const v = V.views; if (!v || v.error) { more.replaceChildren(); return; }
+  const g = v.graph; const k = g?.knowledge; const s = v.security; const p = v.policies; const t = v.team; const a = v.audit;
+  const graphCard = card('Dependency graph', !g ? el('span', { class: 'soft' }, 'No graph yet') : g.error ? failed(g, 'The graph') : [
+    el('p', {}, `Elements: ${counted(g.summary?.nodes)}`), el('p', {}, `Links: ${counted(g.summary?.edges)}`), g.truncated ? el('p', { class: 'warn' }, 'Large graph: /api/graph lists only part of it.') : '',
+    arr(g.incomplete).length ? el('p', { class: 'warn' }, `Incomplete, so impact is widened where it matters: ${arr(g.incomplete).map((x) => str(x)).join('; ')}`) : '',
+    el('h3', {}, 'Possible conflicts'), el('p', { class: 'soft' }, 'Unfinished tasks that each name the same design element and do not wait for each other. They run one after the other.'), table(['Tasks', 'Both build'], arr(g.conflicts).map((c) => [arr(c.tasks).join(' and '), str(c.shared)]), 'None between unfinished tasks'),
+    el('h3', {}, 'Impact of design revisions'), arr(g.recheck).length ? el('ul', {}, arr(g.recheck).map((r) => el('li', {}, `${str(r.gate, 40)}: re-check approvals ${arr(r.approvals).join(', ') || 'none'}; tasks ${arr(r.tasks).map((x) => x.id).join(', ') || 'none'}`))) : el('span', { class: 'soft' }, 'Nothing to re-check'),
+    el('p', { class: 'soft' }, 'The impact of one ID or file: devpilot impact <ID or file>. Trace a requirement: devpilot graph trace <ID>.')]);
+  const knowledgeCard = card('Knowledge', !k ? el('span', { class: 'soft' }, 'No knowledge yet') : [el('div', { class: 'facts' }, sfact('version', Number(k.version) || 0), sfact('facts', Number(k.facts) || 0), sfact('stale', Number(k.stale) || 0, k.stale ? 'warn' : '')),
+    el('p', { class: k.missing || k.damaged ? 'warn' : 'soft' }, k.damaged ? `Damaged: ${str(k.damaged)}` : k.missing ? 'Not built yet. Build it with: devpilot knowledge refresh' : `Built ${str(k.builtAt, 16).replace('T', ' ')}.${arr(k.outdated).length ? ` Inputs changed since for: ${arr(k.outdated).join(', ')}.` : ''} Stale facts are shown as stale, never refreshed here.`)]);
+  // A finding waiting for its re-review still holds delivery; "blocking" counts every finding the gate holds on.
+  const holding = Number.isInteger(s?.blocking) ? s.blocking : (Number(s?.counts?.open) || 0) + (Number(s?.counts?.review) || 0); const due = arr(s?.requiredScans).map((x) => `${str(x?.kind, 30)} ${x?.missing ? 'never run' : 'incomplete'}`);
+  const secCard = card('Security findings', !s ? '' : s.error ? failed(s, 'The findings') : [el('div', { class: 'facts' }, sfact('open', Number(s.counts?.open) || 0, s.counts?.open ? 'bad' : ''), sfact('waiting for a re-review', Number(s.counts?.review) || 0, s.counts?.review ? 'bad' : ''), sfact('accepted', Number(s.counts?.accepted) || 0, s.counts?.accepted ? 'warn' : ''), sfact('fixed', Number(s.counts?.fixed) || 0, 'soft')),
+    el('p', { class: holding ? 'bad' : due.length ? 'warn' : 'ok' }, holding ? `${holding} finding(s) hold delivery under the policy.` : due.length ? 'No finding holds delivery.' : 'No finding holds delivery, and every required scan is recorded.', due.length ? ` Required scans that hold delivery: ${due.join(', ')}.` : '', ' The full gate: devpilot security.'),
+    table(['Scan', 'Last run', 'Findings'], arr(s.scans).map((x) => [str(x.kind, 30), x.at ? `${str(x.at, 16).replace('T', ' ')}${x.complete ? '' : ' (incomplete)'}` : 'never', x.at ? String(Number(x.findings) || 0) : '']), ''),
+    table(['Finding', 'Severity', 'Title', 'Status'], arr(s.findings).map((f) => [str(f.id, 40), el('span', { class: sevTone(f.severity) }, str(f.severity, 20)), el('span', {}, str(f.title), f.remediation ? el('div', { class: 'soft' }, `Remedy: ${str(f.remediation, 300)}`) : ''), `${f.status === 'accepted' ? `accepted until ${str(f.until, 10)} (${str(f.approval, 20)})` : f.status === 'fix-review' ? `waiting for the re-review of ${str(f.task, 40) || 'its fix task'}` : label(f.status)}${f.above ? `, above the policy limit (${str(s.limit, 20)}): holds delivery` : ''}`]), 'No open or accepted findings'),
+    el('p', { class: 'soft' }, 'A risk is accepted only by your typed answer in Claude Code, never here.')]);
+  const showPolicies = p && (p.error || p.any || arr(p.violations).length || p.recorded);
+  const policyCard = showPolicies ? card('Policies', p.error ? failed(p, 'The policies') : [el('p', {}, `Organization policy: ${p.organization ? `${str(p.organization.file, 120)}${p.organization.revision ? ` (revision ${str(p.organization.revision, 40)})` : ''}${p.organization.readable ? '' : ', cannot be used'}` : 'none'}. Project policy: ${p.project ? `in the settings${p.project.revision ? ` (revision ${str(p.project.revision, 40)})` : ''}` : 'none'}.`),
+    el('p', {}, `Security gate: findings above ${str(p.settings?.maxAllowedSeverity, 20)} hold delivery; risk acceptance ${p.settings?.allowRiskAcceptance ? `allowed for at most ${Number(p.settings.maxAcceptanceDays) || 0} day(s), by you only` : 'not allowed'}; required scans: ${arr(p.settings?.scans).join(', ') || 'none'}.`),
+    arr(p.violations).length ? el('ul', {}, arr(p.violations).map((x) => el('li', { class: 'bad' }, str(x.message, 400))), Number(p.more) > 0 ? el('li', { class: 'bad' }, `${Number(p.more)} more: devpilot policy check`) : '') : el('p', { class: 'ok' }, 'No violations.'),
+    el('p', { class: 'soft' }, `The violations that hold delivery, as devpilot policy check counts them.${p.checkedAt ? ` Project files checked ${time(p.checkedAt)}.` : ''}`),
+    el('p', { class: 'soft' }, p.recorded ? `Recorded in the journal ${str(p.recorded.at, 16).replace('T', ' ')}${p.recorded.approval ? `, approved by you in ${str(p.recorded.approval, 20)}` : ''}${p.recorded.current ? '' : '. It differs from the policy now: run devpilot policy check'}.` : 'Not recorded in the journal yet.')]) : '';
+  const teamCard = t ? card('Team', t.error ? el('p', { class: 'bad' }, str(t.error, 300)) : '', el('p', { class: 'soft' }, `${t.synced ? `Last synchronized ${time(t.synced)}` : 'Not synchronized yet'}. You are ${str(t.developer, 40) || 'not named'}.${t.sharedRemaining !== null && t.sharedRemaining !== undefined ? ` Shared workers left: ${Number(t.sharedRemaining)}.` : ''}`),
+    table(['Developer', 'Workers', 'Tasks', 'Active'], arr(t.members).map((m) => [str(m.developer, 40), String(Number(m.workers) || 0), arr(m.items).join(', '), m.active ? 'yes' : 'no']), 'No one on the team branch yet'),
+    arr(t.conflicts).length ? el('p', { class: 'warn' }, `Held by someone else while worked on here: ${arr(t.conflicts).join(', ')}`) : '', arr(t.handedToMe).length ? el('p', {}, `Handed to you: ${arr(t.handedToMe).join(', ')}`) : '') : '';
+  const auditCard = card('Audit trail', !a ? '' : a.error ? failed(a, 'The journal') : [el('p', { class: a.ok ? 'ok' : 'bad' }, a.ok ? 'The hash chain of the journal is intact.' : `The hash chain is broken: ${Number(a.breaks) || 0} break(s).${a.torn ? ' The last entry is torn.' : ''}`),
+    el('div', { class: 'facts' }, sfact('entries', Number(a.entries) || 0), sfact('hashed', Number(a.hashed) || 0)), el('p', { class: 'soft' }, `Head ${str(a.head, 16) || 'none yet'}. Check it against a saved head with devpilot audit verify --anchor <hash>; export with devpilot audit export.`)]);
+  const tests = arr(v.tests).filter((e) => typeof e?.unit === 'string');
+  const testsCard = card('Latest check results', table(['Check', 'Result', 'Details', 'Task'], tests.slice(0, 20).map((e) => [str(e.unit, 80), el('span', { class: resultTone(e) }, resultText(e)), resultDetails(e), str(e.item, 40)]), 'No check has run yet'),
+    tests.length > 20 ? el('p', { class: 'soft' }, `${tests.length - 20} more: devpilot status`) : '');
+  const cards = [graphCard, knowledgeCard, secCard, policyCard, testsCard, auditCard, teamCard].filter(Boolean);
+  fill(more, cards.map((x, i) => (i % 2 ? null : el('div', { class: 'two' }, x, cards[i + 1] ?? ''))).filter(Boolean));
+}
+
 const live = document.getElementById('live'); const es = new EventSource('/events');
-es.onmessage = (e) => { data = JSON.parse(e.data); live.textContent = `Updated ${time(data.at ?? Date.now())}`; live.className = 'soft'; draw(); if (data.design?.enabled) loadDesign(); else box.hidden = true; };
+es.onmessage = (e) => { data = JSON.parse(e.data); live.textContent = `Updated ${time(data.at ?? Date.now())}`; live.className = 'soft'; draw(); loadViews(); if (data.design?.enabled) loadDesign(); else box.hidden = true; };
 es.onerror = () => { live.textContent = 'Connection lost. The figures may be out of date'; live.className = 'warn'; };
-loadDesign(); // at once, beside the first update
+loadDesign(); loadViews(); // at once, beside the first update
 </script>
 </body>
 </html>

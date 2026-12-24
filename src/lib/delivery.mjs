@@ -20,6 +20,8 @@ import { linkShared, unlinkShared } from './workspace.mjs';
 import { registerForeign } from './commit.mjs';
 import { acceptedRisks, deliveryGate } from './security.mjs';
 import { ciHeld, closeCiFailures, followChecks } from './ci-failures.mjs';
+import { migrationDeliveryGate } from './migrations.mjs';
+import { contractGate } from './api-changes.mjs';
 
 export const deliveryEnabled = (ctx, d) => ctx.config.mode !== 'advisory' && ctx.config.delivery.authorized && ctx.config.delivery.provider !== 'none' && ctx.config.delivery.routes.length > 0 && scopeApproval(ctx, d).current.length > 0;
 const DELIVERABLE = new Set(['verified', 'accepted']);
@@ -225,6 +227,8 @@ async function open(ctx, provider, route) {
   if (unfinished) {
     // The security policy may have changed since the intention was saved, so the resumed delivery passes the same gate.
     if (!deliveryGate(ctx, route).ok) return { changed: false, what: 'held by the security policy' };
+    if (!migrationDeliveryGate(ctx, route, { base: unfinished.base, head: unfinished.head }).ok) return { changed: false, what: 'held by migration governance' };
+    if (!contractGate(ctx, route).ok) return { changed: false, what: 'held by an unapproved breaking API change' };
     if (unfinished.pushes) push(ctx, unfinished.head, unfinished.branch);
     const pr = await ensurePr(ctx, provider, unfinished); record(ctx, unfinished.key, pr); return { changed: true, what: `pull request ${pr.url || pr.id}` };
   }
@@ -243,6 +247,10 @@ async function open(ctx, provider, route) {
   if (!plan.taken.length) { ctx.store.transact((x) => { routeState(x, route.id).stuck = plan.held.length ? queueMark(queueOf(ctx, x, route)) : null; }); return { changed: plan.present.length > 0, what: plan.held.length ? 'the waiting commits cannot be delivered yet' : 'already delivered' }; }
   // The security policy: unresolved findings, required scans and policy violations hold delivery (see security.mjs).
   if (!deliveryGate(ctx, route).ok) return { changed: false, what: 'held by the security policy' };
+  // Destructive migrations and changes to migration history wait for the user's typed approval (see migrations.mjs).
+  if (!migrationDeliveryGate(ctx, route, { base: target, head: plan.tip }).ok) return { changed: false, what: 'held by migration governance' };
+  // A breaking change to the approved API contract waits for the user's typed approval of exactly that change.
+  if (!contractGate(ctx, route).ok) return { changed: false, what: 'held by an unapproved breaking API change' };
   // Safety checks on exactly what leaves this machine.
   if (!relay) safeToPush(ctx, target, plan);
   const tree = ctx.git.tree(plan.tip);
@@ -363,6 +371,10 @@ export async function amendNow(ctx, key, items) {
   try { safeToPush(ctx, rec.head, plan); } catch (e) { stop(e.code, e.message); }
   const gate = deliveryGate(ctx, ctx.config.delivery.routes.find((r) => r.id === rec.route) ?? { id: rec.route, target: rec.target });
   if (!gate.ok) stop('SECURITY_POLICY', `The pull request was not extended, because the security policy holds delivery: ${gate.reasons.slice(0, 3).map((r) => r.text).join('; ')}. See: devpilot security`);
+  const mig = migrationDeliveryGate(ctx, ctx.config.delivery.routes.find((r) => r.id === rec.route) ?? { id: rec.route, target: rec.target }, { base: rec.base, head: plan.tip });
+  if (!mig.ok) stop('MIGRATION_GOVERNANCE', `The pull request was not extended, because migration governance holds delivery: ${mig.reasons.slice(0, 3).map((r) => r.text).join('; ')}. See: devpilot migrations check`);
+  const api = contractGate(ctx, ctx.config.delivery.routes.find((r) => r.id === rec.route) ?? { id: rec.route, target: rec.target });
+  if (!api.ok) stop('BREAKING_API_CHANGE', `The pull request was not extended: ${api.reasons[0].text}. ${api.reasons[0].remedy}`);
   const checks = ctx.config.tests.units.length || ctx.config.tests.discover.length ? await checkCombined(ctx, { base: rec.base, head: plan.tip }) : null;
   if (checks?.failed.length) stop('CHECKS_FAILED', `The pull request was not extended, because these checks fail with the added tasks: ${checks.failed.map((f) => f.unit).slice(0, 5).join(', ')}. Correct them, then ask again.`);
   ctx.store.transact((x) => { x.prs[key].amending = { tip: plan.tip, taken: plan.taken }; });

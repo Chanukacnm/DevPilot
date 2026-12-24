@@ -64,6 +64,22 @@ const UNSAFE_ID = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)|\.\.|\.$|\.lock$/i;
 /** Fields that trace a task to the design. Each names IDs of the current design versions. */
 export const DESIGN_REFS = ['screens', 'components', 'entities', 'dtos', 'endpoints', 'architecture'];
 
+/** The layers a task builds when it does not say: from its role, and from the design IDs it names. */
+const ROLE_LAYERS = { frontend: ['ui'], backend: ['api'], database: ['data'], integration: ['integration'] };
+const REF_LAYERS = { screens: ['ui'], components: ['ui'], endpoints: ['api'], entities: ['data', 'model'], dtos: ['model'] };
+/** The layers a task builds: its own "layer" or "layers", or else what its role and the design IDs it names say. */
+export function taskLayers(it) {
+  const own = uniq([...asArray(it.layer), ...asArray(it.layers)].filter(Boolean)); if (own.length) return own;
+  return uniq([...(ROLE_LAYERS[it.role] ?? []), ...Object.entries(REF_LAYERS).flatMap(([k, l]) => (asArray(it[k]).length ? l : []))]);
+}
+/** A feature is a story (or epic) that is one user-visible feature, or that names the layers it spans. */
+export const isFeature = (it) => !!it && (it.feature === true || (['epic', 'story'].includes(it.kind) && asArray(it.layers).length > 0));
+/** The tasks below a feature, and for each layer it names the tasks that build that layer. */
+export function featureLayers(items, feature, all = leaves(items)) {
+  const tasks = all.filter((l) => l.id !== feature.id && ancestors(items, l).some((n) => n.id === feature.id));
+  return { tasks, layers: uniq(asArray(feature.layers)).map((layer) => ({ layer, tasks: tasks.filter((l) => taskLayers(l).includes(layer)).map((l) => l.id) })) };
+}
+
 /** `known`: the IDs of the current design, by kind. When it is given, every design ID a task names must be in it. */
 export function checkPlan(plan, existing = {}, { known = null } = {}) {
   const errors = validate(loadSchema('plan'), plan);
@@ -103,6 +119,10 @@ export function checkPlan(plan, existing = {}, { known = null } = {}) {
     if (!asArray(merged.tests).length && merged.role !== 'documentation') warnings.push(`${it.id}: names no tests`);
     if ((merged.estimateMinutes ?? 0) > 60) warnings.push(`${it.id}: estimated at ${merged.estimateMinutes} minutes. Consider splitting it`);
   }
+  // Every layer a feature names needs a task that builds it, or the feature never counts as implemented (see featureState).
+  const touched = new Set(plan.items.flatMap((it) => ancestors(items, items[it.id]).map((n) => n.id)));
+  const all = leaves(items);
+  for (const f of Object.values(items).filter((x) => isFeature(x) && touched.has(x.id))) for (const l of featureLayers(items, f, all).layers) if (!l.tasks.length) warnings.push(`${f.id}: the feature names the layer "${l.layer}", and no task below it builds that layer. Until a task with "layer": "${l.layer}" is added or the layer is taken out, the feature is never implemented`);
   if (!errors.length) {
     const cycle = findCycle(items);
     if (cycle) errors.push(`Dependencies form a loop: ${cycle.join(' → ')}`);

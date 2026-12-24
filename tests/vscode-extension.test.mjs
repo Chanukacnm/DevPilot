@@ -118,7 +118,7 @@ test('the extension packs into a VSIX that VS Code can read, with every file it 
   const source = fs.readFileSync(path.join(ext, 'extension.js'), 'utf8');
   for (const id of declared) assert.ok(source.includes(`'${id}'`), `${id} is implemented`);
   for (const m of Object.values(pkg.contributes.menus).flat()) assert.ok(declared.includes(m.command), m.command);
-  for (const id of new Set(source.match(/devpilot\.[a-zA-Z]+(?=['"])/g))) if (!['devpilot.state', 'devpilot.multiRoot', 'devpilot.status', 'devpilot.designEnabled'].includes(id) && !id.startsWith('devpilot.overview') && !Object.keys(pkg.contributes.views.devpilot.reduce((a, v) => ({ ...a, [v.id]: 1 }), {})).includes(id) && !Object.keys(pkg.contributes.configuration.properties).includes(id)) assert.ok(declared.includes(id), `${id} is declared`);
+  for (const id of new Set(source.match(/devpilot\.[a-zA-Z]+(?=['"])/g))) if (!['devpilot.state', 'devpilot.multiRoot', 'devpilot.status', 'devpilot.designEnabled', 'devpilot.teamEnabled'].includes(id) && !id.startsWith('devpilot.overview') && !Object.keys(pkg.contributes.views.devpilot.reduce((a, v) => ({ ...a, [v.id]: 1 }), {})).includes(id) && !Object.keys(pkg.contributes.configuration.properties).includes(id)) assert.ok(declared.includes(id), `${id} is declared`);
   // The same files give the same package.
   const again = tempDir(t); spawnSync(process.execPath, [path.join(ext, 'scripts', 'package.mjs'), again]); assert.ok(Buffer.compare(bytes, fs.readFileSync(path.join(again, path.basename(file)))) === 0);
 });
@@ -218,16 +218,17 @@ test('the Design Studio tree is built from the status service\'s real design ans
   await c.connect(); assert.ok(await until(() => c.design && Object.keys(c.design.docs).length === 4), 'the design and its four named files arrive');
   assert.deepEqual(Object.keys(c.design.docs).sort(), ['api/1/api/openapi.json', 'data/1/models.json', 'ui-design/1/components.json', 'ui-design/1/screens.json']);
   const nodes = model.designNodes(c.overview, c.design); const all = flat(nodes); const by = (id) => all.find((n) => n.id === id);
-  assert.deepEqual(nodes.map((n) => n.id), ['design/coverage', 'design/requirements', 'design/ui', 'design/system', 'design/architecture', 'design/data', 'design/api']);
-  assert.deepEqual(nodes.slice(1).map((n) => n.label), ['Requirements (PRD)', 'UI/UX Designs', 'Design System', 'Architecture', 'Data Model', 'API']);
-  for (const n of nodes.slice(1)) { assert.equal(n.description, 'v1 · draft'); assert.equal(n.contextValue, 'artifact'); }
+  assert.deepEqual(nodes.map((n) => n.id), ['design/coverage', 'design/requirements', 'design/ui', 'design/system', 'design/architecture', 'design/data', 'design/api', 'design/deployment']);
+  assert.deepEqual(nodes.slice(1).map((n) => n.label), ['Requirements (PRD)', 'UI/UX Designs', 'Design System', 'Architecture', 'Data Model', 'API', 'Deployment']);
+  for (const n of nodes.slice(1, -1)) { assert.equal(n.description, 'v1 · draft'); assert.equal(n.contextValue, 'artifact'); }
+  assert.equal(by('design/deployment').description, 'not designed yet', 'no deployment design stored in this project');
   assert.match(by('design/coverage').label, /2 of 2 screens planned, 0 verified/);
   const s1 = by('design/screen/S-1'); assert.equal(s1.label, 'S-1 My requests'); assert.match(s1.description, /^FR-1 · T1 /); assert.match(s1.tooltip, /Route \/leave/); assert.match(s1.tooltip, /No visual test yet/);
   assert.deepEqual(s1.command, { id: 'devpilot.openArtifact', args: ['ui-design', 1, 'prototype/index.html', 'S-1'] });
   assert.equal(by('design/req/FR-2').description, 'screens S-2'); assert.equal(by('design/component/C-1').label, 'C-1 Request list'); assert.match(by('design/component/C-1').description, /default, compact · T1/);
   assert.equal(by('design/entity/E-1').label, 'E-1 LeaveRequest'); assert.equal(by('design/dto/D-1').label, 'D-1 LeaveRequestInput');
   assert.equal(by('design/endpoint/API-1').label, 'API-1 GET /leave'); assert.match(by('design/endpoint/API-1').tooltip, /Auth: session/); assert.match(by('design/endpoint/API-2').tooltip, /Auth: none/);
-  assert.equal(by('design/architecture/file/diagrams/context.mmd').description, 'Mermaid source'); assert.ok(all.some((n) => n.label === 'ADR-1'));
+  assert.equal(by('design/architecture/file/diagrams/context.mmd').description, 'diagram'); assert.match(by('design/architecture/file/diagrams/context.mmd').tooltip, /built-in renderer/); assert.ok(all.some((n) => n.label === 'ADR-1'));
   assert.ok(all.filter((n) => n.command?.id === 'devpilot.openArtifact').every((n) => /^[a-z-]+$/.test(n.command.args[0]) && n.command.args[1] === 1));
   // Changed design: the next overview brings the new version and the approval it waits for.
   // A visual check of S-1, as the engine writes its result: the next design answer brings it to the screen.

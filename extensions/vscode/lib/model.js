@@ -151,10 +151,12 @@ function designLabels(design) {
 
 const openNode = (id, v, file, screen) => ({ id: 'devpilot.openArtifact', args: screen ? [id, v, file, screen] : [id, v, file] });
 const taskList = (trace, k, x) => list(trace?.[k]?.[x]).filter((t) => typeof t?.id === 'string').map((t) => `${clip(t.id, 20)} ${clip(t.status, 40)}`.trim());
-const versionText = (v) => (v ? `v${v.v} · ${statusWords(v.status)}${v.approval ? ` (${clip(v.approval, 20)})` : ''}` : 'not designed yet');
+const versionText = (v) => (v ? `v${v.v} · ${statusWords(v.status)}${v.approval ? ` (${clip(v.approval, 20)})` : ''}${staleText(v) ? ' · stale' : ''}` : 'not designed yet');
+/** A version built on an older version of an artifact it depends on, as /api/design gives it (`stale`), or ''. */
+const staleText = (v) => (v?.stale && typeof v.stale === 'object' && typeof v.stale.id === 'string' ? `Built on an older ${clip(v.stale.id, 40)}: v${Number(v.stale.v) || '?'} is newer${typeof v.stale.via === 'string' ? ` (through ${clip(v.stale.via, 40)})` : ''}` : '');
 const fileIcon = (f) => ({ html: 'browser', svg: 'file-media', mermaid: 'type-hierarchy-sub', json: 'json', openapi: 'json', markdown: 'markdown' }[f?.type] ?? 'file');
 
-/** The Design Studio view: requirements, screens, design system, architecture, data model and API, each with its version and approval. */
+/** The Design Studio view: requirements, screens, design system, architecture, data model, API and deployment, each with its version and approval. */
 const pct = (r) => (typeof r === 'number' && Number.isFinite(r) ? `${(r * 100).toFixed(r * 100 < 1 ? 2 : 1)}%` : 'n/a');
 const VERDICT = { pass: 'pass', difference: 'difference', 'must-fix': 'must fix' };
 /** The latest visual check of a screen as /api/design gives it: one text per width, with the measured share and the verdict. */
@@ -164,16 +166,26 @@ function visualTexts(design, screen) {
 }
 
 function designNodes(o, design) {
-  if (!o?.design?.enabled) return [node('design/off', 'Design first is off in this project', { icon: 'circle-slash', tooltip: 'Projects set up with design first show their requirements, screens, architecture, data model and API here.' })];
+  if (!o?.design?.enabled) return [node('design/off', 'Design first is off in this project', { icon: 'circle-slash', tooltip: 'Projects set up with design first show their requirements, screens, architecture, data model, API and deployment design here.' })];
   if (!design || design.error) return [node('design/wait', design?.error ? 'The design cannot be read' : 'Reading the design…', { icon: design?.error ? 'error' : 'loading~spin', tooltip: design?.error ? String(design.error) : '' })];
   const L = designLabels(design); const trace = design.trace ?? {}; const cov = design.coverage ?? {};
   const shots = new Map(list(design.visualTests).filter((x) => idOk(SCREEN)(x?.screen)).map((x) => [x.screen, x]));
   const files = (v) => list(v?.files).filter((f) => typeof f?.path === 'string');
-  const fileNode = (id, v, f, extra = {}) => node(`design/${id}/file/${f.path}`, f.path, { icon: fileIcon(f), description: f.type === 'mermaid' ? 'Mermaid source' : '', command: openNode(id, v.v, f.path), tooltip: `Open ${f.path} of version ${v.v} in a sandboxed preview`, ...extra });
+  const fileNode = (id, v, f, extra = {}) => node(`design/${id}/file/${f.path}`, f.path, { icon: fileIcon(f), description: f.type === 'mermaid' ? 'diagram' : '', command: openNode(id, v.v, f.path), tooltip: f.type === 'mermaid' ? `Open ${f.path} of version ${v.v}, drawn by DevPilot's simple built-in renderer (flowchart, sequence and ER diagrams), or shown as its source when it cannot be drawn` : `Open ${f.path} of version ${v.v} in a sandboxed preview`, ...extra });
+  // Every version of an artifact with what changed since the one before, and the findings of its design review.
+  const history = (key, id) => {
+    const a = list(design.artifacts).find((x) => x?.id === id); if (!a) return [];
+    const vs = list(a.versions).filter((x) => Number.isInteger(x?.v)).slice(-20).reverse().map((x) => node(`design/${key}/version/${x.v}`, `v${x.v}`, { icon: x.v === a.current ? 'circle-filled' : 'circle-outline', description: `${statusWords(x.status)}${x.v === a.current ? ' · current' : ''}${staleText(x) ? ' · stale' : ''}`,
+      tooltip: [changeText(x), staleText(x), clip(x.summary, 500)].filter(Boolean).join('\n'), command: list(x.files).some((f) => typeof f?.path === 'string') ? openNode(id, x.v, list(x.files).find((f) => typeof f?.path === 'string').path) : undefined }));
+    const r = a.review && typeof a.review === 'object' ? a.review : null;
+    const found = r ? list(r.findings).slice(0, 30).map((f, i) => node(`design/${key}/finding/${i}`, clip(f?.title, 120), { icon: ['critical', 'high'].includes(f?.severity) ? 'error' : f?.severity === 'medium' ? 'warning' : 'info', description: clip(f?.severity, 20), tooltip: [`Expected: ${clip(f?.expected, 600)}`, `Found: ${clip(f?.actual, 600)}`, f?.correction ? `Correction: ${clip(f.correction, 600)}` : ''].filter(Boolean).join('\n') })) : [];
+    return [node(`design/${key}/versions`, `Versions (${vs.length})`, { icon: 'versions', children: vs.length ? vs : [node(`design/${key}/versions/none`, 'No version yet', { icon: 'circle-slash' })] }),
+      ...(r ? [node(`design/${key}/review`, clip(r.title, 80) || 'Design review', { icon: 'eye', description: r.at ? `${list(r.findings).length} finding(s) · ${statusWords(r.verdict)}` : 'not reviewed yet', tooltip: `${Number(r.rounds) || 0} round(s). The findings of the latest round.${list(r.remarks).length ? `\nRemarks passed on: ${list(r.remarks).map((x) => clip(x, 200)).join('; ')}` : ''}`, children: found.length ? found : [node(`design/${key}/review/none`, r.at ? 'No findings in the latest round' : 'Not reviewed yet', { icon: 'pass' })] })] : [])];
+  };
   const group = (key, title, id, icon, children, empty) => {
     const v = currentOf(design, id);
     return node(`design/${key}`, title, { icon, description: versionText(v), expanded: key !== 'system', contextValue: v ? 'artifact' : undefined, artifact: v ? { id, v: v.v } : undefined,
-      tooltip: v ? `Version ${v.v}, ${statusWords(v.status)}${v.status === 'awaiting-approval' && v.approval ? `. Approve by typing "approve ${clip(v.approval, 20)}" in Claude Code` : v.approval ? `, approval ${clip(v.approval, 20)}` : ''}` : 'Not designed yet',
+      tooltip: v ? [`Version ${v.v}, ${statusWords(v.status)}${v.status === 'awaiting-approval' && v.approval ? `. Approve by typing "approve ${clip(v.approval, 20)}" in Claude Code` : v.approval ? `, approval ${clip(v.approval, 20)}` : ''}`, staleText(v)].filter(Boolean).join('\n') : 'Not designed yet',
       children: children.length ? children : [node(`design/${key}/empty`, empty, { icon: 'circle-slash' })] });
   };
   const out = [];
@@ -182,7 +194,7 @@ function designNodes(o, design) {
 
   const prd = currentOf(design, 'requirements'); const coveredBy = new Map();
   for (const [s, x] of L.screens) for (const r of x.requirements) coveredBy.set(r, [...(coveredBy.get(r) ?? []), s]);
-  out.push(group('requirements', 'Requirements (PRD)', 'requirements', 'book', prd ? [...files(prd).map((f) => fileNode('requirements', prd, f)), ...list(prd.requirements).filter(idOk(REQ)).map((r) => node(`design/req/${r}`, r, { icon: 'circle-small-filled', description: coveredBy.has(r) ? `screens ${coveredBy.get(r).join(', ')}` : '' }))] : [], 'No PRD stored yet'));
+  out.push(group('requirements', 'Requirements (PRD)', 'requirements', 'book', prd ? [...files(prd).map((f) => fileNode('requirements', prd, f)), ...list(prd.requirements).filter(idOk(REQ)).map((r) => node(`design/req/${r}`, r, { icon: 'circle-small-filled', description: coveredBy.has(r) ? `screens ${coveredBy.get(r).join(', ')}` : '' })), ...history('requirements', 'requirements')] : [], 'No PRD stored yet'));
 
   const ui = currentOf(design, 'ui-design'); const proto = files(ui).find((f) => f.type === 'html');
   const screens = list(ui?.ids?.screens).filter(idOk(SCREEN)).map((s) => {
@@ -191,25 +203,175 @@ function designNodes(o, design) {
       tooltip: [x?.route ? `Route ${x.route}` : '', x?.requirements.length ? `Requirements: ${x.requirements.join(', ')}` : '', `Tasks: ${t.join(', ') || 'none yet'}`, vis.length ? `Latest visual check: ${vis.join('; ')}` : shot ? `Latest visual test: ${clip(shot.path, 200)} (version ${shot.v})` : 'No visual test yet'].filter(Boolean).join('\n'),
       command: proto ? openNode('ui-design', ui.v, proto.path, s) : undefined });
   });
-  out.push(group('ui', 'UI/UX Designs', 'ui-design', 'device-desktop', ui ? [...(proto ? [fileNode('ui-design', ui, proto, { label: 'Prototype', description: proto.path })] : []), ...screens] : [], 'No screens designed yet'));
+  out.push(group('ui', 'UI/UX Designs', 'ui-design', 'device-desktop', ui ? [...(proto ? [fileNode('ui-design', ui, proto, { label: 'Prototype', description: proto.path })] : []), ...screens, ...history('ui', 'ui-design')] : [], 'No screens designed yet'));
 
   const sys = ui ? [...files(ui).filter((f) => f.path === 'tokens.json' || f.path === 'components.json').map((f) => fileNode('ui-design', ui, f)), ...list(ui.ids?.components).filter(idOk(COMPONENT)).map((k) => { const x = L.components.get(k); const t = taskList(trace, 'components', k); return node(`design/component/${k}`, `${k}${x?.name ? ` ${x.name}` : ''}`, { icon: 'symbol-class', description: [x?.variants.join(', '), t.join(', ')].filter(Boolean).join(' · ') }); })] : [];
   out.push(group('system', 'Design System', 'ui-design', 'symbol-color', sys, 'No tokens or components yet'));
 
   const arch = currentOf(design, 'architecture');
   const archNodes = arch ? [...files(arch).filter((f) => !/^adr\//.test(f.path)).map((f) => fileNode('architecture', arch, f)), ...files(arch).filter((f) => /^adr\/ADR-\d+\.md$/.test(f.path)).map((f) => { const id = f.path.slice(4, -3); return fileNode('architecture', arch, f, { label: id, icon: 'law', description: taskList(trace, 'architecture', id).join(', ') }); }).filter((n) => ADR.test(n.label))] : [];
-  out.push(group('architecture', 'Architecture', 'architecture', 'type-hierarchy', archNodes, 'No architecture stored yet'));
+  out.push(group('architecture', 'Architecture', 'architecture', 'type-hierarchy', arch ? [...archNodes, ...history('architecture', 'architecture')] : [], 'No architecture stored yet'));
 
   const dm = currentOf(design, 'data');
   const dataNodes = dm ? [...list(dm.ids?.entities).filter(idOk(ENTITY)).map((e) => { const x = L.entities.get(e); return node(`design/entity/${e}`, `${e}${x?.name ? ` ${x.name}` : ''}`, { icon: 'symbol-structure', description: taskList(trace, 'entities', e).join(', ') || 'no task yet', tooltip: x ? `${x.fields} fields` : '' }); }),
     ...list(dm.ids?.dtos).filter(idOk(DTO)).map((e) => { const x = L.dtos.get(e); return node(`design/dto/${e}`, `${e}${x?.name ? ` ${x.name}` : ''}`, { icon: 'symbol-interface', description: taskList(trace, 'dtos', e).join(', ') }); }),
     ...files(dm).filter((f) => f.path !== 'models.json').map((f) => fileNode('data', dm, f, /^er\./.test(f.path) ? { label: `ER diagram (${f.path})` } : {})), ...files(dm).filter((f) => f.path === 'models.json').map((f) => fileNode('data', dm, f))] : [];
-  out.push(group('data', 'Data Model', 'data', 'database', dataNodes, 'No data model stored yet'));
+  out.push(group('data', 'Data Model', 'data', 'database', dm ? [...dataNodes, ...history('data', 'data')] : [], 'No data model stored yet'));
 
   const api = currentOf(design, 'api');
   const apiNodes = api ? [...list(api.ids?.endpoints).filter(idOk(ENDPOINT)).map((e) => { const x = L.endpoints.get(e); return node(`design/endpoint/${e}`, `${e}${x ? ` ${x.method} ${x.path}` : ''}`, { icon: 'symbol-method', description: taskList(trace, 'endpoints', e).join(', ') || 'no task yet', tooltip: x ? [x.summary, `Auth: ${x.auth}`].filter(Boolean).join('\n') : '' }); }), ...files(api).map((f) => fileNode('api', api, f))] : [];
-  out.push(group('api', 'API', 'api', 'plug', apiNodes, 'No API contract stored yet'));
+  out.push(group('api', 'API', 'api', 'plug', api ? [...apiNodes, ...history('api', 'api')] : [], 'No API contract stored yet'));
+
+  const dep = currentOf(design, 'deployment');
+  out.push(group('deployment', 'Deployment', 'deployment', 'rocket', dep ? [...files(dep).map((f) => fileNode('deployment', dep, f)), ...history('deployment', 'deployment')] : [], 'No deployment design stored yet'));
   return out;
 }
 
-module.exports = { statusOf, overviewNodes, workNodes, attentionNodes, deliveryNodes, capabilityNodes, designNodes, designLabels, currentOf, plural };
+/** What changed in a version since the one before, as /api/design gives it: files, and the IDs of its JSON files. */
+function changeText(v) {
+  const c = v?.changes; if (!c || typeof c !== 'object') return v?.v === 1 ? 'The first version.' : '';
+  const part = (name, x) => (Number.isInteger(x?.count) && x.count ? `${name} ${list(x.list).map((y) => clip(y, 120)).filter(Boolean).join(', ')}${x.count > list(x.list).length ? ` and ${x.count - list(x.list).length} more` : ''}` : '');
+  const three = (o) => [part('added', o?.added), part('removed', o?.removed), part('changed', o?.changed)].filter(Boolean).join('; ');
+  const ids = c.ids ? (three(c.ids) || 'none changed') : c.compared === false ? 'not compared: a file is not as it was recorded' : '';
+  return `Since v${Number(c.from)}: files ${three(c.files) || 'unchanged'}${ids ? `. IDs ${ids}` : ''}.`;
+}
+
+// ---- Approvals, plan, testing, graph and impact, security, team, policies and deployment readiness ----
+// `v` is the status service's /api/views answer: null while it is read, or from a service too old to give it. Each section
+// shows what is there and says so when nothing is. None of them approves anything: an approval is copied for the user to
+// send in Claude Code, and every other command only shows or asks.
+
+/** The approval kinds that count only when the user types the answer. The service's own list wins when it gives one. */
+const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension'];
+/** How the help text names each typed-only kind. A kind it does not know is shown by its name. */
+const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations, migration history changes and runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions' };
+const kindWords = (k) => (Object.hasOwn(KIND_WORDS, k) ? KIND_WORDS[k] : words(k).replaceAll('-', ' '));
+/** "a, b and c" */
+const joinWords = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
+const wait = (id, what) => [node(`${id}/wait`, `Reading ${what}…`, { icon: 'loading~spin', tooltip: 'The status service has not answered yet, or is too old to show this.' })];
+const broken = (id, what, x) => [node(`${id}/error`, `${what} cannot be read`, { icon: 'error', tooltip: clip(x?.error, 300) })];
+
+/** Pending approvals, with the ones that only a typed answer can give marked. Clicking copies the text; nothing is sent. */
+function approvalNodes(o, _design, v) {
+  const typed = new Set(Array.isArray(v?.typedOnly) ? v.typedOnly.filter((x) => typeof x === 'string') : TYPED_KINDS);
+  const asks = list(o?.approvals).filter((a) => typeof a?.id === 'string').map((a) => {
+    const only = typed.has(a.kind);
+    return node(`approvals/${a.id}`, `${clip(a.id, 20)} ${clip(a.title)}`, { description: `${words(a.kind) || 'question'}${only ? ' · typed answer only' : ''}`, icon: only ? 'shield' : 'bell-dot', contextValue: 'approval', command: { id: 'devpilot.copyApproval', args: [a.id] },
+      tooltip: [...list(a.details).slice(0, 12).map((x) => clip(x, 300)), only ? `Only an answer you type in Claude Code counts: "approve ${clip(a.id, 20)}". A dialog or an agent cannot give it.` : `Answer in Claude Code: "approve ${clip(a.id, 20)}" or "reject ${clip(a.id, 20)}".`, 'Click to copy the text. The extension never sends an answer.'].join('\n') });
+  });
+  const n = asks.filter((x) => x.icon === 'shield').length;
+  return [section('approvals/pending', `Waiting for your answer (${asks.length})`, asks, 'bell', 'Nothing waits for an approval'), ...(n ? [node('approvals/typed', `${plural(n, 'approval')} need a typed answer`, { icon: 'shield', tooltip: `Approvals of ${joinWords([...typed].map((k) => clip(kindWords(k), 80)))} count only when you type the answer yourself.` })] : [])];
+}
+
+/** The implementation plan: planning stages, then the tasks by workstream, then progress by phase. */
+function planNodes(o) {
+  const stageIcon = (st) => ({ done: 'pass', skipped: 'debug-step-over', running: 'sync', blocked: 'error', pending: 'circle-large-outline' }[st] ?? 'circle-large-outline');
+  const stages = list(o?.stages).filter((x) => typeof x?.id === 'string').map((x) => node(`plan/stage/${x.id}`, clip(x.title) || x.id, { description: statusWords(x.status), icon: stageIcon(x.status) }));
+  const groups = new Map(); for (const t of list(o?.tasks).filter((x) => typeof x?.id === 'string')) { const k = clip(t.workstream, 60) || 'default'; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(t); }
+  const ws = [...groups].map(([k, ts]) => node(`plan/ws/${k}`, k, { icon: 'symbol-namespace', description: `${ts.filter((t) => ['verified', 'completed'].includes(t.group)).length} of ${ts.length} done`,
+    children: ts.map((t) => node(`plan/task/${t.id}`, `${clip(t.id, 20)} ${clip(t.title)}`, { description: clip(t.status, 60), icon: taskIcon(t.group), command: { id: 'devpilot.showDetails', args: [t.id] } })) }));
+  const phases = list(o?.phases?.phases).filter((x) => x?.applies).map((x) => node(`plan/phase/${clip(x.phase, 40)}`, clip(x.phase, 60), { description: `${Number(x.done) || 0} of ${Number(x.applies) || 0} (${Number(x.percent) || 0} %)`, icon: 'milestone' }));
+  return [section('plan/stages', `Planning stages (${stages.length})`, stages, 'list-ordered', 'No planning stage'), section('plan/workstreams', `Tasks by workstream (${ws.length})`, ws, 'tasklist', 'There is no plan yet'), ...(phases.length ? [section('plan/phases', 'Progress by phase', phases, 'milestone', '')] : [])];
+}
+
+const seconds = (ms) => (Number.isFinite(ms) && ms >= 0 ? (ms < 10_000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms / 1000)} s`) : '');
+/** One check's latest result in a line: state, counts, a pass on a retry, the failure class, attempts and the time all attempts took. */
+function testText(e) {
+  const state = e.outcome === 'passed-on-retry' && e.state === 'PASSED' ? 'passed on a retry' : words(e.state);
+  const cls = typeof e.failureClass === 'string' && e.failureClass && !(e.failureClass === 'flaky' && e.state === 'FLAKY') ? `${clip(e.failureClass, 40).replaceAll('-', ' ')} failure` : '';
+  const n = Number.isInteger(e.attempts) && e.attempts > 1 ? `${e.attempts} attempts` : '';
+  return [state, e.counts ? `${Number(e.counts.passed) || 0} passed, ${Number(e.counts.failed) || 0} failed` : '', e.flaky && e.state !== 'FLAKY' ? 'flaky' : '', cls, n, seconds(e.elapsedMs)].filter(Boolean).join(' · ');
+}
+
+/** Test results: checks run and reused, failing checks, pending regression checks, the latest result of each check and CI failures by class. */
+function testingNodes(o, _design, v) {
+  const m = o?.metrics ?? {}; const ts = o?.tests ?? {};
+  // A pass on a retry is not shown as a plain pass, and a flaky result never as a pass at all.
+  const stateIcon = (e) => (e.outcome === 'passed-on-retry' && e.state === 'PASSED' ? 'debug-restart' : { PASSED: 'pass', VALID_REUSED: 'pass', FAILED: 'error', FLAKY: 'warning', REQUIRES_RETEST: 'history', INVALIDATED: 'discard' }[e.state] ?? 'circle-large-outline');
+  const failing = list(ts.failing).map((u) => node(`testing/failing/${clip(u, 80)}`, clip(u, 80), { icon: 'error' }));
+  const pending = [...list(ts.retest).map((x) => `re-test of ${clip(x, 40)}`), ...list(ts.rerun).map((x) => `${clip(x, 80)} again`)].map((x, i) => node(`testing/pending/${i}`, x, { icon: 'history' }));
+  const results = list(v?.tests).filter((e) => typeof e?.unit === 'string').map((e) => node(`testing/unit/${e.unit}`, clip(e.unit, 80), { icon: stateIcon(e),
+    description: testText(e),
+    tooltip: [clip(e.failureReason, 300) ? `Why: ${clip(e.failureReason, 300)}` : '', e.item ? `Task ${clip(e.item, 40)}` : '', e.at ? `Ended ${time(e.at)}` : ''].filter(Boolean).join('\n') }));
+  const ci = list(o?.ci?.failures).map((x, i) => node(`testing/ci/${clip(x.id, 40) || i}`, `${clip(x.job, 80)}${x.test ? ` (${clip(x.test, 80)})` : ''}`, { icon: ['resolved', 'closed'].includes(x.status) ? 'pass' : 'error', description: `${words(x.class) || 'unclassified'} · ${statusWords(x.status)}`, tooltip: [x.reason ? `Why: ${clip(x.reason, 300)}` : '', x.task ? `Corrective task ${clip(x.task, 40)}` : '', `${Number(x.runs) || 0} run(s) on ${Number(x.commits) || 0} commit(s)`].filter(Boolean).join('\n') }));
+  return [node('testing/summary', `${m.tests?.executed ?? 0} checks run · ${m.tests?.reused ?? 0} reused · ${m.tests?.avoided ?? 0} not needed`, { icon: 'beaker', tooltip: `${ts.invalidated ?? 0} result(s) invalidated by changes` }),
+    section('testing/failing', `Failing (${failing.length})`, failing, 'error', 'No failing check'), section('testing/pending', `Regression checks pending (${pending.length})`, pending, 'history', 'None pending'),
+    ...(v ? [section('testing/results', `Latest result of each check (${results.length})`, results, 'checklist', 'No check has run yet')] : wait('testing/results', 'the latest results')),
+    section('testing/ci', `CI failures (${ci.length})`, ci, 'error', 'None recorded')];
+}
+
+/** The dependency graph in numbers, its gaps and possible conflicts, and the impact of design revisions. Impact of one ID asks for it. */
+function graphNodes(_o, _design, v) {
+  if (!v) return wait('graph', 'the dependency graph'); const g = v.graph;
+  const ask = node('impact/ask', 'Show the impact of an ID or file…', { icon: 'search', command: { id: 'devpilot.showImpact', args: [] }, tooltip: 'Runs "devpilot impact" for an ID or a project file you type, and shows the answer in the DevPilot output. It may refresh the project knowledge, and for a requirement it records the assessment in the journal; it changes no plan, task or approval.' });
+  if (!g) return [node('graph/none', 'No dependency graph yet', { icon: 'circle-slash', tooltip: 'The graph is built from the plan, the design and the knowledge of the project.' }), ask];
+  if (g.error) return [...broken('graph', 'The dependency graph', g), ask];
+  const counts = (key, o) => Object.entries(o && typeof o === 'object' ? o : {}).sort((a, b) => b[1] - a[1]).map(([k, n]) => node(`graph/${key}/${clip(k, 40)}`, clip(k, 40), { description: String(Number(n) || 0) }));
+  const k = g.knowledge;
+  const recheck = list(g.recheck).map((r, i) => node(`impact/recheck/${i}`, `Design revision of ${clip(r.gate, 40)}`, { icon: 'warning', description: `${list(r.tasks).length} task(s) to re-check`, tooltip: `Approvals given for the earlier version: ${list(r.approvals).join(', ') || 'none'}`,
+    children: list(r.tasks).map((t) => node(`impact/recheck/${i}/${clip(t.id, 40)}`, clip(t.id, 40), { icon: 'debug-restart', tooltip: clip(t.reason, 300), command: { id: 'devpilot.showDetails', args: [t.id] } })) }));
+  const conflicts = list(g.conflicts).map((c, i) => node(`impact/conflict/${i}`, list(c.tasks).map((x) => clip(x, 40)).join(' and '), { icon: 'git-compare', description: clip(c.shared, 120), tooltip: 'Unfinished tasks that each name the same design element and do not wait for each other. DevPilot runs them one after the other.' }));
+  return [section('graph/nodes', 'Elements', counts('nodes', g.summary?.nodes), 'type-hierarchy', 'None yet'), { ...section('graph/edges', 'Links', counts('edges', g.summary?.edges), 'references', 'None yet'), expanded: false },
+    ...(list(g.incomplete).length ? [node('graph/incomplete', 'The graph is incomplete', { icon: 'warning', tooltip: list(g.incomplete).join('\n'), description: 'impact is widened' })] : []),
+    k ? node('graph/knowledge', `Knowledge version ${Number(k.version) || 0}: ${Number(k.facts) || 0} facts`, { icon: k.missing || k.damaged ? 'warning' : 'book', description: k.missing ? 'not built yet' : k.damaged ? 'damaged' : Number(k.stale) ? `${Number(k.stale)} stale` : '', tooltip: k.damaged ? clip(k.damaged, 200) : list(k.outdated).length ? `Inputs changed since for: ${list(k.outdated).join(', ')}` : '' }) : node('graph/knowledge', 'No knowledge yet', { icon: 'circle-slash' }),
+    section('impact/recheck', `Impact of design revisions (${recheck.length})`, recheck, 'warning', 'Nothing to re-check'), section('impact/conflicts', `Possible conflicts (${conflicts.length})`, conflicts, 'git-compare', 'None between unfinished tasks'), ask];
+}
+
+// An ID or a relative project path. Never an option: it cannot start with "-", and it has no spaces or "..". A Windows path
+// as "Copy Relative Path" gives it (src\app.js) is turned into the project path the plugin knows (src/app.js) first.
+const IMPACT_RE = /^(?![-./])(?!.*\.\.)[\w.\-/]{1,200}$/;
+/** What "Show the impact" runs "devpilot impact" for, or null when the text is not one ID or relative project path. */
+function impactTarget(input) { const t = String(input ?? '').trim().replaceAll('\\', '/'); return IMPACT_RE.test(t) ? t : null; }
+
+const SEVERITY_ICON = { critical: 'error', high: 'error', medium: 'warning', low: 'info' };
+/** Open and accepted security findings, worst first, and the last scan of each kind. Accepting a risk is a typed answer. */
+function securityNodes(_o, _design, v) {
+  if (!v) return wait('security', 'the security findings'); const s = v.security; if (!s) return [node('security/none', 'No security data', { icon: 'circle-slash' })]; if (s.error) return broken('security', 'The security findings', s);
+  const c = s.counts ?? {};
+  const found = list(s.findings).filter((f) => typeof f?.id === 'string').map((f) => node(`security/finding/${f.id}`, `${clip(f.id, 40)} ${clip(f.title)}`, { icon: SEVERITY_ICON[f.severity] ?? 'warning',
+    description: `${clip(f.severity, 20)} · ${f.status === 'accepted' ? `accepted until ${clip(f.until, 10)}` : f.status === 'fix-review' ? 'waiting for a re-review' : statusWords(f.status)}${f.above ? ' · above the policy limit, holds delivery' : ''}`,
+    tooltip: [f.status === 'fix-review' ? `The scan no longer reports it. It closes after ${clip(f.task, 40) || 'its fix task'} has an independent re-review and a regression test, and holds delivery until then.` : '', f.remediation ? `Remedy: ${clip(f.remediation, 300)}` : '', f.status === 'accepted' ? `Accepted by you in ${clip(f.approval, 20)}.` : 'A risk is accepted only by your typed answer in Claude Code.'].filter(Boolean).join('\n') }));
+  const scans = list(s.scans).map((x) => node(`security/scan/${clip(x.kind, 30)}`, clip(x.kind, 30), { icon: !x.at ? 'circle-slash' : x.complete ? 'pass' : 'warning', description: x.at ? `${time(x.at)} · ${Number(x.findings) || 0} finding(s)${x.complete ? '' : ' · incomplete'}` : 'never run', tooltip: clip(x.summary, 300) }));
+  // The pass icon only when nothing found holds delivery. A service too old to count it gives no "blocking": then any open
+  // finding, or one waiting for its re-review, is taken to hold it.
+  const holding = Number.isInteger(s.blocking) ? s.blocking : (Number(c.open) || 0) + (Number(c.review) || 0);
+  const scansDue = list(s.requiredScans).filter((x) => typeof x?.kind === 'string').map((x) => `${clip(x.kind, 30)} ${x.missing ? 'never run' : 'incomplete'}`);
+  return [node('security/counts', `${c.open ?? 0} open · ${c.review ?? 0} waiting for a re-review · ${c.accepted ?? 0} accepted · ${c.fixed ?? 0} fixed`, { icon: holding ? 'shield' : scansDue.length ? 'warning' : 'pass',
+    description: holding ? `${plural(holding, 'finding')} ${holding === 1 ? 'holds' : 'hold'} delivery` : scansDue.length ? 'required scans due' : '',
+    tooltip: [`Findings above ${clip(s.limit, 20)} hold delivery under the policy, also while they wait for their re-review, unless you accepted the risk.`, scansDue.length ? `Required scans that hold delivery: ${scansDue.join(', ')}.` : '', 'The full gate: devpilot security.'].filter(Boolean).join('\n') }),
+    section('security/findings', `Findings (${found.length})`, found, 'shield', 'No open or accepted findings'), { ...section('security/scans', 'Scans', scans, 'search', 'No scan recorded'), expanded: false }];
+}
+
+/** The team board as the last synchronization saw it. Empty when team coordination is off. */
+function teamNodes(_o, _design, v) {
+  if (!v) return wait('team', 'the team'); const t = v.team;
+  if (!t) return [node('team/off', 'Team coordination is off', { icon: 'circle-slash', tooltip: 'Several developers share one plan through a Git branch when "team" is turned on in the settings.' })];
+  if (t.error && !t.synced) return [node('team/error', 'The team branch cannot be read', { icon: 'error', tooltip: clip(t.error, 300) })];
+  const members = list(t.members).map((m) => node(`team/member/${clip(m.developer, 40)}`, clip(m.developer, 40), { icon: m.active ? 'person' : 'circle-outline', description: m.active ? `${Number(m.workers) || 0} worker(s) · ${list(m.items).length} task(s)` : 'not active', tooltip: list(m.items).join(', ') }));
+  return [node('team/me', `You: ${clip(t.developer, 40) || 'not named'}`, { icon: 'account', description: t.synced ? `synchronized ${time(t.synced)}` : 'not synchronized yet', tooltip: t.error ? clip(t.error, 300) : '' }),
+    section('team/members', `Developers (${members.length})`, members, 'organization', 'No one on the team branch yet'),
+    ...(list(t.conflicts).length ? [node('team/conflicts', `Held elsewhere: ${list(t.conflicts).map((x) => clip(x, 40)).join(', ')}`, { icon: 'warning' })] : []), ...(list(t.handedToMe).length ? [node('team/handed', `Handed to you: ${list(t.handedToMe).map((x) => clip(x, 40)).join(', ')}`, { icon: 'arrow-right' })] : [])];
+}
+
+/** The policies that apply, the security gate they set, and their violations. */
+function policyNodes(_o, _design, v) {
+  if (!v) return wait('policy', 'the policies'); const p = v.policies; if (!p) return [node('policy/none', 'No policy data', { icon: 'circle-slash' })]; if (p.error) return broken('policy', 'The policies', p);
+  const st = p.settings ?? {};
+  const violations = list(p.violations).map((x, i) => node(`policy/violation/${i}`, clip(x.message, 160), { icon: 'error', description: clip(x.code, 60), tooltip: clip(x.message, 400) }));
+  const more = Number.isInteger(p.more) && p.more > 0 ? p.more : 0; if (more) violations.push(node('policy/violation/more', `${more} more: devpilot policy check`, { icon: 'error' }));
+  return [node('policy/org', p.organization ? `Organization policy: ${clip(p.organization.file, 120)}` : 'No organization policy', { icon: p.organization ? (p.organization.readable ? 'law' : 'error') : 'circle-slash', description: p.organization ? (p.organization.readable ? clip(p.organization.revision, 40) : 'cannot be used') : '' }),
+    node('policy/project', p.project ? 'Project policy in the settings' : 'No project policy', { icon: p.project ? 'law' : 'circle-slash', description: p.project ? clip(p.project.revision, 40) : '' }),
+    node('policy/gate', `Security gate: above ${clip(st.maxAllowedSeverity, 20) || '?'} holds delivery`, { icon: 'shield', tooltip: `Risk acceptance: ${st.allowRiskAcceptance ? `allowed for at most ${Number(st.maxAcceptanceDays) || 0} day(s), by you only` : 'not allowed'}. Required scans: ${list(st.scans).join(', ') || 'none'}.` }),
+    { ...section('policy/violations', `Violations (${violations.length - (more ? 1 : 0) + more})`, violations, 'error', 'No violations'), tooltip: `The violations that hold delivery, as "devpilot policy check" counts them.${p.checkedAt ? ` Project files checked ${time(p.checkedAt)}.` : ''}` },
+    node('policy/recorded', p.recorded ? `Recorded ${time(p.recorded.at)}` : 'Not recorded in the journal yet', { icon: p.recorded && !p.recorded.current ? 'warning' : 'history', description: p.recorded ? (p.recorded.current ? (p.recorded.approval ? `approved by you in ${clip(p.recorded.approval, 20)}` : '') : 'differs from the policy now') : '' })];
+}
+
+/** Deployment readiness from recorded evidence only: the state reached and each state's evidence. Nothing here deploys. */
+function readinessNodes(o) {
+  const r = o?.readiness; if (!r) return [node('readiness/none', 'No readiness record yet', { icon: 'circle-slash', tooltip: 'Readiness is counted from recorded evidence once there is a plan.' })];
+  const states = list(r.states).map((x, i) => node(`readiness/state/${clip(x.id, 40) || i}`, clip(x.title, 80), { icon: x.status === 'reached' ? 'pass' : x.status === 'unknown' ? 'question' : 'circle-large-outline', description: statusWords(x.status), tooltip: [...list(x.evidence).map((e) => clip(e, 300)), x.reason ? clip(x.reason, 300) : ''].filter(Boolean).join('\n') }));
+  return [node('readiness/current', `Reached: ${clip(r.currentTitle, 80) || 'no state yet'}`, { icon: 'rocket', tooltip: clip(r.note, 300) || 'Counted from recorded evidence only. CI passing never means a deployment.' }), section('readiness/states', 'States', states, 'checklist', 'No states'),
+    ...list(r.warnings).map((w, i) => node(`readiness/warning/${i}`, clip(w, 160), { icon: 'warning' }))];
+}
+
+module.exports = { statusOf, overviewNodes, workNodes, attentionNodes, deliveryNodes, capabilityNodes, designNodes, designLabels, currentOf, plural, changeText, approvalNodes, planNodes, testingNodes, graphNodes, securityNodes, teamNodes, policyNodes, readinessNodes, impactTarget, TYPED_KINDS };

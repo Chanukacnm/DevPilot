@@ -164,7 +164,9 @@ export function reviewScope(ctx, d, item) {
   if (prev.base !== snap.base) return { cycle, mode: 'expanded', from: snap.base, to: snap.commit, files: snap.files, pending, sensitive: [], moved: true, focus: final, ...lens, related: relatedWork(ctx, d, item, snap.files ?? []) };
   const files = ctx.git.changedBetween(prev.commit, snap.commit);
   const sensitive = sensitiveFiles(ctx, files);
-  return { cycle, mode: sensitive.length || item.risk === 'high' ? 'expanded' : 'delta', from: prev.commit, to: snap.commit, files, pending, sensitive, focus: final, ...lens, securitySensitive: securitySensitive || sensitive.length > 0, related: relatedWork(ctx, d, item, files) };
+  // A change the graph cannot map widens the review: an unknown mapping is never read as "nothing else affected".
+  const related = relatedWork(ctx, d, item, files); const unmapped = related.scope !== 'exact' ? (related.widened ?? []).map((w) => `${w.input}: ${w.why}`).slice(0, 5) : [];
+  return { cycle, mode: sensitive.length || item.risk === 'high' || unmapped.length ? 'expanded' : 'delta', from: prev.commit, to: snap.commit, files, pending, sensitive, focus: final, ...lens, securitySensitive: securitySensitive || sensitive.length > 0, related, ...(unmapped.length ? { unmapped } : {}) };
 }
 
 /** Record a finished review. Incomplete or inconsistent results are refused, so the cycle has to be done properly. */

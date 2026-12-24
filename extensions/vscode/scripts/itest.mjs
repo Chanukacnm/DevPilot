@@ -37,6 +37,8 @@ for (const a of [['init', '-q', '-b', 'main'], ['config', 'user.name', 'Sample D
 write(project, 'package.json', '{"name":"sample","type":"module","private":true}\n'); write(project, 'src/base.mjs', 'export const base = 1;\n');
 run('git', ['add', '.'], project); run('git', ['commit', '-q', '-m', 'Existing project'], project);
 devpilot(project, 'init', '--name', 'Sample', '--idea', 'A small sample used by the extension tests');
+// The status service of each test project takes a free port, never the default one that a real project may be using.
+devpilot(project, 'config', 'set', 'dashboard.port', '0');
 const task = (id, extra = {}) => ({ id, kind: 'task', title: `Add ${id}`, files: [`src/${id.toLowerCase()}.mjs`], tests: [`tests/${id.toLowerCase()}.test.mjs`], acceptance: [`${id} returns its name`], ...extra });
 write(base, 'plan.json', JSON.stringify({ items: [task('T1'), task('T2', { dependsOn: ['T1'] }), task('T3', { dependsOn: ['T1'] })] }));
 devpilot(project, 'plan', 'apply', path.join(base, 'plan.json'));
@@ -47,6 +49,7 @@ const designProject = path.join(base, 'design-project'); fs.mkdirSync(designProj
 for (const a of [['init', '-q', '-b', 'main'], ['config', 'user.name', 'Sample Developer'], ['config', 'user.email', 'dev@example.invalid'], ['config', 'core.autocrlf', 'false']]) run('git', a, designProject);
 write(designProject, 'package.json', '{"name":"leave","type":"module","private":true}\n'); run('git', ['add', '.'], designProject); run('git', ['commit', '-q', '-m', 'Empty project'], designProject);
 devpilot(designProject, 'init', '--name', 'Leave desk', '--idea', 'Staff request leave and managers approve it');
+devpilot(designProject, 'config', 'set', 'dashboard.port', '0');
 const docs = (file, text) => write(designProject, `.devpilot/docs/${file}`, typeof text === 'string' ? text : JSON.stringify(text, null, 2));
 docs('PRD.md', '# Leave desk\n\n- FR-1: Staff can request leave.\n- FR-2: Managers approve or reject a request.\n');
 docs('design/screens.json', { screens: [{ id: 'S-1', title: 'My requests', route: '/leave', states: ['success'], components: ['C-1'], requirements: ['FR-1'] }, { id: 'S-2', title: 'Team requests', route: '/team', states: ['success'], components: ['C-1'], requirements: ['FR-2'] }] });

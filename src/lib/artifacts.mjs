@@ -1,4 +1,4 @@
-// Design artifacts: the approved versions of requirements, UI/UX design, architecture, data model and API contracts.
+// Design artifacts: the approved versions of requirements, UI/UX design, architecture, data model, API contracts and deployment.
 // Agents write working copies in .devpilot/docs. When a stage is finished, the engine copies them into
 // .devpilot/artifacts/<id>/v<n>/ with a SHA-256 for each file, so an approval always names exact content.
 import fs from 'node:fs';
@@ -20,7 +20,13 @@ export const ARTIFACTS = {
   architecture: { kind: 'architecture', title: 'Architecture', stage: 'architecture', gate: 'architecture', base: '', files: ['TECH_STACK.md', 'ARCHITECTURE.md', 'diagrams/', 'adr/'] },
   data: { kind: 'data-model', title: 'Data model', stage: 'data-model', gate: 'architecture', base: '', files: ['DATABASE_DESIGN.md', 'models.json', 'er.mmd', 'er.svg'] },
   api: { kind: 'api', title: 'API contracts', stage: 'architecture', gate: 'architecture', base: '', files: ['api/openapi.json', 'API_CONTRACTS.md'] },
+  deployment: { kind: 'deployment', title: 'Deployment design', stage: 'deployment', gate: 'architecture', base: '', files: ['deployment/DEPLOYMENT.md', 'deployment/deployment.json'] },
 };
+/**
+ * What each artifact is built on. A version records the current version of each of these that exists when it is made.
+ * A newer version of one of them makes the versions built on the older one stale.
+ */
+export const UPSTREAM = { 'ui-design': ['requirements'], architecture: ['requirements', 'ui-design'], data: ['requirements', 'ui-design', 'architecture'], api: ['requirements', 'ui-design', 'architecture', 'data'], deployment: ['requirements', 'architecture'] };
 export const GATES = {
   requirements: { title: 'requirements', review: 'requirements-review', refs: [] },
   design: { title: 'UI/UX design', review: 'ux-review', refs: ['screens', 'components'] },
@@ -106,7 +112,7 @@ export function endpointIds(doc) {
  * Copy the working files of an artifact into a new version, unless they equal the current one. The copy is written to a
  * temporary folder and renamed, and only then entered in the manifest, so a crash leaves no half version behind.
  */
-export function snapshotArtifact(root, id, { at = Date.now(), summary = '', status = 'draft' } = {}) {
+export function snapshotArtifact(root, id, { at = Date.now(), summary = '', status = 'draft', checks = null } = {}) {
   const def = ARTIFACTS[id]; const files = workingFiles(root, id); if (!files.length) return null;
   const list = fileHashes(root, id, files); const hash = versionHash(list); const m = readManifest(root);
   if (fs.existsSync(path.join(root, MANIFEST)) && readJson(path.join(root, MANIFEST), null)?.version !== 1) fail('DESIGN_HISTORY', `The design history and its index disagree: ${MANIFEST} is not a manifest DevPilot can read. Nothing was copied or deleted. Restore it from a backup`);
@@ -127,10 +133,30 @@ export function snapshotArtifact(root, id, { at = Date.now(), summary = '', stat
   }
   // Earlier versions that were never approved are replaced. An approved one stays until a newer one is approved.
   for (const x of a.versions) if (['draft', 'in-review', 'awaiting-approval'].includes(x.status)) x.status = 'superseded';
-  const version = { v, at: nowIso(at), hash, status, approval: null, summary: clip(summary, 500), files: list, ...idsOf(dir, id, files) };
-  a.versions.push(version); a.current = v; saveManifest(root, m);
+  const dependsOn = (UPSTREAM[id] ?? []).filter((u) => currentVersion(m, u)).map((u) => ({ id: u, v: m.artifacts[u].current }));
+  const version = { v, at: nowIso(at), hash, status, approval: null, summary: clip(summary, 500), files: list, ...idsOf(dir, id, files), dependsOn, ...(checks ? { checks: boundChecks(checks) } : {}) };
+  a.versions.push(version); a.current = v; markStale(m, id, v, at); saveManifest(root, m);
   return { version, created: true };
 }
+/** A static check report as stored: what passed, what is missing and what could not be checked, each list kept short. */
+export const boundChecks = (c) => Object.fromEntries(['passed', 'problems', 'notChecked'].map((k) => [k, (Array.isArray(c?.[k]) ? c[k] : []).slice(0, 40).map((x) => clip(String(x), 300))]));
+/**
+ * A new version of `id`: the current versions built on an older one are stale, and so is what is built on those in turn.
+ * Only a flag: statuses and approvals stay as they are, and a new version of the stale artifact has no flag.
+ */
+function markStale(m, id, v, at) {
+  const queue = [id]; const seen = new Set(queue);
+  while (queue.length) {
+    const up = queue.shift();
+    for (const a of Object.values(m.artifacts)) {
+      const cur = seen.has(a.id) ? null : currentVersion(m, a.id); const dep = (cur?.dependsOn ?? []).find((x) => x?.id === up);
+      if (!dep || (up === id && dep.v >= v)) continue;
+      cur.stale = { id, v, ...(up !== id ? { via: up } : {}), at: nowIso(at) }; seen.add(a.id); queue.push(a.id);
+    }
+  }
+}
+/** Current versions that were built on an older version of something they depend on. */
+export const staleArtifacts = (m) => Object.keys(m.artifacts).map((id) => ({ id, version: currentVersion(m, id) })).filter((x) => x.version?.stale).map((x) => ({ id: x.id, v: x.version.v, stale: x.version.stale }));
 
 /** Change the status of the current versions of some artifacts, for example when they are reviewed or answered. */
 export function markVersions(root, ids, status, { approval, only = null, versions = null } = {}) {
@@ -222,7 +248,8 @@ export function designOverview(ctx, d = ctx.state) {
     const status = !s ? 'off' : s.status === 'skipped' ? 'skipped' : s.status !== 'done' ? (a?.status === 'rejected' ? 'rejected' : 'not-ready') : !a ? 'not-ready' : a.status === 'pending' ? 'awaiting-approval' : a.status === 'approved' ? 'approved' : a.status;
     return { gate, stage: s?.id ?? GATES[gate]?.review ?? null, approval: a?.id ?? null, status };
   });
-  const artifacts = Object.values(m.artifacts).map((a) => { const cur = currentVersion(m, a.id); return { id: a.id, kind: a.kind, title: a.title, current: a.current, status: cur?.status ?? null, approval: cur?.approval ?? null, versions: a.versions.map((v) => ({ v: v.v, at: v.at, status: v.status, approval: v.approval, files: v.files.map((f) => ({ path: f.path, type: f.type })) })), ids: cur?.ids ?? EMPTY_IDS() }; });
+  // Versions recorded before dependencies were kept have no dependsOn; they are shown with an empty list.
+  const artifacts = Object.values(m.artifacts).map((a) => { const cur = currentVersion(m, a.id); return { id: a.id, kind: a.kind, title: a.title, current: a.current, status: cur?.status ?? null, approval: cur?.approval ?? null, stale: cur?.stale ?? null, checks: cur?.checks ?? null, versions: a.versions.map((v) => ({ v: v.v, at: v.at, status: v.status, approval: v.approval, dependsOn: v.dependsOn ?? [], stale: v.stale ?? null, files: v.files.map((f) => ({ path: f.path, type: f.type })) })), ids: cur?.ids ?? EMPTY_IDS() }; });
   const items = Object.values(d.items ?? {}).filter((i) => !i.deferred); const done = new Set(leaves(d.items ?? {}).filter((i) => i.verification === 'verified').map((i) => i.id));
   const cover = (id, k) => {
     const all = currentVersion(m, id)?.ids[k] ?? []; const planned = new Set(); const verified = new Set();

@@ -11,7 +11,7 @@
 | Work that differs from what was reviewed | A commit contains exactly the reviewed content. When a commit hook changes it, it is reviewed again. Commits made inside a working copy are never used |
 | Secrets in commits, logs or the dashboard | Every added line is checked before each commit and again before each push, also in files that Git treats as binary, such as UTF-16 text. Secrets are hidden in output, also user names and passwords in addresses. Credentials are read from the environment or the `gh` and `az` programs when needed, and never stored. The check knows common formats only, see [limits](limitations.md) |
 | Credentials sent to the wrong server | A GitHub token goes to a GitHub Enterprise server only when `GH_HOST` or `GITHUB_SERVER_URL` names that server |
-| Instructions hidden in files or web pages | Agents are told to treat content as data. More important: the engine accepts only structured results, and approvals count only when the user types them or chooses them in a dialog that shows the request; the scope, designs, deployments, weaker policies and accepted security risks count only when typed. Commands that would answer for the user are refused when they are recognized; see [limits](limitations.md) for what a hostile program could still do |
+| Instructions hidden in files or web pages | Agents are told to treat content as data. More important: the engine accepts only structured results, and approvals count only when the user types them or chooses them in a dialog that shows the request; the scope, designs, deployments, weaker policies, accepted security risks, destructive migrations, changes to migration history and migration runs outside development, breaking API changes and extensions count only when typed. Commands that would answer for the user are refused when they are recognized; see [limits](limitations.md) for what a hostile program could still do |
 | Commands built from names | Programs are started with a list of arguments, not through a shell. Arguments that Windows cannot pass safely are refused |
 | Files outside the project | Paths are resolved and must stay inside |
 | Other websites reading the dashboard | It listens on this computer only, has no controls, checks host and origin, and shows all data as text |
@@ -21,7 +21,7 @@
 
 ## What leaves your machine
 
-Nothing, unless you turn it on. Pull requests send commits, titles and descriptions to the service you configure. Tags are never pushed. Commits that DevPilot did not make, including ones from before it started, are sent only after you include them. Team coordination pushes one branch with task IDs, chosen names, counts and times. There is no telemetry. Claude Code itself talks to Anthropic as always.
+Nothing, unless you turn it on. Pull requests send commits, titles and descriptions to the service you configure. Tags are never pushed. Commits that DevPilot did not make, including ones from before it started, are sent only after you include them. Team coordination pushes one branch with task IDs, chosen names, counts and times. With `team.share` (off by default, in development) that branch also carries your open blockers and approvals, with redacted and shortened titles and your developer name, and your pull requests; see [several developers](configuration.md#several-developers). There is no telemetry. Claude Code itself talks to Anthropic as always.
 
 ## What it changes outside `.devpilot`
 

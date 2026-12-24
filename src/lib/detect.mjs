@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readJson, toPosix, uniq } from './util.mjs';
+import { classifyProject } from './classify.mjs';
 
 const SKIP = new Set(['node_modules', '.git', '.devpilot', 'dist', 'build', 'out', 'target', 'bin', 'obj', 'vendor', '.venv', 'venv', '__pycache__', '.next', 'coverage']);
 const CODE = /\.(m?[jt]sx?|cjs|py|cs|java|kt|go|rs|rb|php|vue|svelte|swift|dart|sql|css|scss|html)$/i;
@@ -56,12 +57,15 @@ export function detectProject(root, git = null) {
   if (has(/(^|\/)Gemfile$/).length) stack.push('Ruby');
   if (has(/(^|\/)Dockerfile$/).length) stack.push('Docker');
   if (has(/(^|\/)(migrations?|db\/migrate)\//i).length) stack.push('Database migrations');
+  // Greenfield or existing, the kinds of project, data, sign-in and CI, each with its evidence. Reads manifests only.
+  const readSmall = (f) => { try { const p = path.join(root, f); return fs.statSync(p).size <= 1024 * 1024 ? fs.readFileSync(p, 'utf8') : null; } catch { return null; } };
+  const { read: _read, ...classification } = classifyProject(files, readSmall);
   const docs = has(/\.(md|markdown|txt)$/i).filter((f) => !/(^|\/)(node_modules|license|changelog)/i.test(f));
   return {
     type: code.length === 0 ? 'new' : 'existing', files: files.length, codeFiles: code.length, stack: uniq(stack), tests, notes,
     // Suggestions only: the user chooses which documents are requirements.
     requirements: docs.filter((f) => /(^|[\/_-])(prd|requirements?|specs?|specification|user-?stor|backlog|features?|scope)([._-]|\/|$)/i.test(f)).slice(0, 30),
     instructions: docs.filter((f) => /(^|\/)(claude(\.local)?|agents|contributing|coding[-_ ]?(standards?|guidelines?)|conventions?|security|architecture)\.md$/i.test(f)).slice(0, 30),
-    ci: has(/^(\.github\/workflows\/.+|azure-pipelines.*\.ya?ml|\.gitlab-ci\.yml|Jenkinsfile)$/), hasHistory: !!git?.head(),
+    ci: has(/^(\.github\/workflows\/.+|azure-pipelines.*\.ya?ml|\.gitlab-ci\.yml|Jenkinsfile)$/), hasHistory: !!git?.head(), classification,
   };
 }

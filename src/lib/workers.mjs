@@ -13,13 +13,16 @@ import { UNCHECKED, addFinding, findingsOf, isBlocking, readyToVerify, recordRev
 import { draftsDir, leftBehind, openWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { gitLock } from './commit.mjs';
 import { writePacket } from './packets.mjs';
+import { prepareSources, useSources } from './context-packages.mjs';
 import { PERMANENT, addBlocker, classifyFailure } from './blockers.mjs';
-import { modelRequest } from './config.mjs';
+import { modelRequest, valueAt } from './config.mjs';
+import { loadPolicies } from './policy.mjs';
 import { isCapability, scoped } from './spaces.mjs';
 import { restricted } from './activation.mjs';
 import { renewLease } from './context.mjs';
 import { inspectCapability, matchCapabilities, recordProcedures, recordUse, requestCapability } from './capabilities.mjs';
 import { refsOf } from './artifacts.mjs';
+import { designOverlap, overlapIndex } from './graph.mjs';
 import { visualProblems } from './testing.mjs';
 import { contractProblems } from './contract.mjs';
 
@@ -112,13 +115,30 @@ export function reserve(ctx, d, emit, { role, item = null, stage = null, agent, 
   d.workers[w.id] = w;
   const fit = matchCapabilities(ctx, d, emit, item, role); w.capabilities = fit.skills.map((s) => s.id);
   if (fit.agent) Object.assign(w, { profile: fit.agent.id, agent: 'specialist', capabilities: [...w.capabilities, fit.agent.id], tools: fit.agent.tools });
+  // Agent permissions of the policy: only the tools it allows for this kind of worker, also within a specialization. The
+  // agent of a planning or design stage is reserved as an analyst, and its limit is the policy's "stage" list.
+  const kind = stage ? 'stage' : role;
+  const allowed = ['builder', 'reviewer', 'fixer', 'analyst', 'stage'].includes(kind) ? valueAt(loadPolicies({ config: ctx.config }).effective, `agents.tools.${kind}`) : undefined;
+  if (allowed) Object.assign(w, { tools: w.tools?.length ? w.tools.filter((t) => allowed.includes(t)) : [...allowed], policyTools: [...allowed] });
   Object.assign(w, writePacket(scoped({ ...ctx, state: d }, item), d, w, { item, scope, fit }));
   emit('worker.reserved', { item: item?.id, summary: `${w.id}: ${agent} for ${item?.id ?? stage}${cycle ? `, review ${cycle}` : ''}` });
   return w;
 }
 
-/** Why a builder may not start on a ready task right now, or null. Shared by dispatch, the stop hook and the runner. */
-export function builderObstacle(ctx, d, item) {
+/**
+ * Why a builder may not start on a ready task right now, or null. Shared by dispatch, the stop hook and the runner.
+ * `index` (overlapIndex of d.items) is passed by callers that ask for many tasks of one state, so the plan is read once.
+ */
+export const builderObstacle = (ctx, d, item, index = null) => obstacleOf(ctx, d, item, index)?.why ?? null;
+/** The obstacle, and whether it is a conflict with another task's work (shared files or design elements), which is recorded. */
+function obstacleOf(ctx, d, item, index = null) { const why = otherObstacle(ctx, d, item); if (why) return { why }; const c = conflictOf(d, item, index); return c ? { why: c.why, conflict: c } : null; }
+/** Another task holds files or design elements this one would change too, and neither waits for the other: wait for it. */
+function conflictOf(d, item, index = null) {
+  const other = ownershipConflict(d, item); if (other) return { with: other.id, why: `${other.id} is working on the same files` };
+  const g = designOverlap(d.items, item, owners(d).filter((o) => isCapability(o) === isCapability(item)), index ?? overlapIndex(d.items));
+  return g ? { with: g.task, element: g.element, why: `${g.task} builds ${g.element} too, so they run one after the other` } : null;
+}
+function otherObstacle(ctx, d, item) {
   if (ctx.config.team.enabled && !isCapability(item)) {
     const claim = d.meta.team?.claims?.[item.id]; const live = claim && Date.parse(claim.expires) > ctx.now();
     if (d.meta.team?.doneElsewhere?.[item.id]) return `${d.meta.team.doneElsewhere[item.id]} has finished it. Pull the newest commits`;
@@ -129,8 +149,6 @@ export function builderObstacle(ctx, d, item) {
   const limit = ctx.config.concurrency.workstreams[item.workstream];
   if (limit !== undefined && activeWorkers(d).filter((w) => w.role === 'builder' && w.workstream === item.workstream).length >= limit) return `workstream ${item.workstream} is at its limit`;
   if (isCapability(item) && activeWorkers(d).filter((w) => isCapability(d.items[w.item])).length >= ctx.config.capabilities.maxInProgress) return 'enough capability work is running';
-  const other = ownershipConflict(d, item);
-  if (other) return `${other.id} is working on the same files`;
   const res = resourceConflict(ctx, d, item);
   return res ? `${res} is in use` : null;
 }
@@ -139,11 +157,13 @@ export function builderObstacle(ctx, d, item) {
 function fill(ctx, d, { open, begin, skip = () => {} }) {
   let { free, reviewers } = capacity(ctx, d);
   if (restricted(d, 'agents') || ctx.config.workflow === 'recovery') return;
+  // Worked out once for the whole pass: the plan's dependencies do not change while workers are handed out.
+  const index = overlapIndex(d.items);
   for (const { item, role } of candidates(ctx, d)) {
     if (free <= 0) { skip(item, 'all workers are busy'); continue; }
     if (role === 'reviewer' && reviewers >= ctx.config.concurrency.reviewers) { skip(item, 'all reviewers are busy'); continue; }
     if (role === 'builder') {
-      const why = builderObstacle(ctx, d, item) ?? open(item); if (why) { skip(item, why); continue; }
+      const o = obstacleOf(ctx, d, item, index); const why = o?.why ?? open(item); if (why) { skip(item, why, o?.conflict ?? null); continue; }
       move(item, 'impl', 'assigned', '', ctx.now());
     }
     if (role === 'reviewer') reviewers++;
@@ -165,11 +185,18 @@ export function dispatch(ctx) {
     },
     begin(item, role) { draft.workers[`draft-${++n}`] = { id: `draft-${n}`, role, item: item.id, workstream: item.workstream, status: 'reserved' }; },
   });
+  // The knowledge and the dependency graph for the packets are read here too, outside the lock: checking the knowledge
+  // against its evidence grows with the project.
+  const prepared = n ? prepareSources(ctx, draft) : null;
   return ctx.store.transact((d, emit) => {
-    ctx.assertCoordinator(d);
-    const started = []; const skipped = [];
+    ctx.assertCoordinator(d); useSources(d, prepared);
+    const started = []; const skipped = []; const waiting = new Set();
     fill(ctx, d, {
-      skip: (item, why) => skipped.push({ item: item.id, why }),
+      // A task that waits for another one's files or design elements says so once, and keeps the reason until it starts.
+      skip: (item, why, conflict) => {
+        skipped.push({ item: item.id, why }); if (!conflict) return; waiting.add(item.id);
+        if (item.waitingOn?.with !== conflict.with || item.waitingOn?.why !== why) { item.waitingOn = { with: conflict.with, why, ...(conflict.element ? { element: conflict.element } : {}), since: nowIso(ctx.now()) }; emit('task.waits', { item: item.id, summary: `${item.id} waits: ${why}` }); }
+      },
       open(item) {
         const p = places.get(item.id); if (!p) return 'its working copy is prepared in the next step'; if (p.busy) return GIT_BUSY;
         if (p.error) { const b = addBlocker(ctx, d, emit, { item: item.id, kind: p.error.code === 'DIRTY_FILES' ? 'external' : 'technical', title: p.error.message, source: 'workspace' }); if (p.error.details?.files) b.dirty = p.error.details.files; return p.error.message; }
@@ -180,6 +207,7 @@ export function dispatch(ctx) {
         started.push(reserve(ctx, d, emit, { role, item, agent: agentFor(item, role, scope ?? {}, refsOf(d.items, item).screens), cycle: scope?.cycle ?? null, scope }));
       },
     });
+    for (const i of leaves(d.items)) if (i.waitingOn && !waiting.has(i.id)) delete i.waitingOn;
     return { started, skipped, capacity: capacity(ctx, d) };
   });
 }
@@ -325,6 +353,8 @@ export function reapWorkers(ctx, d, emit) {
     else if (w.status === 'reserved' && quiet > RESERVED_MINUTES) { finish(ctx, w, 'expired'); release(ctx, d, emit, w, 'the agent was never started'); n++; }
     else if (w.status === 'running' && quiet > ctx.config.concurrency.timeoutMinutes) { finish(ctx, w, 'interrupted'); w.failed = true; release(ctx, d, emit, w, `no sign of life for ${Math.round(quiet)} minutes`); n++; }
   }
+  // A stage marked running without a live agent (its record ended, or a crash lost it) is put back like a lost agent's stage.
+  for (const s of Object.values(d.stages ?? {})) if (s.status === 'running' && !activeWorkers(d).some((w) => w.id === s.worker && w.stage === s.id)) { Object.assign(s, { status: 'pending', attempts: (s.attempts ?? 0) + 1, worker: null }); emit('stage.recovered', { summary: `${s.title ?? s.id} had no live agent and starts again` }); n++; }
   return n;
 }
 

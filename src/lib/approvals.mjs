@@ -4,6 +4,7 @@ import { clip, fail, hashOf, nowIso, sha256 } from './util.mjs';
 import { policyFingerprint, withDesignPolicy } from './config.mjs';
 import { ancestors, leaves } from './plan.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
+import { addSignature, localIdentity, progressOf, requirementText, roleGate, signatureOf, waitingText, whoText } from './roles.mjs';
 
 const ID = 'A-\\d{1,6}';
 
@@ -11,16 +12,19 @@ const ID = 'A-\\d{1,6}';
  * What only the user's own typed "approve A-n" answers, never a choice in a dialog. An agent puts a dialog together, so it
  * cannot show which plan, design, deployment, weaker policy or accepted risk is meant. The hook and the policy use this too.
  */
-export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance' });
+export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance', migration: 'a destructive migration, a change to migration history or a migration run outside development', 'breaking-api-change': 'a breaking API change', extension: 'an extension' });
 export const typedOnly = (kind) => Object.hasOwn(TYPED_ONLY, kind);
 
-export function requestApproval(ctx, d, emit, { kind, title, details = [], binding, items = null, decision = null, item = null }) {
+export function requestApproval(ctx, d, emit, { kind, title, details = [], binding, items = null, decision = null, item = null, authors = null }) {
   const same = Object.values(d.approvals).find((a) => a.status === 'pending' && a.kind === kind && a.item === item && a.decision === decision && (!['gate', 'plugin'].includes(kind) || a.title === title) && (kind !== 'design' || a.items?.gate === items?.gate));
   if (same && same.binding === binding) return same;
   if (same) { same.status = 'superseded'; same.closedAt = nowIso(ctx.now()); }
   const n = (d.meta.approvalSeq ?? 0) + 1;
   d.meta.approvalSeq = n;
   const a = { id: `A-${n}`, kind, title, details, binding, items, decision, item, status: 'pending', requestedAt: nowIso(ctx.now()) };
+  // Approval roles of the policy: who requested it and who wrote the change are kept for separation of duties.
+  const req = ctx.config ? roleGate(ctx, d, a) : null;
+  if (req) Object.assign(a, { details: [...details, requirementText(req)], ...(req.separate ? { requestedBy: localIdentity(ctx), authors: (authors ?? []).slice(0, 20) } : {}) });
   d.approvals[a.id] = a;
   emit('approval.requested', { summary: `${a.id}: ${title}` });
   return a;
@@ -51,7 +55,7 @@ export function requestScopeApproval(ctx, d, emit) {
   return requestApproval(ctx, d, emit, { kind: 'scope', title: 'Approve the project scope and execution policies', details, binding, items: { scope: items, policy, documents } });
 }
 
-export function resolveApproval(ctx, d, emit, id, answer, { source, session = null, text = '', note = '' }) {
+export function resolveApproval(ctx, d, emit, id, answer, { source, session = null, text = '', note = '', env = process.env }) {
   const a = d.approvals[id];
   if (!a) fail('UNKNOWN_APPROVAL', `There is no approval request ${id}.`);
   if (a.status !== 'pending') return { changed: false, approval: a };
@@ -61,6 +65,15 @@ export function resolveApproval(ctx, d, emit, id, answer, { source, session = nu
   // An agent puts a dialog together. Allowing a deployment needs the user's own words.
   if (a.kind === 'deployment' && source !== 'user-prompt') fail('NOT_USER_INPUT', `A deployment is authorized only by typing "approve ${a.id}" in the chat.`);
   if (typedOnly(a.kind) && source !== 'user-prompt') fail('NOT_USER_INPUT', `${TYPED_ONLY[a.kind][0].toUpperCase()}${TYPED_ONLY[a.kind].slice(1)} is approved only by typing "approve ${a.id}" in the chat.`);
+  // With approval roles or separation of duties, the answer is the signature of the person at this machine. The request is
+  // approved once every role (and number of people) it needs has signed this version; until then it stays open.
+  const req = answer === 'approved' && ctx.config ? roleGate(ctx, d, a, { env }) : null;
+  if (req) {
+    const who = localIdentity(ctx); const r = signatureOf(a, req, who, { at: nowIso(ctx.now()), source, session });
+    if (r.signature) { addSignature(a, r.signature); emit('approval.signed', { summary: `${a.id}: approved by ${whoText(who)}${r.signature.roles.length ? ` as ${r.signature.roles.join(', ')}` : ''}` }); }
+    const p = progressOf(a, req);
+    if (!p.complete) { if (!r.signature) fail('NOT_AUTHORIZED', `${a.id} was not approved: ${r.why}. It still needs ${waitingText(p)}.`); return { changed: true, approval: a, waiting: waitingText(p) }; }
+  }
   a.status = answer;
   a.closedAt = nowIso(ctx.now());
   a.note = clip(note, 1000); a.evidence = { source, session, text: clip(text, 300), hash: sha256(text) };
@@ -75,6 +88,9 @@ export function resolveApproval(ctx, d, emit, id, answer, { source, session = nu
   }
   return { changed: true, approval: a };
 }
+
+/** Is this the approval of exactly this version? An approval of an earlier version does not count for a later one. */
+export const approvedFor = (a, binding) => !!a && a.status === 'approved' && a.binding === binding;
 
 /** Words after the ID are the answer to a question. For anything else they could be a condition or a doubt, so nothing is recorded. */
 export function unclear(a, note) {

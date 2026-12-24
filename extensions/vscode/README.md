@@ -19,9 +19,17 @@ Click the DevPilot icon in the Activity Bar:
 - **Overview**: project, run state, verified tasks of the approved scope, active, ready, waiting and blocked tasks, workers in use, verified commits, release readiness, the coordinating session and what the work waits for.
 - **Needs You**: approvals and decisions waiting for you, and open blockers with their recommendation.
 - **Agents, Tasks and Tests**: running agents, every task and micro-task with its state, review cycles with open and fixed findings, and test figures.
-- **Delivery**: pull requests with review and checks, and the tasks queued for the next one.
+- **Approvals**: approvals waiting for your answer, with the ones that count only when you type the answer marked.
+- **Implementation Plan**: the planning stages, the tasks by workstream, and progress by phase.
+- **Testing**: checks run and reused, failing and pending checks, the latest result of each check with its failure class, a flaky mark or a pass on a retry, and CI failures.
+- **Dependency Graph and Impact**: the graph in numbers, the tasks to re-check after a design revision, possible conflicts, and **Show the Impact of an ID or File**.
+- **Security Findings**: open findings, findings waiting for a re-review and accepted ones, how many hold delivery, and the last run of each scan.
+- **Team** (when team coordination is on): who works on what, and when the team branch was last synchronized.
+- **Policies**: the policies that apply, the security gate they set, and the violations that hold delivery.
+- **Deployment Readiness**: the readiness state reached, from recorded evidence only.
+- **Queue and Pull Requests**: pull requests with review and checks, and the tasks queued for the next one.
 - **Skills and Agents**: skills, agents and scripts that DevPilot generated for the project.
-- **Design Studio** (projects that design first): requirements, screens, design system, architecture, data model and API with their versions and approvals. A screen or file opens a sandboxed preview with device widths, light and dark, screen and version selectors, and per screen the tasks that build it and its latest visual test.
+- **Design Studio** (projects that design first): requirements, screens, design system, architecture, data model, API and deployment design with their versions, change summaries, review findings and approvals, and a stale mark on a version built on an older one. A screen or file opens a sandboxed preview with device widths, light and dark, screen and version selectors, and per screen the tasks that build it and its latest visual test.
 
 The status bar shows, for example, `DevPilot: 3 agents`, `DevPilot: Awaiting approval`, `DevPilot: Paused`, `DevPilot: Completed` or `DevPilot: Disconnected`. Click it to open the sidebar.
 
@@ -42,6 +50,7 @@ Everything comes from the project's own saved state, through the plugin's local,
 | DevPilot: Check Setup | Finds Claude Code and the plugin, and runs `devpilot doctor` |
 | DevPilot: Install Claude Code Plugin | Installs the plugin from a folder you choose, with `claude plugin marketplace add` and `claude plugin install` |
 | DevPilot: Open Design Preview | Opens a stored design artifact in a sandboxed preview panel |
+| DevPilot: Show the Impact of an ID or File | Asks for an ID or a project file and shows the plugin's `devpilot impact` answer in the output. The plugin may refresh its project knowledge and, for a requirement, record the assessment in the journal |
 
 Clicking a task, blocker or queued item shows its details (`devpilot show`). Clicking a pull request opens it, for https links only. Clicking an approval copies `approve A-2`: **approvals are given only by typing them in Claude Code**, and the extension never sends one.
 

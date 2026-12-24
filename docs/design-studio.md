@@ -1,6 +1,6 @@
 # Design first, then full stack
 
-> **New in the next release; being verified.** This page describes how the design-first workflow is meant to work. None of it has been seen working in a real Claude Code session yet, and parts are still being built. [How each capability was verified](verification-status.md) says what was verified and how.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** Stages, gates and versions are tested with scripted agents, and the previews at the dashboard server; none of it has run with a real model, and the table at the end says which parts are still being built. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 Before anything is built, DevPilot can design what the user will see, the data behind it and the contracts between the parts, and ask you to approve each of them. Builders then work against the approved versions, and reviewers check the code against them.
 
@@ -32,6 +32,32 @@ flowchart TD
 - In an existing project, discovery comes first. The design covers only the screens that are new or change, and reuses the existing design system and components. An unrequested redesign is a high finding in the review.
 - Projects that were already in progress when you update keep the stages they had.
 
+### Stages by their dependencies
+
+> **In development** (not in release 0.2.3). **Evidence: Tested.** This lifecycle is covered by automated tests with scripted agents only, and it is off unless you turn it on. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
+
+With `design.lifecycle` set to `dependencies` (`devpilot config set design.lifecycle dependencies` before planning starts), the design stages run by what each one builds on instead of one after the other:
+
+```mermaid
+flowchart TD
+    RR["requirements-review<br/>(gate: requirements)"] --> UX["ux-design"] --> UR["ux-review<br/>(gate: design)"]
+    RR --> ST["stack"] --> AR["architecture"]
+    AR --> DB["database"] --> DM["domain-model"] --> API["api-design"]
+    AR --> DEP["deployment"]
+    UR --> AV["architecture-review<br/>(gate: architecture)"]
+    API --> AV
+    DEP --> AV
+    AV --> P["plan"]
+```
+
+- The database, the domain and models, the API and integrations and the deployment each get a stage. `database` and `domain-model` are run by `data-architect`; `api-design` and `deployment` by `architect`.
+- A stage starts when every stage it depends on is done (or skipped by the skip rules) and that stage's gate is approved. Stages that do not depend on each other start together, as far as `concurrency.maxWorkers` allows. After the requirements are approved, for example, the UI design runs beside the stack and the architecture.
+- The architecture review waits for the approved UI design, so the contracts are checked against the screens before the plan.
+- No stage is passed over. Only the existing skip rules skip one: the UI stages without a graphical interface, and the database (as the data model) when nothing is stored.
+- A rejected design opens again only the stage and what depends on it. Architecture work that does not depend on the UI design stays.
+- A stage whose agent was lost starts again: the session's agents are taken back as before, and a stage still marked running without a live agent is put back on the next pass.
+- Without the setting, or with `sequential`, nothing changes.
+
 ## Artifacts
 
 | Artifact | Made by | Files | IDs |
@@ -41,8 +67,29 @@ flowchart TD
 | Architecture | `architect` | `ARCHITECTURE.md`, `diagrams/*.mmd` (and `.svg`), `adr/ADR-n.md` | ADR-n |
 | Data | `data-architect` | `DATABASE_DESIGN.md`, `models.json`, `er.mmd` | E-n entities, D-n DTOs |
 | API | `architect` | `api/openapi.json` or `API_CONTRACTS.md` | API-n endpoints |
+| Deployment (in development) | `architect` | `deployment/deployment.json`, `deployment/DEPLOYMENT.md` | none |
 
 The agents write working copies under `.devpilot/docs/`. When a stage is finished, the engine stores a numbered version under `.devpilot/artifacts/`, with a hash of every file and a `manifest.json` that lists versions and approvals. `.devpilot/` is excluded from Git, so designs are not pushed unless you export them with `/devpilot:design export`.
+
+The deployment design names the environments, the topology (each part, where it runs and what it connects to), the configuration by name only, and the rollout and rollback steps. Its check refuses a setting with a value, default or example, an assignment such as `NAME=value` in the notes, a part in an unknown environment and a missing rollout or rollback. It is approved with the architecture. Nothing is deployed in design. In the sequential lifecycle the architect may write it; in the dependency lifecycle it has its own stage.
+
+### What each version is built on
+
+> **In development** (not in release 0.2.3). **Evidence: Tested.** Version dependencies and stale notes are covered by automated tests only. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
+
+Each new version in `manifest.json` records in `dependsOn` the current version of each artifact it is built on, for example a UI design version 2 built on requirements version 3. When one of those gets a newer version, the current versions built on the older one, and what is built on them, get a `stale` note naming the newer version. The note changes no status or approval. The review stage of the gate lists stale versions, and the dashboard shows the note beside the status. Versions recorded before this have no `dependsOn` and are read as before.
+
+### Static content checks
+
+> **In development** (not in release 0.2.3). **Evidence: Tested.** The checks are covered by automated tests only; they read files, and do not render the prototype or run anything. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
+
+| Checked | What it looks for |
+|---|---|
+| PRD | The sections Objectives, Users and roles, Functional and Non-functional requirements, User stories, Business rules, Acceptance criteria, Security and privacy, Data, Integrations, Constraints, Assumptions, Open decisions and Exclusions, recognised by their headings. A section may say "Not applicable: <reason>". An existing project may write an amendment instead (a first heading with "Amendment"; Objective of the change, Changes, Impact on what exists, Acceptance criteria, Security and privacy, Open decisions, Exclusions) |
+| Design system | Colour (light and dark), type, spacing, icon, layout and interaction tokens, declared breakpoints, and states for each component |
+| Prototype | Each screen after the first is referenced outside its own `data-screen` marker; each declared state has a `data-state` element; `prefers-color-scheme` and the `#theme=`/`#screen=` fragment on `hashchange`; a viewport meta tag and a width media query; `<html lang>`; with forms, the five `data-form-state` values and `aria-invalid`; a label for each field and alt text for each image; the made-up-data banner |
+
+Each report also says what it did not check: click paths in a browser, states inside each screen, contrast, focus order, keyboard use and the layout at each width. By default (`design.checks` not set, or `report`) the problems go to the review stage under "Static checks by DevPilot" and are stored with the version. With `design.checks` set to `enforce`, they send the work back to its agent, as the other design checks do.
 
 The prototype is one HTML file with made-up data. It loads nothing over the network and shows "Prototype with made-up data. Nothing here is saved." on every screen. It has desktop, tablet and mobile layouts, light and dark themes, the loading, empty, error, success and permission states, and a switch between roles.
 
@@ -53,15 +100,39 @@ The [dashboard](dashboard.md) and the [VS Code extension](vscode-extension.md#de
 | Where | What |
 |---|---|
 | Dashboard, **Design Studio** | Each artifact with a version selector, its status and the approval it waits for. The prototype in a frame, with Desktop (1280), Tablet (834) and Mobile (390) widths, Light and Dark, and a screen selector. Screens with their requirements and the tasks that build them, the design system's components and tokens, and coverage: screens, entities and endpoints in total, planned and verified |
-| Dashboard, **Architecture Studio** | Architecture, data model and API with their versions. SVG diagrams as pictures; Mermaid diagrams as their source text, because no diagram library is bundled. Decisions, entities and DTOs from `models.json`, and endpoints from `openapi.json` (method, path, operationId, authentication) with their tasks |
-| VS Code, **Design Studio** view | Requirements (PRD), UI/UX designs (screens), design system, architecture, data model and API, each with its version and approval status. A screen or file opens a preview panel with the same device, theme, screen and version controls, and per screen "approved vs implemented": the tasks that build it and the latest visual-test screenshot, or "no visual test yet" |
+| Dashboard, **Architecture Studio** | Architecture, data model and API with their versions. SVG diagrams as pictures; Mermaid diagrams drawn by the built-in renderer (see [Diagrams](#diagrams)), with their source text beside them. Decisions, entities and DTOs from `models.json`, and endpoints from `openapi.json` (method, path, operationId, authentication) with their tasks |
+| Dashboard, both studios | For each artifact: its versions, the change summary of the version shown, the summary the engine stored with it, and the findings of its design review next to it (see [Versions and change summaries](#versions-and-change-summaries)) |
+| VS Code, **Design Studio** view | Requirements (PRD), UI/UX designs (screens), design system, architecture, data model and API, each with its version and approval status, its versions with their change summaries, and its design review with the findings of the latest round. A screen or file opens a preview panel with the same device, theme, screen and version controls, the change summary and review findings, and per screen "approved vs implemented": the tasks that build it and the latest visual-test screenshot, or "no visual test yet" |
 
 How the files are served:
 
 - Only a file listed in the manifest for that version is served, at `/artifact/<id>/<version>/<path>`, and only while its content still has the recorded SHA-256. Anything else, including `..` in any spelling, answers 404.
 - Every artifact answer carries `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; ...`. The sandbox has no `allow-same-origin`, so a prototype's scripts run in an opaque origin: they cannot call the dashboard's API, read its page or reach anything on the network. The frames that show prototypes are sandboxed the same way.
-- SVG is shown only through `<img>`, which runs no script. Markdown and Mermaid are served as plain text.
+- SVG is shown only through `<img>`, which runs no script. Markdown and Mermaid are served as plain text; a Mermaid file asked for with `?view=svg` comes drawn (below).
 - Approving is never done from these views. They show the text to type, for example `approve A-3`; the extension can copy `approve A-3` or `reject A-3 <your words>` for you to paste into Claude Code.
+
+### Diagrams
+
+> **In development** (not in release 0.2.3). **Evidence: Tested.** The renderer and the change summaries are covered by unit and server tests only, and have not been seen in a real browser or VS Code window. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
+
+DevPilot draws Mermaid diagrams with a small renderer of its own (`src/lib/diagram.mjs`, no dependency and nothing fetched). The status service runs it on the stored file after checking its hash, when the file is asked for as `/artifact/<id>/<version>/<file>.mmd?view=svg`. The dashboard shows the drawing through `<img>`, and the VS Code preview frames it like any artifact, under the same sandbox policy.
+
+| Diagram | Drawn |
+|---|---|
+| `flowchart` or `graph` (architecture, data flow) | Nodes with their label and shape, links (`-->`, `---`, `-.->`, `==>`, longer forms) with their labels, `&` groups and several statements on a line, in the direction given. Groups (`subgraph`) are named in a note under the drawing, not drawn as boxes |
+| `sequenceDiagram` | Participants and actors, messages with their arrow kind, `autonumber`, notes, and `loop`, `alt`, `opt`, `par`, `critical` and `break` blocks with their `else` parts |
+| `erDiagram` | Entities with their attributes and keys, and relationships with their cardinality and label |
+
+Every label is escaped and clipped, so text such as `<script>`, `javascript:` or `onload=` stays text. The drawing has no script, no link, no style sheet and no external reference; colours, classes and click actions in the source are never applied, and a note says so. A diagram larger than 64 KB, with a line longer than 1,000 characters or more than 150 nodes, 300 links, 30 participants, 300 messages or 60 entities, or of any other kind (for example `pie` or `classDiagram`), is not drawn: it is shown as its Mermaid source with the reason. The layout is simple and does not try to match Mermaid's own; an `.svg` the agent stored beside the `.mmd` is shown instead when there is one.
+
+### Versions and change summaries
+
+`/api/design` gives each version what changed since the version before it, from the manifest and never from file contents in the answer:
+
+- **Files** added, removed or changed, by their recorded hash.
+- **IDs** added, removed or changed in the version's JSON files: screens, components, entities, DTOs and other objects with an ID such as `S-1`, and OpenAPI operations by their `operationId` or `x-id`. An ID counts as changed when its definition differs. When a file is no longer as it was recorded, the IDs are not compared and the summary says so.
+
+Only the ten newest versions of an artifact are compared, and each list is cut at 200 entries with the count of the rest. Each artifact also carries its **design review**: the review stage of its gate, the number of rounds, the verdict and the findings of the latest round (severity, title, what was expected, what was found, the correction), and the remarks the review passed on to the next stage.
 
 ### What a prototype can rely on
 
@@ -101,7 +172,7 @@ Two reviewer focuses join the review cycles of tasks with screens:
 
 ## Checking the built UI against the design
 
-> **New; being verified.** The comparison, selection and findings below are covered by automated tests with generated images. A real browser has not been used with it yet: no Playwright script or other screenshot command has been run against a real project.
+> **In development** (not in release 0.2.3). **Evidence: Tested.** The comparison, selection and findings below are covered by automated tests with generated images; no real browser, Playwright script or other screenshot command has been run against a real project. Not yet seen in a real Claude Code session. See [how each capability was verified](verification-status.md).
 
 DevPilot does not bundle a browser. A check of kind `visual` runs the project's own screenshot command, for example a Playwright script that the stack stage set up:
 
@@ -139,8 +210,10 @@ A feature is finished only when every layer it needs is finished and verified: i
 | Agent definitions (`ux-designer`, `design-reviewer`, `data-architect`, `architecture-reviewer`, `visual-qa`, `accessibility-reviewer`) and the extended builder and reviewer rules | Written. Checked only for structure by the repository check. No real run yet |
 | `/devpilot:design` skill | Written. No real run yet |
 | Stages, gates, interface detection, artifact versions and plan traceability in the engine | Being built, with automated tests |
+| Stages by their dependencies (`design.lifecycle`), version dependencies and stale notes, static content checks (`design.checks`) and the deployment design | In development; Tested. No real run with agents yet |
 | Design views in the dashboard (Design Studio, Architecture Studio) and the artifact server | Built, with automated tests of the server's rules; the page was rendered in headless Edge with a project made by the engine |
 | Design Studio view and preview panel in VS Code | Built, with automated tests of the tree, the panel's policy and its messages. Not yet run in a real VS Code window |
+| Mermaid drawn by the built-in renderer, version change summaries and review findings in both views | In development; Tested: unit and server tests only, including labels that try to inject markup. Not yet seen in a real browser or VS Code window |
 | Screenshot comparison as a test kind (`visual`), its selection and the contract check helper | Being built, with automated tests on generated images. No real browser run yet |
 | Visual findings in the fix cycle, `visual-qa` and `accessibility-reviewer` review cycles | Connected in the engine, with an automated end-to-end test on generated images: a must-fix difference goes to a fixer and closes when the screen matches, an accepted medium difference is not raised again while it does not grow, the final cycle of a screen task goes to `visual-qa` (its packet lists the result and image paths) and the architecture and edge-case cycles of frontend work to `accessibility-reviewer`. No real run with agents yet |
 | Visual results in the previews | Built, with automated tests: `/api/design` gives each screen its latest result per width from `.devpilot/artifacts/visual-tests/<task>/<run>/result.json` (share, threshold, verdict, time), and `/visual/` serves only the images such a result names. The dashboard's "approved vs implemented" column and the VS Code screen nodes show it. Not yet seen in a real browser or VS Code window |

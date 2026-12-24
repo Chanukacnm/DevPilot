@@ -20,7 +20,8 @@ const SERVER_DEPS = { express: 'Express', fastify: 'Fastify', 'koa-router': 'Koa
 const MAX_FILE = 1024 * 1024; const MAX_FILES = 5000;
 
 const read = (dir, f) => { try { const p = path.join(dir, f); const st = fs.statSync(p); return st.isFile() && st.size <= MAX_FILE ? fs.readFileSync(p, 'utf8') : ''; } catch { return ''; } };
-const lineAt = (text, i) => text.slice(0, i).split('\n').length;
+/** Line numbers by binary search over the line starts, so many routes or calls in one file stay linear. */
+const lineFinder = (text) => { const starts = [0]; for (let i = text.indexOf('\n'); i >= 0; i = text.indexOf('\n', i + 1)) starts.push(i + 1); return (at) => { let lo = 0; let hi = starts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (starts[mid] <= at) lo = mid; else hi = mid - 1; } return lo + 1; }; };
 const join = (...parts) => `/${parts.map((p) => String(p ?? '').replace(/^\/+|\/+$/g, '')).filter(Boolean).join('/')}`;
 /** The same path shape as the contract check: /users/{id}, /users/:id and /users/<int:id> are one shape. */
 export const routeShape = (p) => { const s = String(p).split(/[?#]/)[0].replace(/\{[^}/]+\}|:[A-Za-z_][\w-]*|<[^>/]+>|\[[^\]/]+\]/g, '{}').replace(/\/{2,}/g, '/'); return s.length > 1 ? s.replace(/\/$/, '') : s; };
@@ -39,8 +40,8 @@ export function routeFrameworks(dir, files) {
 }
 
 function scanJs(text, file, nest) {
-  const routes = []; const prefixes = [];
-  const add = (method, p, i) => { if (typeof p === 'string' && p.startsWith('/') && !p.includes('${')) routes.push({ method: method && method !== 'ALL' ? method : null, path: p, file, line: lineAt(text, i) }); };
+  const routes = []; const prefixes = []; const lineAt = lineFinder(text);
+  const add = (method, p, i) => { if (typeof p === 'string' && p.startsWith('/') && !p.includes('${')) routes.push({ method: method && method !== 'ALL' ? method : null, path: p, file, line: lineAt(i) }); };
   // app.get('/x', ...), router.post("/x", ...): the receiver is a plain name that is not a client.
   for (const m of text.matchAll(new RegExp(`(?<![\\w$.])([A-Za-z_$][\\w$]*)\\s*\\.\\s*(${VERBS})\\s*\\(\\s*(['"\`])(\\/[^'"\`\\n]*)\\3`, 'g'))) if (!NOT_SERVER.has(m[1])) add(m[2].toUpperCase(), m[4], m.index);
   // router.route('/x').get(...).post(...)
@@ -53,14 +54,16 @@ function scanJs(text, file, nest) {
   if (nest) {
     for (const m of text.matchAll(/setGlobalPrefix\s*\(\s*['"`]([^'"`]*)['"`]/g)) prefixes.push(join(m[1]));
     const controllers = [...text.matchAll(/@Controller\s*\(\s*(?:['"`]([^'"`]*)['"`]|\{[^}]*?path\s*:\s*['"`]([^'"`]*)['"`][^}]*\})?\s*\)/g)].map((m) => ({ at: m.index, base: m[1] ?? m[2] ?? '' }));
-    for (const m of text.matchAll(/@(Get|Post|Put|Patch|Delete|Head|Options|All)\s*\(\s*(?:['"`]([^'"`]*)['"`])?\s*\)/g)) { const c = controllers.filter((x) => x.at < m.index).at(-1); if (c) add(m[1].toUpperCase(), join(c.base, m[2] ?? ''), m.index); }
+    // Both lists are in text order, so the controller of each method is found by moving one pointer forward.
+    let k = -1;
+    for (const m of text.matchAll(/@(Get|Post|Put|Patch|Delete|Head|Options|All)\s*\(\s*(?:['"`]([^'"`]*)['"`])?\s*\)/g)) { while (k + 1 < controllers.length && controllers[k + 1].at < m.index) k++; const c = controllers[k]; if (c) add(m[1].toUpperCase(), join(c.base, m[2] ?? ''), m.index); }
   }
   return { routes, prefixes };
 }
 
 function scanPy(text, file) {
-  const routes = []; const prefixes = [];
-  const add = (method, p, i) => { if (typeof p === 'string' && p.startsWith('/')) routes.push({ method, path: p, file, line: lineAt(text, i) }); };
+  const routes = []; const prefixes = []; const lineAt = lineFinder(text);
+  const add = (method, p, i) => { if (typeof p === 'string' && p.startsWith('/')) routes.push({ method, path: p, file, line: lineAt(i) }); };
   for (const m of text.matchAll(/@\s*([A-Za-z_][\w.]*)\.route\(\s*['"]([^'"]+)['"]([^)]*)\)/g)) { const list = /methods\s*=\s*[[(]([^\])]*)[\])]/.exec(m[3])?.[1]; const methods = list ? [...list.matchAll(/['"]([A-Za-z]+)['"]/g)].map((x) => x[1].toUpperCase()) : ['GET']; for (const v of methods) add(v, m[2], m.index); }
   for (const m of text.matchAll(/@\s*([A-Za-z_][\w.]*)\.(get|post|put|patch|delete|head|options)\(\s*['"]([^'"]*)['"]/g)) add(m[2].toUpperCase(), m[3] || '/', m.index);
   for (const m of text.matchAll(/\b(?:url_prefix|prefix)\s*=\s*['"](\/[^'"]*)['"]/g)) prefixes.push(m[1]);
@@ -97,11 +100,13 @@ function operations(doc) {
   return out;
 }
 
+/** The operations of a contract by path shape, made once, so finding a route's operations does not go through all of them. */
+const byShape = (ops) => { const m = new Map(); for (const o of ops) for (const sh of o.shapes) { const l = m.get(sh) ?? []; if (!l.includes(o)) l.push(o); m.set(sh, l); } return m; };
 /** The path of a route as the contract would write it: plain, or under one of the prefixes found (its own file's first). */
-function resolve(route, prefixes, ops) {
+function resolve(route, prefixes, ops, index = byShape(ops)) {
   const own = prefixes.filter((p) => p.file === route.file).map((p) => p.prefix); const other = prefixes.filter((p) => p.file !== route.file).map((p) => p.prefix);
   const candidates = uniq([route.path, ...own.map((p) => join(p, route.path)), ...other.map((p) => join(p, route.path))]);
-  const fits = (c) => ops.filter((o) => o.shapes.includes(routeShape(c)) && (!route.method || o.method === route.method));
+  const fits = (c) => (index.get(routeShape(c)) ?? []).filter((o) => !route.method || o.method === route.method);
   for (const c of candidates) { const hit = fits(c); if (hit.length) return { path: c, ops: hit }; }
   return { path: route.path, ops: [] };
 }
@@ -118,7 +123,7 @@ export function contractDrift(root, { dir = root, files, openapi = null, source 
   const scan = scanRoutes(dir, files);
   if (!scan.frameworks.length) return { checked: false, reason: 'No supported server framework was found (Express, Fastify, Koa router, Hono, Restify, NestJS, Flask, FastAPI), so the routes were not checked. That is not a pass' };
   if (!scan.routes.length) return { checked: false, frameworks: scan.frameworks, reason: `No literal route was found for ${scan.frameworks.join(', ')}. Routes built at run time are not seen, so drift cannot be ruled out` };
-  const resolved = scan.routes.map((r) => ({ ...r, ...resolve(r, scan.prefixes, ops) }));
+  const index = byShape(ops); const resolved = scan.routes.map((r) => ({ ...r, ...resolve(r, scan.prefixes, ops, index) }));
   const mine = only ? resolved.filter((r) => only.includes(r.file)) : resolved;
   const hints = mine.map((r) => ({ method: r.method, path: r.path, source: `${r.file}:${r.line}` }));
   const check = hints.length ? checkOpenApiRoutes(root, c.doc, hints) : { checked: true, drift: [], findings: [] };
@@ -160,4 +165,73 @@ export function contractText(r) {
     `Routes the contract does not have: ${r.drift.length ? `\n${r.drift.map((x) => `  ${x.hint}${x.source ? ` (${x.source})` : ''}: ${x.reason}`).join('\n')}` : 'none'}`,
     `Contract endpoints not found in the code: ${r.missing.length ? `\n${r.missing.map((x) => `  ${x}`).join('\n')}` : 'none'}`,
     'A static scan does not see routes built at run time. A route reported missing may be registered in a way it cannot read.'].join('\n');
+}
+
+// ---- the code's own calls to the API ---------------------------------------------------------------------------------
+
+/** Receivers whose .get('/x') calls the API: HTTP clients and the names an instance of one usually has. */
+const CLIENTS = new Set(['axios', 'ky', 'api', 'apiClient', 'client', 'http', 'httpClient', 'instance', '$http', 'ofetch', '$fetch', 'backend', 'apiService', 'restClient']);
+const STR = '(?:\'([^\'\\n]*)\'|"([^"\\n]*)"|`([^`]{0,500})`)';
+const strOf = (m, i) => (m[i] !== undefined ? { text: m[i], quote: "'" } : m[i + 1] !== undefined ? { text: m[i + 1], quote: '"' } : { text: m[i + 2] ?? '', quote: '`' });
+/** The arguments of a call whose "(" is at `open`, at most 2000 characters, quoted text skipped. */
+function args(text, open) {
+  let depth = 0; let quote = null;
+  for (let i = open; i < text.length && i - open < 2000; i++) { const ch = text[i]; if (quote) { if (ch === '\\') i += 1; else if (ch === quote) quote = null; continue; } if (ch === '"' || ch === "'" || ch === '`') quote = ch; else if (ch === '(' || ch === '{' || ch === '[') depth += 1; else if ((ch === ')' || ch === '}' || ch === ']') && --depth === 0) return text.slice(open + 1, i); }
+  return text.slice(open + 1, open + 2000);
+}
+/** A path as the code wrote it: a literal, or a template whose ${...} parts are parameters. null for an absolute URL or a path built another way. */
+function callPath({ text, quote }, after) {
+  let p = text; if (quote === '`') p = p.replace(/^(?:\$\{[^}]*\})+/, '').replace(/\$\{[^}]*\}/g, '{}');
+  else if (/^[ \t]*\+/.test(after)) { if (!p.endsWith('/')) return null; p += '{}'; }
+  if (!p.startsWith('/') || p.startsWith('//')) return null;
+  return p.split(/[?#]/)[0] || '/';
+}
+const methodIn = (a) => /\bmethod[ \t]*:[ \t]*['"`]([A-Za-z]+)['"`]/.exec(a)?.[1]?.toUpperCase() ?? null;
+
+/** HTTP calls with a literal or template path in the project's code: fetch, axios, ky, Angular HttpClient and named client instances. */
+export function scanCalls(dir, files) {
+  const calls = []; const bases = new Set(); let dynamic = 0; const scanned = [];
+  for (const f of files.filter((x) => JS.test(x) && !SKIP.test(x) && !TEST.test(x)).slice(0, MAX_FILES)) {
+    const t = read(dir, f); if (!t || !/\b(?:fetch|axios|ky|http|client|api|request|ofetch)\b/i.test(t)) continue; const before = calls.length;
+    const line = lineFinder(t);
+    const add = (method, s, after, i, client) => { const p = callPath(s, after); if (p === null) { dynamic += 1; return; } calls.push({ method, path: p, file: f, line: line(i), client }); };
+    const next = (m) => t.slice(m.index + m[0].length, m.index + m[0].length + 20);
+    for (const m of t.matchAll(new RegExp(`(?<![\\w$.])(fetch|axios|ky|ofetch|\\$fetch)[ \\t]*\\([ \\t]*${STR}`, 'g'))) { const open = m.index + m[0].indexOf('('); add(methodIn(args(t, open)) ?? 'GET', strOf(m, 2), next(m), m.index, m[1]); }
+    for (const m of t.matchAll(new RegExp(`(?<![\\w$.])(?:this\\.)?([A-Za-z_$][\\w$]*)[ \\t]*\\.[ \\t]*(get|post|put|patch|delete|head|options)[ \\t]*(?:<[^>()\\n]{0,200}>[ \\t]*)?\\([ \\t]*${STR}`, 'g'))) if (CLIENTS.has(m[1])) add(m[2].toUpperCase(), strOf(m, 3), next(m), m.index, m[1]);
+    for (const m of t.matchAll(/(?<![\w$.])(axios|[A-Za-z_$][\w$]*\.request)[ \t]*\([ \t]*\{/g)) { if (m[1] !== 'axios' && !CLIENTS.has(m[1].split('.')[0])) continue; const a = args(t, m.index + m[0].indexOf('(')); const u = new RegExp(`\\burl[ \\t]*:[ \\t]*${STR}`).exec(a); if (u) add(methodIn(a) ?? 'GET', strOf(u, 1), a.slice(u.index + u[0].length, u.index + u[0].length + 20), m.index, m[1]); else dynamic += 1; }
+    for (const m of t.matchAll(new RegExp(`\\b(?:baseURL|prefixUrl|baseUrl)[ \\t]*:[ \\t]*${STR}`, 'g'))) { const s = strOf(m, 1); let p = s.quote === '`' ? s.text.replace(/^(?:\$\{[^}]*\})+/, '') : s.text; if (/^https?:\/\//i.test(p)) { try { p = new URL(p).pathname; } catch { p = ''; } } if (p.startsWith('/') && p !== '/') bases.add(p.replace(/\/$/, '')); }
+    if (calls.length > before) scanned.push(f);
+  }
+  return { calls, bases: [...bases], dynamic, files: scanned };
+}
+
+/**
+ * The project's own HTTP calls against the approved contract. { applies: true, checked: false, reason } without an approved
+ * contract (like the route check: it could not be compared, which is never a pass); { applies: false, reason } when the
+ * contract has no operations or no call has a literal path. Otherwise { checked, source, calls, undefined, unused, findings }: undefined are calls to
+ * an operation the contract does not have (drift); unused are operations no call was found for (information only).
+ */
+export function consumerDrift(root, { dir = root, files, openapi = null, source = null } = {}) {
+  const c = openapi ? { doc: openapi, source: source ?? 'the given OpenAPI document' } : approvedOpenApi(root); if (c.reason) return { applies: true, checked: false, reason: c.reason };
+  const ops = operations(c.doc); if (!ops.length) return { applies: false, checked: false, reason: 'The OpenAPI document has no operations' };
+  const scan = scanCalls(dir, files);
+  if (!scan.calls.length) return { applies: false, checked: false, reason: `No HTTP call with a literal path was found${scan.dynamic ? ` (${scan.dynamic} call(s) build their path at run time)` : ''}, so calls were not compared with the contract` };
+  // A client's base URL is put in front of a call; a prefix the server mounts, or a base the call already has, may be left out of the contract.
+  const prefixes = uniq([...scanRoutes(dir, files).prefixes.map((p) => p.prefix), ...scan.bases]);
+  const fits = (call) => { const cands = uniq([call.path, ...scan.bases.map((b) => join(b, call.path)), ...prefixes.filter((p) => call.path === p || call.path.startsWith(`${p}/`)).map((p) => call.path.slice(p.length) || '/')]); return ops.filter((o) => cands.some((x) => o.shapes.includes(routeShape(x))) && (!call.method || o.method === call.method)); };
+  const used = new Set(); const undef = [];
+  for (const call of scan.calls) { const hit = fits(call); if (hit.length) for (const o of hit) used.add(o); else undef.push(call); }
+  const unused = ops.filter((o) => !used.has(o)).map((o) => `${o.text}${o.id ? ` (${o.id})` : ''}`);
+  const where = `a static scan of HTTP calls in ${scan.files.length} file(s)`;
+  const findings = undef.map((x) => ({ key: `contract-call:${x.method} ${routeShape(x.path)}`, severity: 'high', category: CONTRACT_CATEGORY, responsibility: 'R5', source: 'test', title: clip(`Contract drift: the code calls ${x.method} ${x.path}, which is not in the contract`, 300),
+    expected: `Every call to the API is an operation of ${c.source}`, actual: `${x.file}:${x.line} calls ${x.method} ${x.path}`, evidence: `${x.file}:${x.line}; ${c.source}; ${where}`, correction: 'Call an operation of the approved contract, or ask for a revision of the API contract if the call is intended' }));
+  return { applies: true, checked: true, source: c.source, calls: scan.calls.length, dynamic: scan.dynamic, bases: scan.bases, undefined: undef.map((x) => ({ method: x.method, path: x.path, source: `${x.file}:${x.line}` })), unused, findings };
+}
+
+/** The result of the call check as text. */
+export function consumerText(r) {
+  if (!r.applies || !r.checked) return `API calls not compared: ${r.reason}`;
+  return [`API calls: ${r.calls} call(s) with a literal path, compared with ${r.source}${r.dynamic ? `; ${r.dynamic} call(s) build their path at run time and were not compared` : ''}`,
+    `Calls to operations the contract does not have: ${r.undefined.length ? `\n${r.undefined.map((x) => `  ${x.method} ${x.path} (${x.source})`).join('\n')}` : 'none'}`,
+    `Contract operations no call was found for (information): ${r.unused.length ? `\n${r.unused.map((x) => `  ${x}`).join('\n')}` : 'none'}`].join('\n');
 }

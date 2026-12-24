@@ -1,0 +1,17 @@
+# Insecure on purpose: each line after an "expect-next" marker must be reported with that rule.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: demo
+spec:
+  # expect-next: container-host-namespace
+  hostNetwork: true
+  # expect-next: container-no-limits
+  containers:
+    - name: app
+      image: example/app:1.0.0
+      securityContext:
+        # expect-next: container-privileged
+        privileged: true
+        # expect-next: container-privilege-escalation
+        allowPrivilegeEscalation: true
