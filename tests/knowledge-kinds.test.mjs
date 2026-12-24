@@ -19,6 +19,17 @@ import { dependencyGraph } from '../src/lib/graph.mjs';
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MARK = ['TO', 'DO'].join(''); const FIX = ['FIX', 'ME'].join('');
 const SARIF = JSON.stringify({ version: '2.1.0', runs: [{ tool: { driver: { name: 'Semgrep' } }, results: [{ level: 'error', message: { text: 'a' } }, { level: 'warning', message: { text: 'b' } }] }] });
+/**
+ * Sets the modification time of project files (not .git or .devpilot). A file's size and time are recorded only once it
+ * has not changed for a while, and saving new records counts as a refresh's unit of work; fixing the ages keeps a test
+ * independent of how fast the machine runs it.
+ */
+function age(root, ms, files = null) {
+  const when = new Date(Date.now() + ms);
+  const walk = (dir) => { for (const e of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) { const rel = dir ? `${dir}/${e.name}` : e.name; if (['.git', '.devpilot'].includes(rel)) continue; if (e.isDirectory()) walk(rel); else fs.utimesSync(path.join(root, rel), when, when); } };
+  if (files) for (const f of files) fs.utimesSync(path.join(root, f), when, when); else walk('');
+}
+
 function project(t) {
   return makeProject(t, { files: {
     'package.json': JSON.stringify({ name: 'shop', private: true, type: 'module', workspaces: ['packages/*'], dependencies: { express: '4', passport: '0.7' }, devDependencies: { eslint: '9', prettier: '3' }, scripts: { lint: 'eslint .' } }),
@@ -77,9 +88,11 @@ test('an automatic refresh is bounded: when time is short it does part, keeps th
   let k = readKnowledge(ctx); assert.ok(k.facts.every((f) => f.kind === 'structure')); assert.ok(k.outdated.includes('debt'), 'what was left is reported as outdated');
   assert.equal(lastAutoRefresh(root).outcome, 'partial'); assert.match(knowledgeText(k), /Last automatic refresh: .*partial, left for later/);
   assert.equal(ctx.state.meta.knowledge.outcome, 'partial'); assert.ok(ctx.store.recent(5).some((e) => e.type === 'knowledge.refreshed' && /in part/.test(e.summary)));
+  age(root, -3_600_000); // settled files: the full refresh records their size and time, so later checks need no new records
   const full = autoRefreshKnowledge(ctx, { trigger: 'test', budgetMs: 120_000 }); assert.equal(full.outcome, 'refreshed'); assert.deepEqual(full.deferred, []); assert.equal(readKnowledge(ctx).outdated.length, 0);
   // A stale fact of an extractor that had to wait stays stale: it is neither dropped nor passed on as current.
   write(root, 'src/common/format.mjs', `export const format = (x) => String(x); // ${MARK} later\n`); write(root, 'src/base.mjs', 'export const base = 2;\n');
+  age(root, 60_000, ['src/common/format.mjs', 'src/base.mjs']); // just changed, however long the machine takes: not recorded yet
   const part = autoRefreshKnowledge(ctx, { trigger: 'test', budgetMs: 10, clock: step }); assert.equal(part.outcome, 'partial'); assert.deepEqual(part.ran, ['tests']); assert.ok(part.deferred.includes('debt'));
   k = readKnowledge(ctx); assert.equal(fact(k, 'debt:src/common').status, 'stale'); assert.equal(fact(k, 'debt:src').status, 'stale'); assert.equal(fact(k, 'tests:tests/base.test.mjs').status, 'current');
   assert.equal(autoRefreshKnowledge(ctx, { trigger: 'test', budgetMs: 120_000 }).outcome, 'refreshed'); k = readKnowledge(ctx); assert.deepEqual(k.stale, []); assert.deepEqual(fact(k, 'debt:src/common').value.markers, { [MARK]: 1 });
