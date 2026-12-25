@@ -2,7 +2,7 @@
 // Each run gets fresh user data and extensions folders, so the VS Code you work in is not touched. The projects are made with
 // the plugin's own command-line tool. Node built-ins only; nothing is downloaded or installed.
 //
-//   node extensions/vscode/scripts/itest.mjs [--only project,plain,multi,untrusted,design] [--dir <parent folder>] [--prefix <name>] [--keep] [--prepare-only]
+//   node extensions/vscode/scripts/itest.mjs [--only project,plain,multi,untrusted,design,work] [--dir <parent folder>] [--prefix <name>] [--keep] [--prepare-only]
 //
 // The exit code is 0 only when every scenario ran and every check passed. DEVPILOT_VSCODE may name the VS Code program.
 import fs from 'node:fs';
@@ -15,7 +15,7 @@ const ext = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const root = path.resolve(ext, '..', '..');
 const CLI = path.join(root, 'bin', 'devpilot.mjs');
 const argv = process.argv.slice(2); const opt = (k, d) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
-const ALL = ['project', 'plain', 'multi', 'untrusted', 'design'];
+const ALL = ['project', 'plain', 'multi', 'untrusted', 'design', 'work'];
 const only = opt('--only', ALL.join(',')).split(',').filter(Boolean); for (const s of only) if (!ALL.includes(s)) { console.error(`Unknown scenario ${s}. Known: ${ALL.join(', ')}`); process.exit(2); }
 const prepareOnly = argv.includes('--prepare-only'); const keep = prepareOnly || argv.includes('--keep');
 
@@ -25,9 +25,10 @@ const claudeConfig = path.join(base, 'claude-config'); const managed = path.join
 const env = cleanEnv({ CLAUDE_CONFIG_DIR: claudeConfig, DEVPILOT_MANAGED_DIR: managed });
 const spawned = new Set();
 const finish = (code) => { for (const pid of spawned) endTree(pid); if (!keep) { try { fs.rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { console.log(`Could not remove ${base} completely; a program still holds a file.`); } } process.exit(code); };
-for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => finish(130));
+// Status services run detached: an interrupted run stops them too, or they keep files of the test folder open.
+for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { try { stopService(); stopDesign(); } catch { /* not defined yet: no service started */ } finish(130); });
 
-function run(cmd, args, cwd) { const r = spawnSync(cmd, args, { cwd, env, encoding: 'utf8', windowsHide: true, shell: false }); if (r.status !== 0) throw new Error(`${path.basename(cmd)} ${args.join(' ')} failed in ${cwd}:\n${r.stdout}${r.stderr}${r.error ?? ''}`); return r.stdout.trim(); }
+function run(cmd, args, cwd, extra = {}) { const r = spawnSync(cmd, args, { cwd, env: { ...env, ...extra }, encoding: 'utf8', windowsHide: true, shell: false }); if (r.status !== 0) throw new Error(`${path.basename(cmd)} ${args.join(' ')} failed in ${cwd}:\n${r.stdout}${r.stderr}${r.error ?? ''}`); return r.stdout.trim(); }
 const devpilot = (cwd, ...args) => run(process.execPath, [CLI, ...args], cwd);
 const write = (dir, file, text) => { const p = path.join(dir, file); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); };
 
@@ -58,6 +59,13 @@ docs('design/prototype/index.html', '<!doctype html><title>Leave</title><div>Pro
 docs('ARCHITECTURE.md', '# Architecture\n\n- AC-1: One module.\n'); docs('diagrams/context.mmd', 'flowchart LR\n  user --> app\n'); docs('adr/ADR-1.md', '# ADR-1\n');
 docs('api/openapi.json', { openapi: '3.0.3', info: { title: 'Leave', version: '1' }, paths: { '/leave': { get: { operationId: 'API-1' } } } }); docs('models.json', { entities: [{ id: 'E-1', name: 'LeaveRequest', fields: [{ name: 'id', type: 'uuid' }] }], dtos: [] }); docs('er.mmd', 'erDiagram\n  LEAVE {\n    uuid id\n  }\n');
 run(process.execPath, ['--input-type=module', '-e', `import { snapshotArtifact } from ${JSON.stringify(pathToFileURL(path.join(root, 'src', 'lib', 'artifacts.mjs')).href)}; for (const id of ['requirements', 'ui-design', 'architecture', 'data', 'api']) if (!snapshotArtifact(process.cwd(), id)) throw new Error(id);`], designProject);
+// A project in the middle of its work (agents, findings, evidence, a decision, a blocker, a pull request), made by the engine with
+// the demo harness's scripted agents. Its folders are made inside the test folder.
+let workProject = null;
+if (only.includes('work')) {
+  try { workProject = run(process.execPath, [path.join(ext, 'itest', 'work-project.mjs')], base, { TEMP: base, TMP: base, TMPDIR: base }).split(/\r?\n/).at(-1).trim(); if (!workProject || !fs.existsSync(path.join(workProject, '.devpilot'))) throw new Error(`no project was made (got "${workProject}")`); }
+  catch (e) { console.error(`The project of the work scenario could not be prepared: ${e.message}`); finish(2); }
+}
 const stopService = () => spawnSync(process.execPath, [CLI, 'dashboard', 'stop'], { cwd: project, env, encoding: 'utf8', windowsHide: true });
 
 const vscode = findVSCode({ env: process.env });
@@ -65,6 +73,7 @@ const SCENARIOS = {
   project: { open: project, trust: false }, plain: { open: plain, trust: false }, multi: { open: workspace, trust: false },
   untrusted: { open: project, trust: true }, // workspace trust stays on: no --disable-workspace-trust, a fresh profile that trusts nothing
   design: { open: designProject, trust: false },
+  work: { open: workProject, trust: false },
 };
 
 function launch(name) {
@@ -75,7 +84,7 @@ function launch(name) {
   });
   const args = [`--extensionDevelopmentPath=${ext}`, `--extensionTestsPath=${path.join(ext, 'itest', 'index.js')}`, '--user-data-dir', profile.userData, '--extensions-dir', profile.extensions,
     '--disable-extensions', '--skip-welcome', '--skip-release-notes', '--disable-telemetry', '--new-window', ...(s.trust ? [] : ['--disable-workspace-trust']), s.open];
-  const cfg = { scenario: name, project, plain, designProject, cli: CLI, node: process.execPath, result };
+  const cfg = { scenario: name, project, plain, designProject, workProject, cli: CLI, node: process.execPath, result };
   if (prepareOnly) { console.log(`\n[${name}]\n${vscode.exe ?? 'code'} ${args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}\nDEVPILOT_ITEST=${JSON.stringify(cfg)}`); return Promise.resolve({ name, code: 0, prepared: true }); }
   return new Promise((resolve) => {
     const started = Date.now(); let log = '';
@@ -96,7 +105,7 @@ function launch(name) {
 if (vscode.error) { console.error(vscode.error); finish(2); }
 console.log(`VS Code: ${vscode.exe}\nTest folder: ${base}`);
 const runs = [];
-const stopDesign = () => spawnSync(process.execPath, [CLI, 'dashboard', 'stop'], { cwd: designProject, env, encoding: 'utf8', windowsHide: true });
+const stopDesign = () => { for (const cwd of [designProject, workProject].filter(Boolean)) spawnSync(process.execPath, [CLI, 'dashboard', 'stop'], { cwd, env, encoding: 'utf8', windowsHide: true }); };
 for (const name of only) { stopService(); stopDesign(); runs.push(await launch(name)); stopService(); stopDesign(); }
 
 let passed = 0; let failed = 0; let ok = true;
