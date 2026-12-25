@@ -79,10 +79,13 @@ test('a must-fix visual difference goes to a fixer and closes when the screen ma
   // The dashboard shows the latest result of each width and serves the images that result names.
   const dash = await startDashboard(ctx, { port: 0 }); t.after(() => dash.close());
   const d = await (await fetch(`http://127.0.0.1:${dash.port}/api/design`)).json(); const s1 = d.visualResults['S-1'];
-  assert.deepEqual(s1.map((x) => [x.width, x.diffRatio, x.threshold, x.verdict, x.task]), [[400, 0, 0.02, 'pass', 'T1'], [200, 0, 0.02, 'pass', 'T1']]);
-  assert.ok(s1.every((x) => !Number.isNaN(Date.parse(x.at)))); assert.equal(s1[0].run, path.posix.basename(last.visual.out)); assert.deepEqual(Object.keys(s1[0].files).sort(), ['actual', 'expected']);
+  // In the shared project folder a task's check result is not bound to the committed tree, so the checks run once more on
+  // the branch after the commit (docs/branches-and-workers.md). That run is the newest, and the dashboard says so.
+  assert.deepEqual(s1.map((x) => [x.width, x.diffRatio, x.threshold, x.verdict, x.task]), [[400, 0, 0.02, 'pass', 'branch'], [200, 0, 0.02, 'pass', 'branch']]);
+  const newest = Object.values(ctx.state.evidence).filter((e) => e.visual).sort((a, b) => a.n - b.n).at(-1); assert.equal(newest.item, null, 'the newest visual run is the one on the branch');
+  assert.ok(s1.every((x) => !Number.isNaN(Date.parse(x.at)))); assert.equal(s1[0].run, path.posix.basename(newest.visual.out)); assert.deepEqual(Object.keys(s1[0].files).sort(), ['actual', 'expected']);
   const img = await fetch(`http://127.0.0.1:${dash.port}${s1[0].files.actual}`); assert.equal(img.status, 200); assert.equal(img.headers.get('content-type'), 'image/png');
-  assert.deepEqual(Buffer.from(await img.arrayBuffer()), fs.readFileSync(path.join(root, last.visual.results[0].actual)));
+  assert.deepEqual(Buffer.from(await img.arrayBuffer()), fs.readFileSync(path.join(root, newest.visual.results[0].actual)));
 });
 
 test('a medium visual difference whose risk the user accepted is not raised again while it does not grow', async (t) => {

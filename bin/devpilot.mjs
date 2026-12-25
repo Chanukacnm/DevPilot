@@ -10,7 +10,7 @@ import { FOREIGN, claimCoordinator, createContext, findRoot, foreignState, relea
 import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages, workflowStages } from '../src/lib/bootstrap.mjs';
 import { activate, deactivate, inspectPlugins, restrict, unrestrict } from '../src/lib/activation.mjs';
 import { advance, reconcile, run, saveCheckpoint, setRun } from '../src/lib/engine.mjs';
-import { addBlocker, addDecision, analyseBlocker, blockedBy, blockerView, decisionView, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
+import { addBlocker, addDecision, analyseBlocker, blockedBy, blockerView, decisionViews, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
 import { briefing, waitingFor } from '../src/lib/continuation.mjs';
 import { finalReport, metrics, overview, progress, statusText } from '../src/lib/report.mjs';
 import { WORKFLOWS, WORKFLOW_NAMES, configFile, normaliseConfig, recommendWorkflow, requestedModel, saveConfig, withWorkflow } from '../src/lib/config.mjs';
@@ -19,12 +19,14 @@ import { Git } from '../src/lib/git.mjs';
 import { ancestors, leaves } from '../src/lib/plan.mjs';
 import { phases } from '../src/lib/lifecycle.mjs';
 import { checkAmend, finishMerge, retryRoute } from '../src/lib/delivery.mjs';
+import { askBranchApproval, branchText, branchView, guardOf, requestIsolation } from '../src/lib/branch-policy.mjs';
 import { requestApproval } from '../src/lib/approvals.mjs';
 import { exportCapability, rollback, runScript, unpublish } from '../src/lib/capabilities.mjs';
 import { coverage, importSource } from '../src/lib/registry.mjs';
 import { handOff, syncTeam } from '../src/lib/team.mjs';
 import { scanRepository } from '../src/lib/identity.mjs';
 import { askToAcceptRisk, findingsOf, reviewsOf } from '../src/lib/review.mjs';
+import { askToAcceptStageFindings, carryStageFindings, resolveStageFinding, stageFinding, stageFindings, stageFindingsText, stageFindingsView } from '../src/lib/stage-findings.mjs';
 import { GIT_BUSY } from '../src/lib/workers.mjs';
 import { writeDocuments } from '../src/lib/documents.mjs';
 import { exportProfile, loadProfile, shippedProfiles } from '../src/lib/profiles.mjs';
@@ -74,12 +76,16 @@ const item = (d, id) => d.items[id] ?? fail('UNKNOWN_TASK', `There is no task ${
 /** The tasks that really get built under a story or epic, or the task itself. */
 const below = (d, i) => leaves(d.items).filter((l) => ancestors(d.items, l).some((n) => n.id === i.id));
 
-/** One decision of the register: the question, what each option leads to, who decides, and where each affected task is. */
+/**
+ * One decision of the register: its ID (the approval ID it is answered with), its state, the question, what each option
+ * leads to, who decides, who decided and how, and where each affected task is. The earlier ID is the D-n older versions showed.
+ */
 function decisionText(q) {
-  const lines = [`${q.id} [${q.status}] ${q.question}`, `  Who may decide: ${q.authority}`];
+  const lines = [`${q.id} [${q.state}] ${q.question}`, ...(q.aliases?.length ? [`  Earlier ID: ${q.aliases.join(', ')}`] : []), ...(q.supersedes ? [`  Replaces: ${q.supersedes}`] : []), ...(q.supersededBy ? [`  Replaced by: ${q.supersededBy}`] : []), `  Who may decide: ${q.authority}`];
   for (const c of q.consequences) lines.push(`  If ${c.option}: ${c.consequence || 'consequences not described'}`);
   lines.push(`  Recommended: ${q.recommended}${q.reason ? `. ${q.reason}` : ''}`, `  Risks: ${q.risks.join('; ') || 'none named'}`);
-  lines.push(q.answer ? `  Answer: ${q.answer}${q.approvalEvidence ? ` (${q.approvalEvidence.approval}, typed by the user ${q.approvalEvidence.at.slice(0, 16).replace('T', ' ')})` : ''}` : `  Answer with: approve ${q.approval}   or: approve ${q.approval} <your own answer>`);
+  lines.push(q.state === 'pending' ? `  Answer with: approve ${q.id}   or: approve ${q.id} <your own answer>` : `  Answer: ${q.answer ?? 'none'} (${q.provenance.text})`);
+  if (q.state === 'active') lines.push(`  To change it: devpilot decision add --supersedes ${q.id} --recommended "<the new answer>"`);
   for (const a of q.affected) lines.push(a.missing ? `  ${a.item}: no longer in the plan` : `  ${a.item}: implementation ${a.implementation}, verification ${a.verification}, delivery ${a.delivery}${a.gate ? `, gate ${a.gate}` : ''}`);
   return lines.join('\n');
 }
@@ -118,6 +124,7 @@ const commands = {
   metrics() { const ctx = project(); json(metrics(ctx)); },
   show() {
     const ctx = project(); const d = ctx.state; const id = need(words[0], 'An ID'); const hit = ['items', 'findings', 'reviews', 'workers', 'evidence', 'decisions', 'blockers', 'approvals', 'prs', 'commits', 'instructions', 'sources', 'capabilities', 'patterns', 'stages', 'snapshots', 'wakeups', 'security', 'ciFailures', 'migrations'].map((c) => d[c]?.[id]).find(Boolean);
+    if (!hit && stageFinding(d, id)) return json(stageFinding(d, id));
     if (!hit) fail('UNKNOWN_ID', `Nothing has the ID ${id}.`); json(d.items[id] ? { ...hit, phases: phases(hit), reviews: reviewsOf(d, hit), findings: findingsOf(d, hit) } : hit);
   },
   tasks() { const ctx = project(); const o = overview(ctx); const list = o.tasks.filter((t) => !words[0] || t.group === words[0] || t.workstream === words[0]); show(list, list.map((t) => `${t.id.padEnd(10)} ${t.status.padEnd(26)} ${t.title}${t.cycle ? `  [${t.cycle}/${t.cycles} reviews${t.findings.open ? `, ${t.findings.open} open` : ''}]` : ''}${t.detail ? `\n           ${t.detail}` : ''}`).join('\n') || 'No tasks'); },
@@ -131,7 +138,7 @@ const commands = {
     if (sub === 'again') { ctx.store.transact((d, emit) => replan(d, emit, ctx.config, { idea: str(flags.idea) || words.slice(1).join(' '), from: str(flags.from) || 'requirements', compact: !!flags.compact })); return print('Planning starts again. Run: devpilot next'); }
     return print(fs.existsSync(path.join(ctx.root, '.devpilot/docs/IMPLEMENTATION_PLAN.md')) ? fs.readFileSync(path.join(ctx.root, '.devpilot/docs/IMPLEMENTATION_PLAN.md'), 'utf8') : 'There is no plan yet. Run: devpilot next');
   },
-  stage() { const ctx = project(); claimCoordinator(ctx); need(words[0] === 'retry' || words[0] === 'accept', '"retry" or "accept"'); ctx.store.transact((d, emit) => retryStage(ctx, d, emit, { accept: words[0] === 'accept', guidance: str(flags.guidance) || words.slice(1).join(' ') })); print('Done. Run: devpilot next'); },
+  stage() { const ctx = project(); claimCoordinator(ctx); need(words[0] === 'retry' || words[0] === 'accept', '"retry" or "accept"'); const a = ctx.store.transact((d, emit) => retryStage(ctx, d, emit, { accept: words[0] === 'accept', guidance: str(flags.guidance) || words.slice(1).join(' ') })); print(a ? `Waiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer lets the stages go on` : 'Done. Run: devpilot next'); },
   async pause() { const ctx = project(); setRun(ctx, 'paused', words.join(' ')); print('Paused. Running agents finish their current step and their results are kept. Nothing new starts.'); },
   async stop() { const ctx = project(); setRun(ctx, 'stopped', words.join(' ')); if (ctx.config.team.enabled) { try { await syncTeam(ctx, { release: true }); } catch { /* the claims expire by themselves */ } } releaseCoordinator(ctx, 'stopped by the user'); print('Stopped. Everything is saved. /devpilot:resume continues from here.'); },
   resume() {
@@ -149,11 +156,35 @@ const commands = {
     if (sub === 'add') { const b = ctx.store.transact((d, emit) => { if (flags.item) item(d, str(flags.item)); return addBlocker(ctx, d, emit, { item: str(flags.item) || null, kind: str(flags.kind) || 'technical', title: need(str(flags.title) || words.slice(1).join(' '), 'A title'), evidence: str(flags.evidence), recommended: str(flags.recommended), options: many(flags.option), risks: many(flags.risk), owner: str(flags.owner) }); }); return print(`${b.id} recorded`); }
     // Records what an analysis found. It changes nothing else, so a recommendation is never carried out by this.
     if (sub === 'analyse' || sub === 'analyze') { need(id, 'A blocker ID'); const b = ctx.store.transact((d, emit) => analyseBlocker(ctx, d, emit, id, { risks: many(flags.risk), owner: str(flags.owner), options: many(flags.option), recommended: str(flags.recommended), note: str(flags.note) })); return print(`${b.id} analysis recorded`); }
-    need(sub === 'resolve' && id, '"resolve <ID>"'); ctx.assertCoordinator(ctx.state); ctx.store.transact((d, emit) => resolveBlocker(ctx, d, emit, id, { resolution: str(flags.resolution) || words.slice(2).join(' '), evidence: str(flags.evidence) })); return print(`${id} resolved. Run: devpilot next`);
+    need(sub === 'resolve' && id, '"resolve <ID>"');
+    // A conflict between decisions and requirements is the user's to settle, with a typed answer, never by this command (re-review RS-5).
+    const conflict = ctx.state.blockers[id]; if (conflict?.source === 'decisions' && conflict.status === 'open') fail('NEEDS_USER', `${id} is a conflict between your decisions and the requirements, which only you settle. To keep or change ${(conflict.decisions ?? []).join(' or ') || 'the decision'}: devpilot decision add --supersedes <A-n> --recommended "<the answer>", then type the approval it asks for. The conflict closes by itself once it is gone.`);
+    ctx.assertCoordinator(ctx.state); ctx.store.transact((d, emit) => resolveBlocker(ctx, d, emit, id, { resolution: str(flags.resolution) || words.slice(2).join(' '), evidence: str(flags.evidence) })); return print(`${id} resolved. Run: devpilot next`);
   },
-  decisions() { const ctx = project(); const d = ctx.state; const l = Object.values(d.decisions).map((q) => decisionView(d, q)); show(l, l.map(decisionText).join('\n') || 'No decisions'); },
-  decision() { const ctx = project(); need(words[0] === 'add', '"add"'); const q = ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { question: need(str(flags.question), '--question'), context: str(flags.context), options: many(flags.option), recommended: need(str(flags.recommended), '--recommended'), reason: str(flags.reason), items: many(flags.item), risks: many(flags.risk), consequences: many(flags.consequence), authority: str(flags.authority) })); print(q.status === 'approved' ? `${q.id} was already answered: ${q.answer}` : `${q.id} is waiting for the user as ${q.approval}`); },
-  finding() { const ctx = project(); need(words[0] === 'accept', '"accept <finding ID> --reason <why>"'); const a = ctx.store.transact((d, emit) => askToAcceptRisk(ctx, d, emit, need(words[1], 'A finding ID'), str(flags.reason))); print(`Waiting for the user: ${a.id}. Answer: approve ${a.id}`); },
+  decisions() { const ctx = project(); const d = ctx.state; const l = decisionViews(d); show(l, l.map(decisionText).join('\n') || 'No decisions'); },
+  decision() { const ctx = project(); need(words[0] === 'add', '"add"'); const q = ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { supersedes: str(flags.supersedes), question: flags.supersedes ? str(flags.question) : need(str(flags.question), '--question'), context: str(flags.context), options: many(flags.option), recommended: flags.supersedes ? str(flags.recommended) : need(str(flags.recommended), '--recommended'), reason: str(flags.reason), items: many(flags.item), risks: many(flags.risk), consequences: many(flags.consequence), authority: str(flags.authority) })); const ref = q.approval ?? q.id; print(q.status === 'approved' ? `${ref} was already answered: ${q.answer}` : `${ref} is waiting for the user. Answer with: approve ${ref}   or: approve ${ref} <your own answer>`); },
+  finding() { const ctx = project(); need(words[0] === 'accept', '"accept <finding ID> --reason <why>"'); const a = ctx.store.transact((d, emit) => (/^SF-/.test(words[1] ?? '') ? askToAcceptStageFindings(ctx, d, emit, words.slice(1), { reason: str(flags.reason) }) : askToAcceptRisk(ctx, d, emit, need(words[1], 'A finding ID'), str(flags.reason)))); print(`Waiting for the user: ${a.id}. Answer: approve ${a.id}`); },
+  // Review findings of the planning stages (SF-n): list them, carry them forward without planning again, close one that does
+  // not block with evidence, or ask the user to accept them (a typed approval).
+  findings() {
+    const ctx = project(); const sub = words[0] ?? 'list'; need(['list', 'carry', 'resolve', 'accept'].includes(sub), '"list", "carry [SF-n ...] [--to <stage>]", "resolve <SF-n> --evidence <text>" or "accept <SF-n ...> --reason <why>"');
+    if (sub === 'list') { const v = stageFindingsView(ctx, ctx.state); return show(flags.all ? stageFindings(ctx.state) : v, `${stageFindingsText(v) || 'No stage finding is open'}\n${Object.entries(v.byStatus).map(([k, n]) => `${n} ${k}`).join(', ')}`); }
+    if (sub === 'carry') { const r = ctx.store.transact((d, emit) => carryStageFindings(ctx, d, emit, words.slice(1), { to: str(flags.to) || null })); return print(`Carried forward to ${r.to}: ${r.findings.join(', ')}. Nothing was planned again.`); }
+    if (sub === 'resolve') { const f = ctx.store.transact((d, emit) => resolveStageFinding(ctx, d, emit, need(words[1], 'A stage finding ID'), { evidence: str(flags.evidence) })); return print(`${f.id} is resolved.`); }
+    const a = ctx.store.transact((d, emit) => askToAcceptStageFindings(ctx, d, emit, words.slice(1), { reason: str(flags.reason) })); return print(`Waiting for the user: ${a.id}. Answer: approve ${a.id}. Only your typed answer counts.`);
+  },
+  // The checked-out branch, the pull request targets and the branch policy. DevPilot never creates or switches a branch;
+  // these only ask for the user's typed approval of committing or pushing on a protected branch, or of task worktrees.
+  branch() {
+    const ctx = project(); const sub = words[0] ?? 'status'; need(['status', 'allow-protected', 'allow-worktrees'].includes(sub), '"status", "allow-protected [commit|push]" or "allow-worktrees"');
+    if (sub === 'status') { const v = branchView(ctx); return show(v, [...branchText(v), `Protected: ${v.protected.join(', ')}`, `Tasks run: ${v.worktrees.allowed ? `in separate working copies (${v.worktrees.approval ?? 'capability repository'})` : 'in the project folder; tasks whose files overlap run one after the other'}${v.worktrees.existing.length ? `. Still in a working copy of their own: ${v.worktrees.existing.join(', ')}` : ''}`].join('\n')); }
+    if (sub === 'allow-worktrees') { const a = ctx.store.transact((d, emit) => requestIsolation(ctx, d, emit)); return print(a.status === 'approved' ? `Task worktrees are allowed already (${a.id}).` : `Waiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer counts`); }
+    const action = words[1] ?? 'commit'; need(['commit', 'push'].includes(action), '"commit" or "push"'); const branch = ctx.git.branch();
+    if (!branch) fail('DETACHED_HEAD', 'No branch is checked out.');
+    if (!guardOf(ctx.config, branch)) return print(`"${branch}" is not protected, so no approval is needed.`);
+    const a = ctx.store.transact((d, emit) => askBranchApproval(ctx, d, emit, action, branch, { force: true }));
+    return print(a ? `Waiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer counts` : `${action === 'push' ? 'Pushing' : 'Committing on'} "${branch}" is allowed already.`);
+  },
   approvals() { const ctx = project(); const l = Object.values(ctx.state.approvals).filter((a) => flags.all || a.status === 'pending'); show(l, l.map((a) => `${a.id} [${a.status}] ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}`).join('\n') || 'Nothing is waiting for an answer'); },
   gate() { const ctx = project(); need(words[0] === 'request', '"request <gate ID>"'); const a = ctx.store.transact((d, emit) => requestGate(ctx, d, emit, need(words[1], 'A gate ID'))); print(`Waiting for the user: ${a.id}`); },
   hold() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); if (flags.release) { if (i.hold?.kind !== 'on_hold') fail('NOT_HELD', i.hold?.kind === 'blocked' ? `${i.id} is blocked by ${i.hold.blocker}. Resolve that instead.` : `${i.id} is not on hold.`); i.hold = blockedBy(d, i); } else i.hold = { kind: 'on_hold', reason: words.slice(1).join(' ') || 'On hold', at: nowIso() }; emit('task.hold', { item: i.id, summary: `${i.id} ${i.hold ? 'is on hold' : 'continues'}` }); }); print('Done'); },
@@ -165,7 +196,7 @@ const commands = {
     if (sub === 'amend') { const pr = ctx.state.prs[id] ?? fail('UNKNOWN_PR', `There is no pull request ${id}.`); const items = words.slice(2); need(items.length, 'The task IDs to add'); checkAmend(ctx, id, items); const a = ctx.store.transact((d, emit) => { const x = requestApproval(ctx, d, emit, { kind: 'amend', title: `Add ${items.join(', ')} to the open pull request ${pr.url || pr.id}`, item: id, binding: hashOf([id, pr.head, items]), details: ['Reviewers will see additional commits. Existing commits do not change'] }); x.items = items; return x; }); return print(`Waiting for the user: ${a.id}`); }
     if (sub === 'accept') { const pr = ctx.state.prs[id]; if (!pr?.mismatch) fail('NOT_NEEDED', 'That pull request has no open difference.'); ctx.assertCoordinator(ctx.state); finishMerge(ctx, ctx.config.delivery.routes.find((r) => r.id === pr.route), id); return print('Recorded as delivered'); }
     if (sub === 'check') return import('../src/providers/index.mjs').then(async (m) => { const p = await m.createProvider(ctx.config.delivery, { git: ctx.git, root: ctx.root }); const r = await p.check(); const pol = r.ok ? await Promise.all(ctx.config.delivery.routes.map(async (x) => ({ route: x.id, ...(await p.getPolicies(x.target)) }))) : []; print(JSON.stringify({ provider: p.name, live: p.live, ...r, policies: pol }, null, 2)); });
-    return show(o, o.enabled ? `${o.routes.map((r) => `${r.id} → ${r.target}: ${r.active ? `open: ${ctx.state.prs[r.active].url || r.active}` : r.hold ?? r.error ?? 'ready'}`).join('\n')}\nQueued: ${o.queued.join(', ') || 'nothing'}` : 'Pull requests are off. Verified commits stay in this repository');
+    return show(o, o.enabled ? `${o.routes.map((r) => `${r.id} → ${r.target}: ${r.active ? `open: ${ctx.state.prs[r.active].url || r.active}` : r.hold ?? r.error ?? r.waiting ?? 'ready'}`).join('\n')}\nQueued: ${o.queued.join(', ') || 'nothing'}` : 'Pull requests are off. Verified commits stay in this repository');
   },
   capabilities() { const ctx = project(); const c = overview(ctx).capabilities; show(c, `${c.list.map((x) => `${x.id} ${x.type} "${x.name}" v${x.version} [${x.status.toLowerCase()}] used ${x.uses}, worked ${x.worked}, failed ${x.failed}`).join('\n') || 'None yet'}${c.patterns.length ? `\n\nRepeated work:\n${c.patterns.map((p) => `${p.id} "${p.name}": ${p.count} time(s)${p.capability ? `, ${p.capability}` : ''}`).join('\n')}` : ''}`); },
   capability() {
@@ -351,13 +382,15 @@ const commands = {
   help() { print(`devpilot <command>
 
 Work        next, run, status, tasks [group], show <ID>, report, log, metrics
-Setup       init [--idea "..."] [--requirements file] [--profile name] [--no-design] [--mode autonomous|strict|advisory] [--workflow name], profile [check <file> | export <file>], import <file> [--instructions], config [set key value], doctor [--repair | --restore-snapshot]
-Planning    plan [apply <file> | again], registry, stage retry|accept
+Setup       init [--idea "..."] [--requirements file] [--profile name] [--no-design] [--mode autonomous|strict|advisory] [--workflow name], profile [check <file> | export <file>], import <file> [--instructions] [--no-replan], config [set key value], doctor [--repair | --restore-snapshot]
+Planning    plan [apply <file> | again], registry, stage retry|accept (accept asks for your typed approval)
+            findings [list | carry [SF-n ...] [--to <stage>] | resolve <SF-n> --evidence "..." | accept <SF-n ...> --reason "..."]: review findings of the planning stages
 Workflow    mode [show], mode recommend [--goal "..."], mode set auto|quick-fix|feature|full|enterprise|team|audit|recovery
 Control     pause, stop, resume [--takeover], activate [disable <plugin>], deactivate, plugins, restrict, checkpoint
 Questions   approvals, decisions, decision add, gate request <ID>, blockers, blocker add|analyse|resolve
 Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
 Delivery    delivery [check | retry | amend | accept]
+Branch      branch [status], branch allow-protected [commit|push], branch allow-worktrees (each asks for your typed approval; DevPilot never creates or switches branches)
 Own tools   capabilities, capability run|rollback|off|export
 Monitoring  dashboard [stop], team [sync | handoff <task> <developer>]
 Knowledge   knowledge [refresh], graph [trace <requirement>], impact <ID or file>... (experimental; an unmapped file widens the answer)

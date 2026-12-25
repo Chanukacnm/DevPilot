@@ -50,8 +50,19 @@ function overviewNodes(o) {
     // Read only, like the rest: failing CI jobs of pull requests, as DevPilot recorded them from the provider.
     if (o.ci?.open) out.push(node('ci', `CI: ${o.ci.open} failing job(s)`, { icon: 'error', description: list(o.ci.held).length ? `holding ${list(o.ci.held).join(', ')}` : '', tooltip: list(o.ci.failures).filter((x) => x.status !== 'resolved').map((x) => `${x.job}${x.test ? ` (${x.test})` : ''}: ${x.class}, ${words(x.status)}${x.task ? `, task ${x.task}` : ''}${x.blocker ? `, ${x.blocker}` : ''}`).join('\n') }));
   }
+  // The checked-out branch and the pull request targets are shown apart: DevPilot works on the first and never creates one.
+  const b = o.branch; if (b) {
+    out.push(node('branch', `Branch: ${b.active ?? 'none (detached HEAD)'}`, { icon: 'git-branch', description: b.guard ? `${b.guard === 'target' ? 'pull request target' : 'protected'}, commits ${b.commits}` : '', tooltip: `DevPilot continues on the checked-out branch and creates no branch. Protected: ${list(b.protected).join(', ')}. Tasks run ${b.worktrees?.allowed ? 'in separate working copies (approved)' : 'in the project folder'}.` }));
+    const targets = [...new Set(list(b.targets).map((t) => t.target))];
+    out.push(node('target', `Pull request target: ${targets.length ? targets.join(', ') : 'none'}`, { icon: 'git-pull-request', tooltip: list(b.targets).map((t) => `${t.route}: ${t.source || 'checked-out branch'} → ${t.target}`).join('\n') }));
+  }
   out.push(node('coordinator', `Coordinator ${o.coordinator ?? 'unknown'}`, { icon: o.coordinator === 'active' ? 'broadcast' : 'circle-large-outline', description: o.runner ? 'background process running' : '', tooltip: `Last progress ${time(o.lastProgress) || 'none yet'}. Last checkpoint ${o.checkpoint ? `${time(o.checkpoint.at)}, ${o.checkpoint.what}` : 'none yet'}. Beside other plugins: ${words(o.activation?.mode ?? o.activation?.status) || 'unknown'}.` }));
   for (const w of list(o.waits)) out.push(node(`wait/${w.id}`, `Waiting for ${w.what}`, { icon: 'watch', tooltip: `Since ${time(w.since)}. Ends when ${w.endsWhen}` }));
+  // Unresolved review findings of the planning stages (SF-n), as the status service counts them. Read only. A review that
+  // is not clean (findings carried forward, accepted risk, blocked) is shown too, also when no finding is open.
+  const sf = o.stageFindings; const unclean = list(sf?.reviews).filter((r) => r?.status && r.status !== 'clean');
+  if (sf && !(sf.open > 0) && unclean.length) out.push(node('stage-findings', 'Stage reviews: no open finding', { icon: unclean.some((r) => r.status === 'blocked') ? 'error' : 'info', description: unclean.map((r) => `${clip(r.title)}: ${statusWords(clip(r.status, 40))}`).join('; '), tooltip: 'The review status of the planning stages. An accepted risk was approved in a typed answer; see "devpilot findings list".' }));
+  if (sf && sf.open > 0) out.push(node('stage-findings', `Stage findings: ${sf.open} open${sf.blocking ? `, ${sf.blocking} blocking` : ''}`, { icon: sf.blocking ? 'error' : 'warning', description: list(sf.reviews).filter((r) => r.status && r.status !== 'clean').map((r) => `${r.title}: ${words(r.status).replaceAll('-', ' ')}`).join('; '), tooltip: list(sf.list).slice(0, 20).map((f) => `${f.id} (${f.effective}${f.security ? ', security' : ''}${f.blocking ? ', blocking' : ''}${f.status === 'reassess' ? ', to reassess' : ''}) ${f.stageTitle || f.stage}: ${f.title}`).join('\n'), command: { id: 'devpilot.showDetails', args: [list(sf.list)[0]?.id] } }));
   return out;
 }
 
@@ -100,7 +111,7 @@ function deliveryNodes(o) {
     tooltip: `To ${x.target}. Checks: ${x.checks ?? 'unknown'}${/^https:\/\//.test(x.url ?? '') ? '' : `\n${x.url ?? ''}`}`, command: /^https:\/\//.test(x.url ?? '') ? { id: 'devpilot.openPullRequest', args: [x.url] } : undefined,
   }));
   const queue = list(d.queued).map((id) => node(`queue/${id}`, id, { icon: 'inbox', command: { id: 'devpilot.showDetails', args: [id] } }));
-  const routes = list(d.routes).filter((r) => r.hold || r.error).map((r) => node(`route/${r.id}`, `${r.id}: ${r.hold ? 'on hold' : 'error'}`, { icon: 'warning', tooltip: String(r.hold ?? r.error) }));
+  const routes = list(d.routes).filter((r) => r.hold || r.error || (r.waiting && !r.active)).map((r) => node(`route/${r.id}`, `${r.id}: ${r.hold ? 'on hold' : r.error ? 'error' : 'waiting'}`, { icon: 'warning', tooltip: String(r.hold?.reason ?? r.hold ?? r.error ?? r.waiting) }));
   return [section('prs', `Pull requests (${prs.length})`, prs, 'git-pull-request', 'None yet'), section('queue', `Queued for the next one (${queue.length})`, queue, 'inbox', 'Nothing queued'), ...routes];
 }
 
@@ -242,9 +253,9 @@ function changeText(v) {
 // send in Claude Code, and every other command only shows or asks.
 
 /** The approval kinds that count only when the user types the answer. The service's own list wins when it gives one. */
-const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension'];
+const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension', 'accept-stage-findings', 'isolation', 'protected-branch'];
 /** How the help text names each typed-only kind. A kind it does not know is shown by its name. */
-const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations, migration history changes and runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions' };
+const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations, migration history changes and runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions', 'accept-stage-findings': 'accepted review findings of planning stages', isolation: 'task worktrees for parallel agents', 'protected-branch': 'commits and pushes on a protected branch' };
 const kindWords = (k) => (Object.hasOwn(KIND_WORDS, k) ? KIND_WORDS[k] : words(k).replaceAll('-', ' '));
 /** "a, b and c" */
 const joinWords = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
@@ -260,13 +271,33 @@ function approvalNodes(o, _design, v) {
       tooltip: [...list(a.details).slice(0, 12).map((x) => clip(x, 300)), only ? `Only an answer you type in Claude Code counts: "approve ${clip(a.id, 20)}". A dialog or an agent cannot give it.` : `Answer in Claude Code: "approve ${clip(a.id, 20)}" or "reject ${clip(a.id, 20)}".`, 'Click to copy the text. The extension never sends an answer.'].join('\n') });
   });
   const n = asks.filter((x) => x.icon === 'shield').length;
-  return [section('approvals/pending', `Waiting for your answer (${asks.length})`, asks, 'bell', 'Nothing waits for an approval'), ...(n ? [node('approvals/typed', `${plural(n, 'approval')} need a typed answer`, { icon: 'shield', tooltip: `Approvals of ${joinWords([...typed].map((k) => clip(kindWords(k), 80)))} count only when you type the answer yourself.` })] : [])];
+  return [section('approvals/pending', `Waiting for your answer (${asks.length})`, asks, 'bell', 'Nothing waits for an approval'), ...(n ? [node('approvals/typed', `${plural(n, 'approval')} need a typed answer`, { icon: 'shield', tooltip: `Approvals of ${joinWords([...typed].map((k) => clip(kindWords(k), 80)))} count only when you type the answer yourself.` })] : []), ...decisionNodes(o)];
+}
+
+/**
+ * The decisions, by the ID they are answered with (A-n), with their state, answer and who decided. The earlier ID (the D-n of
+ * versions up to 0.2.3) is in the tooltip, and superseded decisions are folded into one collapsed node. Nothing is answered
+ * here: a pending one copies the text to type, like an approval. No decisions, no section.
+ */
+function decisionNodes(o) {
+  const all = list(o?.decisions).filter((q) => typeof q?.id === 'string');
+  if (!all.length) return [];
+  const one = (q) => { const id = clip(q.id, 20); const pending = q.state === 'pending';
+    return node(`decisions/${id}`, `${id} ${clip(q.question)}`, { description: [words(q.state), pending ? `type: approve ${id}` : clip(q.answer, 60)].filter(Boolean).join(' · '), icon: { active: 'pass', pending: 'bell-dot', rejected: 'close', superseded: 'history' }[q.state] ?? 'question',
+      tooltip: [clip(q.question, 300), pending ? `Recommended: ${clip(q.recommended, 200)}` : `Answer: ${clip(q.answer, 200) || 'none'}`, q.provenance?.text ? `${pending ? 'Asked' : 'Decided'}: ${clip(q.provenance.text, 200)}` : '', list(q.aliases).length ? `Earlier ID: ${list(q.aliases).map((x) => clip(x, 20)).join(', ')}` : '', q.supersedes ? `Replaces ${clip(q.supersedes, 20)}` : '', q.supersededBy ? `Replaced by ${clip(q.supersededBy, 20)}` : '', pending ? `Answer in Claude Code: "approve ${id}" or "approve ${id} <your own answer>". Click to copy it.` : q.state === 'active' ? `To change it: devpilot decision add --supersedes ${id}` : ''].filter(Boolean).join('\n'),
+      ...(pending ? { command: { id: 'devpilot.copyApproval', args: [q.id] }, contextValue: 'approval' } : {}) });
+  };
+  const live = all.filter((q) => q.state !== 'superseded').map(one); const old = all.filter((q) => q.state === 'superseded').map(one);
+  return [section('decisions', `Decisions (${live.length})`, [...live, ...(old.length ? [node('decisions/superseded', `Superseded (${old.length})`, { icon: 'history', children: old, expanded: false })] : [])], 'law', 'No decisions')];
 }
 
 /** The implementation plan: planning stages, then the tasks by workstream, then progress by phase. */
 function planNodes(o) {
   const stageIcon = (st) => ({ done: 'pass', skipped: 'debug-step-over', running: 'sync', blocked: 'error', pending: 'circle-large-outline' }[st] ?? 'circle-large-outline');
-  const stages = list(o?.stages).filter((x) => typeof x?.id === 'string').map((x) => node(`plan/stage/${x.id}`, clip(x.title) || x.id, { description: statusWords(x.status), icon: stageIcon(x.status) }));
+  // A stage's review status (stages[].review) is shown beside its own status when it is not clean, so a review whose
+  // findings were carried forward or accepted as a risk does not look merely "done".
+  const reviewed = (x) => (typeof x.review === 'string' && x.review && x.review !== 'clean' ? `review: ${statusWords(clip(x.review, 40))}` : '');
+  const stages = list(o?.stages).filter((x) => typeof x?.id === 'string').map((x) => node(`plan/stage/${x.id}`, clip(x.title) || x.id, { description: [statusWords(x.status), reviewed(x)].filter(Boolean).join(' · '), icon: stageIcon(x.status) }));
   const groups = new Map(); for (const t of list(o?.tasks).filter((x) => typeof x?.id === 'string')) { const k = clip(t.workstream, 60) || 'default'; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(t); }
   const ws = [...groups].map(([k, ts]) => node(`plan/ws/${k}`, k, { icon: 'symbol-namespace', description: `${ts.filter((t) => ['verified', 'completed'].includes(t.group)).length} of ${ts.length} done`,
     children: ts.map((t) => node(`plan/task/${t.id}`, `${clip(t.id, 20)} ${clip(t.title)}`, { description: clip(t.status, 60), icon: taskIcon(t.group), command: { id: 'devpilot.showDetails', args: [t.id] } })) }));
@@ -374,4 +405,4 @@ function readinessNodes(o) {
     ...list(r.warnings).map((w, i) => node(`readiness/warning/${i}`, clip(w, 160), { icon: 'warning' }))];
 }
 
-module.exports = { statusOf, overviewNodes, workNodes, attentionNodes, deliveryNodes, capabilityNodes, designNodes, designLabels, currentOf, plural, changeText, approvalNodes, planNodes, testingNodes, graphNodes, securityNodes, teamNodes, policyNodes, readinessNodes, impactTarget, TYPED_KINDS };
+module.exports = { statusOf, overviewNodes, workNodes, attentionNodes, deliveryNodes, capabilityNodes, designNodes, decisionNodes, designLabels, currentOf, plural, changeText, approvalNodes, planNodes, testingNodes, graphNodes, securityNodes, teamNodes, policyNodes, readinessNodes, impactTarget, TYPED_KINDS };

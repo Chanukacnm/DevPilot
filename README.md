@@ -47,7 +47,7 @@ DevPilot puts a deterministic engine underneath Claude Code. **The engine decide
 | You do | DevPilot does |
 |---|---|
 | Describe the goal, or point it at requirement documents or existing code | Writes the requirements, chooses or keeps the technology stack, designs the architecture and plans the tasks, with an independent check of each step |
-| Answer one list of questions and approve the plan | Builds independent tasks in parallel, each in its own Git working copy |
+| Answer one list of questions and approve the plan | Builds independent tasks in parallel in your working tree, on the branch you have checked out; tasks whose files overlap run one after the other (in development; release 0.2.3 gives each task its own Git working copy) |
 | Answer decisions and blockers when they come up | Reviews each task in five independent cycles, fixes findings, runs the affected checks |
 | Review and merge pull requests, if you turn them on | Commits each verified task, queues commits for the next pull request, and keeps going between turns |
 
@@ -101,11 +101,11 @@ flowchart TD
     class G1,UX,G2,DM,API,G3 dev
 ```
 
-Dashed steps are **in development**; in that workflow a UI design stage runs only when the project has a graphical interface. Today (0.2.3) the path is requirements, stack, architecture, plan and one approval of scope, then building, reviews, tests, commits and optional pull requests. Requirements, architecture and plan are each reviewed by a separate checker agent before you see them. In an existing project, a small goal gets a compact preparation: plan and plan review only.
+Dashed steps are **in development**; in that workflow a UI design stage runs only when the project has a graphical interface. Today (0.2.3) the path is requirements, stack, architecture, plan and one approval of scope, then building, reviews, tests, commits and optional pull requests. In release 0.2.3 each builder works in its own Git working copy and each pull request gets its own `devpilot/<route>/<n>` branch. On `main` (in development; tested, not yet seen in a real Claude Code session) builders share the working tree of the checked-out branch, pull requests come from that branch, and DevPilot creates no branch. Requirements, architecture and plan are each reviewed by a separate checker agent before you see them. In an existing project, a small goal gets a compact preparation: plan and plan review only.
 
 1. **Prepare.** For a new project, an analyst writes the requirements, a stack advisor and an architect design the system, and a planner breaks the work into tasks. For an existing project, the code is studied first, its stack and conventions are kept, and only missing parts are designed.
 2. **Approve.** You get one list of questions, each with a recommendation, and approve by typing, for example `approve A-3`.
-3. **Build in parallel.** The scheduler starts every task whose dependencies are done, as long as workers are free and no other running task owns the same files. Each builder works in its own Git working copy.
+3. **Build in parallel.** The scheduler starts every task whose dependencies are done, as long as workers are free and no other running task owns the same files. On `main` (in development), builders work in the project folder on the checked-out branch; DevPilot creates no branch, and separate working copies are used only after your typed approval ([branches and parallel work](docs/branches-and-workers.md)). In release 0.2.3, each builder works in its own Git working copy.
 4. **Review, fix, test.** Reviewers that did not build the task look at it in five cycles. A fixer corrects findings; the next cycle looks only at the fix and what it affects. The engine runs the affected checks itself.
 5. **Commit.** A task is verified when its last review was clean on exactly the current content, its criteria are met, no blocking finding is open, every affected check passed and no secret was added. It then becomes one commit.
 6. **Deliver.** With pull requests on, verified commits go to a queue. There is at most one open pull request per route. Development continues meanwhile; the next pull request is created after the open one is merged.
@@ -207,7 +207,8 @@ Status: **Available** = in release 0.2.3, seen working in a real Claude Code ses
 |---|---|
 | Requirements, stack, architecture and plan from an idea, documents or existing code | Available |
 | Epics, stories, tasks and micro-tasks with dependency-aware scheduling | Available |
-| Concurrent agents in separate Git working copies | Available |
+| Concurrent agents in separate Git working copies | Available (release 0.2.3, where it is the default; on `main` only after a typed approval) |
+| Concurrent agents in one working tree, with file ownership (the new default) | In development; Tested with scripted agents, not yet seen in a real session. See [branches and parallel work](docs/branches-and-workers.md) |
 | Frontend, backend, database and integration builders | Available |
 | A compact context package for each agent | Available |
 | Planning again only what a changed requirement document affects | Experimental |
@@ -273,7 +274,8 @@ Status: **Available** = in release 0.2.3, seen working in a real Claude Code ses
 | Capability | Status |
 |---|---|
 | Several developers on one plan (team mode) | Available, tested with two developers on a test remote |
-| Git worktree isolation | Available |
+| Git worktree isolation | Available in release 0.2.3, where every task gets one |
+| Git worktree isolation only after a typed approval; commits and pushes on a protected branch only after their own typed approvals; no branch created or switched | In development; Tested, not yet seen in a real session. See [branches and parallel work](docs/branches-and-workers.md) |
 | Typed approval gates for scope, acceptance, release and production; evidence gates for QA | Available |
 | Settings that are part of the approval; organization-managed settings respected | Available |
 | Hash-chained journal that finds edits and gaps | Available |
@@ -472,7 +474,7 @@ Settings live in `.devpilot/config.json` in each project. Only differences from 
 | Autonomy | `mode` * | `autonomous` |
 | Concurrency | `concurrency.maxWorkers` * | 4 agents at once (1 to 200) |
 | | `concurrency.reviewers`, `concurrency.testRunners` | 2 and 1 |
-| Working copies | `workspace.strategy` * | `worktree`: one Git working copy per task |
+| Working copies | `workspace.strategy` * | `shared`: the project folder; `worktree` (one Git working copy per task) only after your typed approval. Release 0.2.3: `worktree` |
 | Reviews | `review.cycles` * | 5 |
 | | `review.earlyExit` * | off |
 | | `review.blocking` * | critical, high, medium |
@@ -627,7 +629,7 @@ Labels: **Native** = seen working in a real Claude Code session with real agents
 | Existing-codebase analysis; work on an existing project | Native (small projects); larger code bases tested |
 | Technology stack and architecture stages | Tested |
 | Epics, stories, tasks, micro-tasks; dependency-aware scheduling | Tested; scheduling seen natively |
-| Concurrent agents in separate working copies | Native (two tasks side by side; four at once only in tests) |
+| Concurrent agents in separate working copies | Native (two tasks side by side; four at once only in tests). Now used only after a typed approval; the default, one shared working tree, is tested |
 | Five independent review cycles per task | Native |
 | Change-only reviews of fixes | Tested |
 | Change-aware test selection and reuse | Native |
@@ -687,7 +689,8 @@ The demonstrations run the real engine, Git, tests and saved state in temporary 
 | `.devpilot/docs/` | Requirements, stack, architecture, plan, prototype | No |
 | `.devpilot/state/` | The journal and its snapshot: the truth about the work | No. Never edit it by hand |
 | `.devpilot/evidence/` | Test commands, results and exit codes | No |
-| `.devpilot/worktrees/` | One working copy per running task | No. Check it before deleting `.devpilot`: it may hold unfinished work |
+| `.devpilot/worktrees/` | One working copy per running task, only after your approval of task worktrees or from an earlier version | No. Check it before deleting `.devpilot`: it may hold unfinished work |
+| `.devpilot/checks/` | Temporary check copies for the checks of the combined result, removed after each run | No |
 | `.devpilot/capabilities/` | Generated skills, agents and scripts, in their own repository | No |
 | `.claude/skills/devpilot-*`, `.claude/agents/devpilot-*` | Activated generated skills and agents | Your choice |
 | Your branch | One commit per verified task | Yes, that is the product |

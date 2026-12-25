@@ -32,14 +32,16 @@ The screenshots below are real. They were taken from the DevPilot engine running
 
 | Section | Contents |
 |---|---|
-| Header | Run state, objective, a progress bar of verified tasks, counts of active, ready, waiting, blocked, being fixed and being tested tasks, workers in use, verified commits and delivered tasks, release readiness (conditions met of 5), coordinator, last progress, last checkpoint and how DevPilot runs beside other plugins |
+| Header | Run state, objective, a line with the checked-out branch and the pull request target, shown apart (`Branch: feature · Pull request target: main · Tasks: one shared working tree…`; a protected branch or a pull request target is marked, with whether commits on it are allowed, and the line says whether tasks share the working tree or have separate working copies), a progress bar of verified tasks, counts of active, ready, waiting, blocked, being fixed and being tested tasks, workers in use, verified commits and delivered tasks, release readiness (conditions met of 5), coordinator, last progress, last checkpoint and how DevPilot runs beside other plugins |
 | Waiting for | Each wake-up condition: what the work waits for, since when, and what ends it |
 | Waiting for you | Approvals and decisions, with options, the recommendation and the exact text to type in Claude Code |
+| Decisions | Every decision by the ID it is answered with (A-n), with its earlier ID (D-n), state, answer and who decided and how; superseded decisions folded away. Changing an answer is a command to type: `devpilot decision add --supersedes A-n` |
 | Blockers | Open blockers with their task and recommendation |
+| Open review findings of planning stages | In development; Tested. Only while a review finding of a planning stage (SF-n) is open: how many are open and blocking, the review status of each planning-stage review (findings carried forward, changes requested, accepted risk, blocked), and each open finding with its severity, a security mark and its stage. Accepting one is a command to type: `devpilot findings accept <ID> --reason "..."`. When no finding is open but a review is not clean (an accepted risk, for example), the card is called **Review status of planning stages** and lists those reviews |
 | Working now | Each running agent, its task, its status, its review cycle and how long it has run |
 | Reviews and fixes | Tasks in review: cycle, open, fixed and checked findings |
 | Tasks | Every task with its state, test runs and reused results, and its commit |
-| Pull requests | Each request with target, state, review and checks, and the tasks queued for the next one |
+| Pull requests | Each request with its source branch and target (`feature → main`), state, review and checks, and the tasks queued for the next one |
 | Own skills and agents | Generated capabilities with version, status and how often they helped |
 | Design Studio | Only in projects that design first. Requirements and UI/UX design with version selector, status and approval; the prototype in a sandboxed frame with Desktop, Tablet and Mobile widths, Light and Dark, and a screen selector; screens with requirements, tasks and visual tests; components and tokens; coverage of screens, entities and endpoints |
 | Architecture Studio | Only in projects that design first. Architecture, data model and API with their versions; SVG diagrams as pictures and Mermaid drawn by the built-in renderer, with its source as text; decisions; entities and DTOs; endpoints with method, path, operationId, authentication and tasks |
