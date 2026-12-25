@@ -4,9 +4,10 @@
 // review. Approval is not a merge: commits leave the queue only when their content is found in the target branch. Git
 // and the provider are asked each time. The saved state says what was intended, so an interrupted step is completed
 // instead of repeated.
-import fs from 'node:fs';
-import path from 'node:path';
-import { clip, fail, nowIso } from './util.mjs';
+//
+// A pull request comes from the branch that is checked out. DevPilot creates no branch for it, never pushes to a route's
+// target, never force-pushes, and pushes a protected branch only after the user's typed approval (branch-policy.mjs).
+import { clip, fail, hashOf, nowIso } from './util.mjs';
 import { gitLock } from './commit.mjs';
 import { dependencyMap } from './plan.mjs';
 import { move } from './lifecycle.mjs';
@@ -16,12 +17,14 @@ import { addBlocker, openBlockers } from './blockers.mjs';
 import { runChecks, selectChecks } from './testing.mjs';
 import { findSecrets } from './util.mjs';
 import { scanText } from './identity.mjs';
-import { linkShared, unlinkShared } from './workspace.mjs';
+import { closeCheckCopy, openCheckCopy, snapshotAuthor } from './workspace.mjs';
+import { askBranchApproval, branchAllowed, guardOf } from './branch-policy.mjs';
 import { registerForeign } from './commit.mjs';
 import { acceptedRisks, deliveryGate } from './security.mjs';
 import { ciHeld, closeCiFailures, followChecks } from './ci-failures.mjs';
 import { migrationDeliveryGate } from './migrations.mjs';
 import { contractGate } from './api-changes.mjs';
+import { stageFindingsGate } from './stage-findings.mjs';
 
 export const deliveryEnabled = (ctx, d) => ctx.config.mode !== 'advisory' && ctx.config.delivery.authorized && ctx.config.delivery.provider !== 'none' && ctx.config.delivery.routes.length > 0 && scopeApproval(ctx, d).current.length > 0;
 const DELIVERABLE = new Set(['verified', 'accepted']);
@@ -39,6 +42,8 @@ function queueOf(ctx, d, r) {
 
 /** Which route has something to do. ignoreTime also counts work that is waiting for its next attempt or check. */
 export function deliveryDue(ctx, d, { ignoreTime = false } = {}) {
+  const removed = following(ctx) && removedOpen(ctx, d).find((p) => ignoreTime || !p.checkedAt || Date.parse(p.checkedAt) + ctx.config.delivery.pollSeconds * 1000 <= ctx.now());
+  if (removed) return { route: removed.route, why: 'pull request of a removed route' };
   if (!deliveryEnabled(ctx, d) || d.meta.branch?.hold || restricted(d, 'pull-requests')) return null;
   for (const r of ctx.config.delivery.routes) {
     const s = d.routes[r.id]; if (s?.hold) continue;
@@ -93,14 +98,14 @@ export function compose(ctx, d, queue, target, route = null) {
   return { tip, taken, present, held };
 }
 
-/** Run the checks for the combined result in a temporary working copy, so uncommitted files cannot influence them. */
+/**
+ * Run the checks for the combined result in a check copy (workspace.mjs), so uncommitted files cannot influence them. The
+ * copy is not a worktree and has no branch.
+ */
 export async function checkCombined(ctx, { base, head, purpose = 'delivery', scope = 'delivery' }) {
-  const dir = path.join(ctx.root, '.devpilot', 'worktrees', `_delivery-${head.slice(0, 10)}`);
-  const clean = () => { if (!fs.existsSync(dir)) return; if (fs.existsSync(path.join(dir, '.git'))) unlinkShared(ctx, dir); ctx.git.run(['worktree', 'remove', '--force', dir], { allow: ['--force'], ok: true }); };
-  clean(); ctx.git.run(['worktree', 'prune']);
-  ctx.git.run(['worktree', 'add', '--detach', '--quiet', dir, head]);
+  const dir = openCheckCopy(ctx, head);
+  const clean = () => closeCheckCopy(ctx, dir);
   try {
-    linkShared(ctx, dir);
     const selection = selectChecks(ctx, { dir, changed: ctx.git.changedBetween(base, head), scope, tree: ctx.git.tree(head) });
     const results = await runChecks(ctx, { dir, selection, purpose, commit: head });
     return { results, failed: results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status)), executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length };
@@ -132,16 +137,24 @@ function setItems(d, shas, to, note, now) {
 
 /** Do the next step on every route that is due. `changed` is true when something moved on. */
 export async function deliverOnce(ctx, { provider = null, log = () => {} } = {}) {
-  let changed = false; const out = [];
+  let changed = false; const out = []; let shared = provider;
+  const providerOf = async () => (shared ??= await (await import('../providers/index.mjs')).createProvider(ctx.config.delivery, { git: ctx.git, root: ctx.root }));
+  if (following(ctx) && removedOpen(ctx, ctx.state).length) {
+    try { if (await followRemoved(ctx, await providerOf())) changed = true; } catch (e) {
+      if (e.name !== 'DevPilotError' && e.code !== 'PROVIDER') throw e;
+      if (['FENCED', 'NOT_COORDINATOR'].includes(e.code)) throw e;
+      log(`removed routes: ${e.message}`); // the records stay as they are: a failed request proves nothing
+    }
+  }
   for (const route of ctx.config.delivery.routes) {
     const d = ctx.state; const s = d.routes[route.id];
     if (!deliveryEnabled(ctx, d) || s?.hold || (s?.nextTry && Date.parse(s.nextTry) > ctx.now())) continue;
     try {
-      const p = provider ?? await (await import('../providers/index.mjs')).createProvider(ctx.config.delivery, { git: ctx.git, root: ctx.root });
+      const p = await providerOf();
       const r = s?.active ? await follow(ctx, p, route, s.active) : await open(ctx, p, route);
       if (r?.changed) { changed = true; log(`${route.id}: ${r.what}`); }
       out.push({ route: route.id, ...r });
-      ctx.store.transact((x) => { const t = routeState(x, route.id); t.failures = 0; t.error = null; if (!r?.changed) t.nextTry = nowIso(ctx.now() + ctx.config.delivery.pollSeconds * 1000); else t.nextTry = null; });
+      ctx.store.transact((x) => { const t = routeState(x, route.id); t.failures = 0; t.error = null; t.waiting = !r?.changed && /^waiting/.test(r?.what ?? '') ? clip(r.what, 400) : null; if (!r?.changed) t.nextTry = nowIso(ctx.now() + ctx.config.delivery.pollSeconds * 1000); else t.nextTry = null; });
     } catch (e) {
       if (e.name !== 'DevPilotError' && e.code !== 'PROVIDER') throw e;
       if (['FENCED', 'NOT_COORDINATOR'].includes(e.code)) throw e;
@@ -157,7 +170,7 @@ function failed(ctx, route, e) {
     const s = routeState(d, route.id); s.failures += 1; s.error = clip(e.message, 500);
     const wait = e.retryAfterMs ?? Math.min(3_600_000, ctx.config.delivery.backoffSeconds * 1000 * 2 ** Math.min(10, s.failures - 1));
     s.nextTry = nowIso(ctx.now() + wait);
-    if (s.failures > ctx.config.delivery.retries || LASTING.has(e.kind) || ['NO_PROVIDER', 'NO_TARGET', 'IDENTITY', 'SECRETS'].includes(e.code)) {
+    if (s.failures > ctx.config.delivery.retries || LASTING.has(e.kind) || ['NO_PROVIDER', 'NO_TARGET', 'IDENTITY', 'SECRETS', 'SOURCE_IS_TARGET', 'SOURCE_NOT_ACTIVE', 'DETACHED_HEAD', 'BRANCH_POLICY'].includes(e.code)) {
       const b = addBlocker(ctx, d, emit, { kind: 'external', title: `Delivery to ${route.target}: ${clip(e.message, 300)}`, source: 'delivery', recommended: { auth: 'Set a valid access token, then run: devpilot delivery retry', forbidden: 'Give the token permission to create pull requests, then run: devpilot delivery retry' }[e.kind] ?? 'Correct the cause, then run: devpilot delivery retry' });
       b.route = route.id; s.hold = { reason: b.title, blocker: b.id, at: nowIso(ctx.now()) };
     }
@@ -203,6 +216,9 @@ async function ensurePr(ctx, provider, rec) {
 
 function push(ctx, sha, branch) {
   if (restricted(ctx.state, 'push')) fail('RESTRICTED', 'Pushing is not possible at the moment.');
+  // The last guard before anything leaves: never a route's target, and a protected branch only with the typed approval.
+  if (ctx.config.delivery.routes.some((r) => r.target === branch)) fail('BRANCH_POLICY', `DevPilot does not push to "${branch}": it is the target of pull requests.`);
+  if (guardOf(ctx.config, branch) && !branchAllowed(ctx.state, 'push', branch, ctx.config.delivery.remote)) fail('BRANCH_POLICY', `Pushing "${branch}" needs your typed approval. To ask for it: devpilot branch allow-protected push`);
   ctx.assertCoordinator(ctx.state); const { remote } = ctx.config.delivery; const there = ctx.git.remoteHead(remote, branch);
   if (!there.ok) fail('PUSH_FAILED', `Could not reach ${remote}: ${clip(there.error, 300)}`);
   if (there.sha === sha) return;
@@ -229,19 +245,61 @@ async function open(ctx, provider, route) {
     if (!deliveryGate(ctx, route).ok) return { changed: false, what: 'held by the security policy' };
     if (!migrationDeliveryGate(ctx, route, { base: unfinished.base, head: unfinished.head }).ok) return { changed: false, what: 'held by migration governance' };
     if (!contractGate(ctx, route).ok) return { changed: false, what: 'held by an unapproved breaking API change' };
-    if (unfinished.pushes) push(ctx, unfinished.head, unfinished.branch);
+    if (!stageFindingsGate(ctx, route).ok) return { changed: false, what: 'held by open blocking review findings of planning stages' }; // DP-019
+    // Before anything leaves this computer: the same remote, the same branch, the exact commit that was approved.
+    if (unfinished.pushes) {
+      const { remote } = ctx.config.delivery; const url = ctx.git.run(['remote', 'get-url', remote], { ok: true });
+      if (url.code !== 0) fail('PROVIDER', `The remote "${remote}" is not set up, so the interrupted delivery of ${unfinished.key} waits.`);
+      if (unfinished.remoteId && unfinished.remoteId !== remoteIdOf(url.out)) fail('REMOTE_CHANGED', `The interrupted delivery of ${unfinished.key} was saved for another address of "${remote}". Nothing is pushed. Check the remote, then run: devpilot delivery retry ${route.id}`);
+    }
+    if (unfinished.pushes && unfinished.branch !== ctx.git.branch()) {
+      // An intention saved by an earlier version names a branch DevPilot made (devpilot/<route>/<n>). If that branch never
+      // reached the remote, nothing was pushed: the intention is dropped and delivery starts again from the checked-out
+      // branch, so no branch named by DevPilot is created now (BR-1). Only Git's own answer "no such branch" (exit code 2)
+      // counts as absent; an error of the network or of access is never taken for it.
+      const seen = ctx.git.run(['ls-remote', '--exit-code', '--heads', ctx.config.delivery.remote, `refs/heads/${unfinished.branch}`], { ok: true });
+      if (seen.code === 2) {
+        // The branch may be gone because its pull request was merged and the branch deleted while this run was stopped.
+        const made = (await provider.findPullRequests({ source: unfinished.branch, target: unfinished.target, state: 'all' })).sort((a, b) => Number(b.id) - Number(a.id))[0] ?? null;
+        if (made) { record(ctx, unfinished.key, made); return { changed: true, what: `pull request ${made.url || made.id}, found for the interrupted delivery` }; }
+        ctx.store.transact((x, emit) => { delete x.prs[unfinished.key]; emit('delivery.dropped', { summary: `An interrupted delivery from ${unfinished.branch}, saved by an earlier version, was dropped before anything was pushed. Delivery starts again from the checked-out branch` }); });
+        return open(ctx, provider, route);
+      }
+      if (seen.code !== 0 || !seen.out.trim()) fail('PROVIDER', `The remote could not be asked whether ${unfinished.branch} exists, so the interrupted delivery waits: ${(seen.err || `exit code ${seen.code}`).split('\n')[0]}`);
+      const there = seen.out.trim().split(/\s+/)[0];
+      if (there !== unfinished.head) fail('REMOTE_CHANGED', `${unfinished.branch} on the remote is at ${there.slice(0, 10)}, not at ${String(unfinished.head).slice(0, 10)}, the commit the interrupted delivery was approved for. No pull request is opened. Check the branch, then run: devpilot delivery retry ${route.id}`);
+    } else if (unfinished.pushes) {
+      if (!ctx.git.isAncestor(unfinished.head, ctx.git.head())) fail('REMOTE_CHANGED', `${unfinished.branch} no longer contains ${String(unfinished.head).slice(0, 10)}, the commit the interrupted delivery was approved for. Nothing is pushed. Check the branch, then run: devpilot delivery retry ${route.id}`);
+      push(ctx, unfinished.head, unfinished.branch);
+    }
     const pr = await ensurePr(ctx, provider, unfinished); record(ctx, unfinished.key, pr); return { changed: true, what: `pull request ${pr.url || pr.id}` };
   }
   if (route.waitsFor.some((w) => d.routes[w]?.active)) return { changed: false, what: 'waiting for another route' };
   const queue = queueOf(ctx, d, route); if (!queue.length) return { changed: false, what: 'nothing to deliver' };
   if (!ctx.git.validBranch(route.target)) fail('BAD_BRANCH', `"${route.target}" is not a usable branch name.`);
-  const target = fetchBranch(ctx, route.target); const relay = upstreamOf(ctx, route).length > 0;
-  let plan; let branch; let pushes = true;
+  const relay = upstreamOf(ctx, route).length > 0; const branch = relay ? route.source : sourceBranch(ctx, route); const pushes = !relay;
+  // Routes deliver from the same checked-out branch. Pushing it for one route would add commits to another route's open pull
+  // request that nobody approved there, so a route waits while another one has a pull request open from that branch.
+  const sharing = pushes && sharedOpen(d, route.id, branch);
+  if (sharing && removedRoute(ctx, sharing)) {
+    const title = `Pull request ${sharing.id ?? sharing.key} of the removed route ${sharing.route} is still open from ${branch}. Pushing ${branch} for route ${route.id} would add commits to it that nobody approved there, so nothing is pushed`;
+    ctx.store.transact((x, emit) => { if (openBlockers(x).some((b) => b.removedPr === sharing.key)) return; const b = addBlocker(ctx, x, emit, { kind: 'external', title, source: 'delivery', recommended: `Merge or close pull request ${sharing.url || sharing.id || sharing.key} on the service. Delivery for route ${route.id} goes on by itself after that` }); b.route = route.id; b.removedPr = sharing.key; });
+    return { changed: false, what: `waiting: ${title}. Merge or close it on the service; delivery goes on by itself after that` };
+  }
+  if (sharing) return { changed: false, what: `waiting: pull request ${sharing.id ?? sharing.key} of route ${sharing.route} is open from ${branch}, and pushing for this route would change it too${d.routes[sharing.route]?.hold ? `. Route ${sharing.route} is on hold; to go on with it: devpilot delivery retry ${sharing.route}` : ''}` };
+  if (pushes && guardOf(ctx.config, branch) && !branchAllowed(d, 'push', branch, ctx.config.delivery.remote)) {
+    const a = ctx.store.transact((x, emit) => askBranchApproval(ctx, x, emit, 'push', branch));
+    return { changed: false, what: `waiting for the typed approval to push the protected branch ${branch}${a ? ` (${a.id}, ${a.status})` : ''}` };
+  }
+  const target = fetchBranch(ctx, route.target);
+  let plan;
   if (relay) {
     const tip = fetchBranch(ctx, route.source); const base = ctx.git.mergeBase(target, tip) ?? target;
     if (containsContent(ctx.git, base, tip, target)) plan = { tip, taken: [], present: queue.map((c) => c.sha), held: [] }; else plan = { tip, taken: queue.map((c) => c.sha), present: [], held: [] };
-    branch = route.source; pushes = false;
-  } else if (route.strategy === 'frozen-source') { plan = frozen(ctx, route, queue, target); branch = route.source || ctx.git.branch(); } else { plan = compose(ctx, d, queue, target, route.id); }
+  } else {
+    // Both strategies push the checked-out branch itself, up to the last commit that may go. Nothing is rebuilt.
+    plan = withConflicts(ctx, frozen(ctx, route, queue, target), target, route);
+  }
   if (plan.present.length) delivered(ctx, route, plan.present, 'already in the target branch');
   if (plan.held.some((h) => h.conflict)) ctx.store.transact((x, emit) => { for (const h of plan.held.filter((y) => y.conflict)) { const b = addBlocker(ctx, x, emit, { item: x.commits[h.sha].item, kind: 'technical', title: `${x.commits[h.sha].item ?? h.sha.slice(0, 10)} is not delivered yet: ${h.why}`, source: 'delivery', recommended: `Bring the newest ${route.target} into the working branch, then run: devpilot delivery retry ${route.id}` }); b.route = route.id; } });
   if (!plan.taken.length) { ctx.store.transact((x) => { routeState(x, route.id).stuck = plan.held.length ? queueMark(queueOf(ctx, x, route)) : null; }); return { changed: plan.present.length > 0, what: plan.held.length ? 'the waiting commits cannot be delivered yet' : 'already delivered' }; }
@@ -251,22 +309,23 @@ async function open(ctx, provider, route) {
   if (!migrationDeliveryGate(ctx, route, { base: target, head: plan.tip }).ok) return { changed: false, what: 'held by migration governance' };
   // A breaking change to the approved API contract waits for the user's typed approval of exactly that change.
   if (!contractGate(ctx, route).ok) return { changed: false, what: 'held by an unapproved breaking API change' };
+  if (!stageFindingsGate(ctx, route).ok) return { changed: false, what: 'held by open blocking review findings of planning stages' }; // DP-019
   // Safety checks on exactly what leaves this machine.
   if (!relay) safeToPush(ctx, target, plan);
-  const tree = ctx.git.tree(plan.tip);
+  // The checks run on what the pull request would produce: the branch merged into the target. That commit stays local.
+  const combined = plan.merged ?? plan.tip; const tree = ctx.git.tree(combined);
   if (s.failedTree === tree) return { changed: false, what: 'the combined checks failed on this content' };
-  const checks = ctx.config.tests.units.length || ctx.config.tests.discover.length ? await checkCombined(ctx, { base: target, head: plan.tip }) : null;
+  const checks = ctx.config.tests.units.length || ctx.config.tests.discover.length ? await checkCombined(ctx, { base: target, head: combined }) : null;
   if (checks?.failed.length) {
     ctx.store.transact((x, emit) => { const t = routeState(x, route.id); t.failedTree = tree; t.stuck = queueMark(queueOf(ctx, x, route)); const b = addBlocker(ctx, x, emit, { kind: 'technical', title: `The combined change for ${route.target} fails: ${checks.failed.map((f) => f.unit).slice(0, 5).join(', ')}`, evidence: checks.failed.map((f) => `${f.unit}: .devpilot/evidence/${f.evidence}.log`).join('\n'), source: 'delivery', recommended: 'Add a task that corrects it. Delivery continues when that task is verified' }); b.route = route.id; });
     return { changed: false, what: 'combined checks failed' };
   }
   const text = describe(ctx, d, plan.taken, checks);
-  // The server is asked before the state is locked, so a slow network does not stop other work.
-  let seq = (s.seq ?? 0) + 1; if (!branch) while (ctx.git.remoteHead(ctx.config.delivery.remote, `devpilot/${route.id}/${seq}`).sha) seq += 1;
   const key = ctx.store.transact((x, emit) => {
     ctx.assertCoordinator(x); const t = routeState(x, route.id); if (t.active) return null;
-    t.seq = Math.max(t.seq + 1, seq); t.stuck = null; const name = branch ?? `devpilot/${route.id}/${t.seq}`; const id = `${route.id}-${t.seq}`;
-    x.prs[id] = { key: id, route: route.id, branch: name, target: route.target, base: target, head: plan.tip, commits: plan.taken, items: plan.taken.map((c) => x.commits[c]?.item).filter(Boolean), pushes, ...text, state: 'creating', review: 'none', checks: 'none', tests: checks ? { executed: checks.executed, reused: checks.reused } : null, createdAt: nowIso(ctx.now()) };
+    t.seq += 1; while (x.prs[`${route.id}-${t.seq}`]) t.seq += 1;
+    t.stuck = null; const id = `${route.id}-${t.seq}`;
+    x.prs[id] = { key: id, route: route.id, branch, target: route.target, base: target, head: plan.tip, commits: plan.taken, items: plan.taken.map((c) => x.commits[c]?.item).filter(Boolean), pushes, ...(pushes ? { remoteId: remoteIdOf(ctx.git.try(['remote', 'get-url', ctx.config.delivery.remote]) ?? '') } : {}), ...text, state: 'creating', review: 'none', checks: 'none', tests: checks ? { executed: checks.executed, reused: checks.reused } : null, createdAt: nowIso(ctx.now()) };
     emit('delivery.prepared', { summary: `${plan.taken.length} verified commit(s) are ready for ${route.target}` });
     return id;
   });
@@ -277,7 +336,73 @@ async function open(ctx, provider, route) {
   return { changed: true, what: `pull request ${pr.url || pr.id}` };
 }
 
-/** For projects that allow no extra branches: push the working branch itself, only up to the last commit that may go. */
+// Which remote an intention was saved for, without keeping its address (it can hold a token).
+const remoteIdOf = (url) => hashOf(String(url).trim()).slice(0, 16);
+/**
+ * Another route's pull request that is being created or is open from this branch, or null. A route removed from the
+ * settings counts too: its pull request still receives whatever is pushed to the branch. followRemoved asks the provider
+ * about those, so the wait ends when the user merges or closes it.
+ */
+const sharedOpen = (d, routeId, branch) => Object.values(d.prs).find((p) => p.route !== routeId && p.branch === branch && ['creating', 'open'].includes(p.state)) ?? null;
+const removedRoute = (ctx, rec) => !ctx.config.delivery.routes.some((r) => r.id === rec.route);
+const removedOpen = (ctx, d) => Object.values(d.prs).filter((p) => removedRoute(ctx, p) && ['creating', 'open'].includes(p.state));
+// Following only reads from the provider, so it goes on without routes and without a current scope approval.
+const following = (ctx) => ctx.config.mode !== 'advisory' && ctx.config.delivery.authorized && ctx.config.delivery.provider !== 'none';
+
+/**
+ * Pull requests of routes that are no longer in the settings are still followed: one that was merged or closed on the
+ * service is recorded so, and nothing waits for it any longer. A record of a pull request that was never opened is closed.
+ * Only an answer of the provider counts. When it cannot be asked, the record stays as it is, and so does any wait for it.
+ */
+async function followRemoved(ctx, provider) {
+  let changed = false;
+  for (const rec of removedOpen(ctx, ctx.state)) {
+    if (rec.checkedAt && Date.parse(rec.checkedAt) + ctx.config.delivery.pollSeconds * 1000 > ctx.now()) continue;
+    const found = await provider.findPullRequests({ source: rec.branch, target: rec.target, state: 'all' });
+    const pr = rec.id != null ? found.find((x) => String(x.id) === String(rec.id)) ?? null
+      : found.filter((x) => x.state === 'open' && (!x.headSha || !rec.head || x.headSha === rec.head)).sort((a, b) => Number(b.id) - Number(a.id))[0] ?? null;
+    // Not listed: no proof that it is closed, so it is kept, and asked about again after the usual wait.
+    if (rec.id != null && !pr) { ctx.store.transact((d) => { if (d.prs[rec.key]) d.prs[rec.key].checkedAt = nowIso(ctx.now()); }); continue; }
+    const state = !pr ? 'closed' : pr.state === 'merged' ? 'merged' : pr.state === 'closed' ? 'closed' : 'open';
+    const moved = ctx.store.transact((d, emit) => {
+      ctx.assertCoordinator(d); const r = d.prs[rec.key]; if (!r || !['creating', 'open'].includes(r.state)) return false;
+      const was = r.state; Object.assign(r, { checkedAt: nowIso(ctx.now()) });
+      if (pr) Object.assign(r, { id: pr.id, url: pr.url, review: pr.review ?? r.review, seenHead: pr.headSha ?? r.seenHead });
+      if (state === 'open') { r.state = 'open'; return was !== 'open'; }
+      Object.assign(r, { state, ...(state === 'merged' ? { mergedAt: pr.mergedAt ?? nowIso(ctx.now()), mergeCommit: pr.mergeCommit ?? null } : { closedAt: nowIso(ctx.now()) }), ...(pr ? {} : { note: 'Never opened: its route was removed from the settings first' }) });
+      for (const b of openBlockers(d)) if (b.source === 'delivery' && b.removedPr === r.key) { Object.assign(b, { status: 'resolved', resolution: `Pull request ${r.id ?? r.key} was ${state}`, closedAt: nowIso(ctx.now()) }); emit('blocker.resolved', { summary: `${b.id} resolved` }); }
+      emit(`pr.${state}`, { key: `${state}:${r.key}`, summary: `Pull request ${r.id ?? r.key} of the removed route ${r.route} is ${state}${pr ? '' : ' (it was never opened)'}` });
+      return true;
+    });
+    changed ||= moved;
+  }
+  return changed;
+}
+
+/**
+ * The branch a route delivers from: the checked-out branch. It may not be the route's target, since a pull request needs
+ * a branch of its own and DevPilot does not create one, and a configured source has to be the checked-out branch.
+ */
+function sourceBranch(ctx, route) {
+  const active = ctx.git.branch();
+  if (!active) fail('DETACHED_HEAD', `No branch is checked out, so there is nothing to open a pull request from for ${route.target}. Check out your own branch, then run: devpilot delivery retry ${route.id}`);
+  if (route.source && route.source !== active) fail('SOURCE_NOT_ACTIVE', `Route ${route.id} delivers from "${route.source}", but "${active}" is checked out. DevPilot does not switch branches. Check out "${route.source}" or clear the route's source, then run: devpilot delivery retry ${route.id}`);
+  const targetOf = ctx.config.delivery.routes.find((r) => r.id !== route.id && r.target === active);
+  if (targetOf) fail('SOURCE_IS_TARGET', `"${active}" is checked out, and it is the target of route ${targetOf.id}. DevPilot never pushes the target of a pull request, so nothing is delivered from it. Create and check out your own branch, then run: devpilot delivery retry ${route.id}`);
+  if (active === route.target) fail('SOURCE_IS_TARGET', `"${active}" is checked out, and it is the target of route ${route.id}. A pull request needs a source branch of its own, and DevPilot does not create branches or push to ${route.target}. Create and check out your own branch (the commits come along), then run: devpilot delivery retry ${route.id}`);
+  return active;
+}
+
+/** A branch that would not merge cleanly into the target is not pushed: the user decides how to combine them. */
+function withConflicts(ctx, plan, target, route) {
+  if (!plan.taken.length) return plan;
+  const base = ctx.git.mergeBase(target, plan.tip); if (!base) return plan; // unrelated histories: the provider says what it makes of them
+  const m = ctx.git.mergeTrees(base, target, plan.tip);
+  if (m.clean) return base === target ? plan : { ...plan, merged: ctx.git.commitTree(m.tree, [target, plan.tip], `Combined result of ${route.id} for its checks\n`, snapshotAuthor) };
+  return { ...plan, tip: null, taken: [], held: [{ sha: plan.taken[0], why: `the branch conflicts with ${route.target} in ${m.conflicts.slice(0, 5).join(', ')}`, conflict: true }] };
+}
+
+/** Push the checked-out branch itself, only up to the last commit that may go. Commits before the first are the user's to clear. */
 function frozen(ctx, route, queue, target) {
   const head = ctx.git.head(); const old = ctx.git.lines(['rev-list', '--reverse', '--topo-order', `${target}..${ctx.state.meta.branch?.baseline ?? target}`]).filter((x) => !ctx.state.commits[x]);
   // Commits from before DevPilot was started would be pushed along with the rest. That is for the user to decide.
@@ -366,7 +491,9 @@ export async function amendNow(ctx, key, items) {
   const add = addable(d, rec, items);
   // Problems are for the user to look at. Asking again with every check of the pull request would not change them.
   const stop = (code, text) => { ctx.store.transact((x) => { x.prs[key].amend = null; }); fail(code, text); };
-  const plan = compose(ctx, d, add, rec.head, rec.route); if (!plan.taken.length) stop('NOTHING_TO_ADD', 'Those tasks have no commit that can be added.');
+  // A pull request from the checked-out branch grows by the commits that follow its head there. One from a branch an
+  // earlier version made gets the commits rebuilt on top of it.
+  const plan = rec.branch === ctx.git.branch() ? extend(ctx, d, rec, add) : compose(ctx, d, add, rec.head, rec.route); if (!plan.taken.length && !plan.held.length) stop('NOTHING_TO_ADD', 'Those tasks have no commit that can be added.');
   if (plan.held.length) stop('CONFLICT', `Cannot extend the pull request: ${plan.held[0].why}.`);
   try { safeToPush(ctx, rec.head, plan); } catch (e) { stop(e.code, e.message); }
   const gate = deliveryGate(ctx, ctx.config.delivery.routes.find((r) => r.id === rec.route) ?? { id: rec.route, target: rec.target });
@@ -375,11 +502,27 @@ export async function amendNow(ctx, key, items) {
   if (!mig.ok) stop('MIGRATION_GOVERNANCE', `The pull request was not extended, because migration governance holds delivery: ${mig.reasons.slice(0, 3).map((r) => r.text).join('; ')}. See: devpilot migrations check`);
   const api = contractGate(ctx, ctx.config.delivery.routes.find((r) => r.id === rec.route) ?? { id: rec.route, target: rec.target });
   if (!api.ok) stop('BREAKING_API_CHANGE', `The pull request was not extended: ${api.reasons[0].text}. ${api.reasons[0].remedy}`);
+  const sf = stageFindingsGate(ctx, ctx.config.delivery.routes.find((r) => r.id === rec.route) ?? { id: rec.route, target: rec.target }); // DP-019
+  if (!sf.ok) stop('STAGE_FINDINGS', `The pull request was not extended: ${sf.reasons[0].text}. ${sf.reasons[0].remedy}`);
+  const other = sharedOpen(d, rec.route, rec.branch);
+  if (other) stop('SHARED_BRANCH', `The pull request was not extended: pull request ${other.id ?? other.key} of route ${other.route} is also open from ${rec.branch}, and pushing would add these commits to it too. Wait until it is merged or closed.`);
   const checks = ctx.config.tests.units.length || ctx.config.tests.discover.length ? await checkCombined(ctx, { base: rec.base, head: plan.tip }) : null;
   if (checks?.failed.length) stop('CHECKS_FAILED', `The pull request was not extended, because these checks fail with the added tasks: ${checks.failed.map((f) => f.unit).slice(0, 5).join(', ')}. Correct them, then ask again.`);
   ctx.store.transact((x) => { x.prs[key].amending = { tip: plan.tip, taken: plan.taken }; });
   push(ctx, plan.tip, rec.branch);
   finishAmend(ctx, key, plan);
+}
+/** The approved commits, if they follow the head of the pull request on its branch with nothing else in between. */
+function extend(ctx, d, rec, add) {
+  const want = new Set(add.map((c) => c.sha)); const taken = []; let tip = rec.head; const held = []; const head = ctx.git.head();
+  if (!ctx.git.isAncestor(rec.head, head)) return { tip, taken, present: [], held: [{ sha: rec.head, why: `${rec.branch} no longer contains the commits of the pull request` }] };
+  for (const sha of ctx.git.lines(['rev-list', '--reverse', '--topo-order', `${rec.head}..${head}`])) {
+    if (taken.length === want.size) break;
+    if (!want.has(sha)) { held.push({ sha, why: `${d.commits[sha]?.item ?? sha.slice(0, 10)} comes before them on ${rec.branch} and was not part of the request` }); break; }
+    taken.push(sha); tip = sha;
+  }
+  if (!held.length && taken.length < want.size) held.push({ sha: [...want].find((x) => !taken.includes(x)), why: `not all of their commits are on ${rec.branch}` });
+  return { tip, taken, present: [], held };
 }
 function finishAmend(ctx, key, plan) {
   ctx.store.transact((x, emit) => { const r = x.prs[key]; r.amending = null; r.head = plan.tip; r.commits = [...r.commits, ...plan.taken]; r.items = [...new Set([...r.items, ...plan.taken.map((c) => x.commits[c].item)])]; r.amend = null; r.notified = {}; for (const c of plan.taken) (x.commits[c].routes ??= {})[r.route] = { status: 'pr_open', pr: key }; setItems(x, plan.taken, 'pr_open', 'added to the open pull request', ctx.now()); for (const b of openBlockers(x)) if (b.pr === key) Object.assign(b, { status: 'resolved', resolution: 'The requested changes were added', closedAt: nowIso(ctx.now()) }); emit('pr.amended', { summary: `${[...new Set(plan.taken.map((c) => x.commits[c].item))].join(', ')} added to pull request ${r.id}, as approved` }); });

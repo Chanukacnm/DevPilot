@@ -1,5 +1,5 @@
 // Git access. Arguments are always passed as a list, never through a shell. Nothing here resets, stashes, rebases,
-// force-pushes or deletes branches. Task snapshots use a private index file, so the user's staging area is untouched.
+// force-pushes, or creates, switches or deletes branches. Task snapshots use a private index file, so the user's staging area is untouched.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,24 +11,58 @@ const FORBIDDEN = [/^--force(=|$)/, /^--force-with-lease/, /^-f$/, /^\+/, /^--no
 
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
+// The branch is the user's: DevPilot never creates, switches, renames, moves or deletes a branch, and makes a worktree only
+// when the caller says that the user's approval of task worktrees is recorded (allow: ['add'], see branch-policy.mjs).
+// A push names its target explicitly; delivery decides which branch that may be.
+const BRANCH_READS = /^(?:--list|--show-current|-r|--remotes|-a|--all|-v|-vv|--no-color|--format=.*)$/;
+function branchPolicy(verb, args, allow) {
+  const rest = args.slice(1); const cut = rest.indexOf('--'); const opts = cut < 0 ? rest : rest.slice(0, cut);
+  if (verb === 'branch' && !opts.every((a) => BRANCH_READS.test(a))) fail('GIT_POLICY', 'DevPilot does not create, rename or delete branches.');
+  if (verb === 'symbolic-ref' && opts.filter((a) => !a.startsWith('-')).length > 1) fail('GIT_POLICY', 'DevPilot does not switch branches.');
+  if (verb === 'update-ref' && opts.some((a) => /^refs\/heads\//.test(a))) fail('GIT_POLICY', 'DevPilot does not move or create branches.');
+  if (verb === 'worktree' && opts[0] === 'add' && !allow.includes('add')) fail('GIT_POLICY', 'A task worktree is made only after the user approves task worktrees.');
+}
+
 const SHA = /^[0-9a-f]{40}$/; const TREES = new Map();
+// update-ref of HEAD, and read-tree into the real index (a private index file is named in GIT_INDEX_FILE).
+const movesHead = (verb, args, env) => (verb === 'update-ref' && args.slice(1).some((a) => a === 'HEAD')) || (verb === 'read-tree' && !env?.GIT_INDEX_FILE);
+const realDir = (p) => { let r = path.resolve(p); try { r = fs.realpathSync.native(r); } catch { /* compared as written */ } r = path.normalize(r); return process.platform === 'win32' ? r.toLowerCase() : r; };
+const sameDir = (a, b) => realDir(a) === realDir(b);
+
+// Variables that point Git at another repository or index, for example when DevPilot runs under a Git hook. The folder alone
+// says which repository is meant, so they are never inherited; a private index is given by the caller.
+const ELSEWHERE = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY']);
+/** This process's environment without the Git variables that would point a Git command at another repository. */
+export const ownEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !ELSEWHERE.has(k.toUpperCase())));
 
 export class Git {
-  constructor(cwd, { identity = null } = {}) { this.cwd = cwd; this.identity = identity; }
-  at(cwd) { return new Git(cwd, { identity: this.identity }); }
+  constructor(cwd, { identity = null, root = null } = {}) { this.cwd = cwd; this.identity = identity; this.root = root; }
+  /** Git in another folder: a task's or a check's own copy. It remembers the project's folder, see ownCopyOnly. */
+  at(cwd) { return new Git(cwd, { identity: this.identity, root: this.root ?? this.cwd }); }
 
   run(args, { input, env, ok = false, raw = false, allow = [], timeout = 120_000 } = {}) {
     const verb = args[0];
     if (!ALLOWED.has(verb)) fail('GIT_VERB', `Git command "${verb}" is not allowed.`);
     const cut = args.indexOf('--'); for (const a of cut < 0 ? args : args.slice(0, cut)) if (FORBIDDEN.some((re) => re.test(a)) && !allow.includes(a)) fail('GIT_FLAG', `Git option "${a}" is not allowed.`);
+    branchPolicy(verb, args, allow);
+    if (movesHead(verb, args, env)) this.ownCopyOnly(verb);
     // A file system monitor is a program named in the repository's own settings. It is not needed here and never started.
     const pre = ['-c', 'core.quotepath=false', '-c', 'core.longpaths=true', '-c', 'core.fsmonitor=false'];
     if (this.identity) pre.push('-c', `user.name=${this.identity.name}`, '-c', `user.email=${this.identity.email}`);
-    const r = spawnSync('git', [...pre, ...args], { cwd: this.cwd, input, encoding: raw ? 'buffer' : 'utf8', maxBuffer: 256 * 1024 * 1024, windowsHide: true, timeout, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', ...env } });
+    const r = spawnSync('git', [...pre, ...args], { cwd: this.cwd, input, encoding: raw ? 'buffer' : 'utf8', maxBuffer: 256 * 1024 * 1024, windowsHide: true, timeout, env: { ...ownEnv(), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', ...env } });
     if (r.error) fail('GIT_FAILED', `git ${verb} could not run: ${r.error.message}`);
     const res = { code: r.status, out: raw ? r.stdout : r.stdout.replace(/\r?\n$/, ''), err: redact(r.stderr.toString().trim()) };
     if (r.status !== 0 && !ok) fail('GIT_FAILED', `git ${verb} failed: ${res.err || `exit ${r.status}`}`, { verb, code: r.status });
     return res;
+  }
+  /**
+   * Moving HEAD or resetting the index is done only in a task's or a check's own copy. If that folder lost its .git, Git would
+   * look upwards and act on the user's repository instead: detach its branch or reset the files staged there.
+   */
+  ownCopyOnly(verb) {
+    const top = this.root ? spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: this.cwd, encoding: 'utf8', windowsHide: true, env: ownEnv() }) : null;
+    const ok = top && top.status === 0 && sameDir(top.stdout.trim(), this.cwd) && !sameDir(this.cwd, this.root);
+    if (!ok) fail('GIT_POLICY', `DevPilot runs git ${verb} on HEAD or the index only in a working copy of its own, and ${this.cwd} is not one.`);
   }
   text(args, opts) { return this.run(args, opts).out; }
   try(args, opts) { const r = this.run(args, { ...opts, ok: true }); return r.code === 0 ? r.out : null; }

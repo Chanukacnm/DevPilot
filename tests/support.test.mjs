@@ -15,6 +15,15 @@ import { addBlocker, resolveBlocker } from '../src/lib/blockers.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
 import { ImpactGraph } from '../src/lib/impact.mjs';
 import { closeWorkspace, openWorkspace, takeSnapshot } from '../src/lib/workspace.mjs';
+import { requestIsolation } from '../src/lib/branch-policy.mjs';
+import { resolveApproval } from '../src/lib/approvals.mjs';
+
+/** Separate working copies, as the user approves them in a typed answer (BR-1). */
+function withCopies(t, opts = {}) {
+  const p = makeProject(t, { ...opts, settings: { ...opts.settings, workspace: { strategy: 'worktree' }, branch: { allowWorktrees: true } } });
+  p.ctx.store.transact((d, emit) => { const a = requestIsolation(p.ctx, d, emit); resolveApproval(p.ctx, d, emit, a.id, 'approved', { source: 'user-prompt', text: `approve ${a.id}` }); });
+  return p;
+}
 
 // ---- team -----------------------------------------------------------------------------------------------------------------
 function teammates(t, { sharedLimit = 0 } = {}) {
@@ -94,12 +103,12 @@ test('a check depends on what it really uses, and doubt means more', (t) => {
 
 // ---- working copies ------------------------------------------------------------------------------------------------------------
 test('removing a working copy never reaches linked folders or unrecorded work', (t) => {
-  const { root, ctx } = makeProject(t, { files: { '.gitignore': 'node_modules\nlocal.txt\n' } }); start(ctx, [task('T1')]); write(root, 'node_modules/dep/index.js', 'kept'); const item = { ...ctx.state.items.T1 }; Object.assign(item, openWorkspace(ctx, item)); const dir = path.join(root, item.workspace); assert.ok(fs.existsSync(path.join(dir, 'node_modules/dep/index.js'))); write(dir, 'src/t1.mjs', 'x'); ctx.store.transact((d) => { takeSnapshot({ ...ctx, state: d }, d, item, 'x'); }); write(dir, 'src/t1.mjs', 'newer'); assert.match(closeWorkspace(ctx, item).reason, /not reviewed/); write(dir, 'src/t1.mjs', 'x'); write(dir, 'local.txt', 'mine'); assert.match(closeWorkspace(ctx, item).reason, /local\.txt/); fs.rmSync(path.join(dir, 'local.txt')); assert.equal(closeWorkspace(ctx, item).removed, true); assert.equal(fs.existsSync(dir), false); assert.equal(fs.readFileSync(path.join(root, 'node_modules/dep/index.js'), 'utf8'), 'kept');
+  const { root, ctx } = withCopies(t, { files: { '.gitignore': 'node_modules\nlocal.txt\n' } }); start(ctx, [task('T1')]); write(root, 'node_modules/dep/index.js', 'kept'); const item = { ...ctx.state.items.T1 }; Object.assign(item, openWorkspace(ctx, item)); const dir = path.join(root, item.workspace); assert.ok(fs.existsSync(path.join(dir, 'node_modules/dep/index.js'))); write(dir, 'src/t1.mjs', 'x'); ctx.store.transact((d) => { takeSnapshot({ ...ctx, state: d }, d, item, 'x'); }); write(dir, 'src/t1.mjs', 'newer'); assert.match(closeWorkspace(ctx, item).reason, /not reviewed/); write(dir, 'src/t1.mjs', 'x'); write(dir, 'local.txt', 'mine'); assert.match(closeWorkspace(ctx, item).reason, /local\.txt/); fs.rmSync(path.join(dir, 'local.txt')); assert.equal(closeWorkspace(ctx, item).removed, true); assert.equal(fs.existsSync(dir), false); assert.equal(fs.readFileSync(path.join(root, 'node_modules/dep/index.js'), 'utf8'), 'kept');
   write(root, '.devpilot/worktrees/T1/notes.txt', 'mine'); assert.throws(() => openWorkspace(ctx, { ...ctx.state.items.T1 }), /already exists/);
 });
 
 test('notices are given once for each channel, and nothing in them can run', async (t) => {
-  const { takeNotices, desktopNotices } = await import('../src/lib/notify.mjs'); const { root, ctx } = makeProject(t, { settings: { notifications: { desktop: true } } }); start(ctx, [task('T1')], { approve: false });
+  const { takeNotices, desktopNotices } = await import('../src/lib/notify.mjs'); const { root, ctx } = makeProject(t, { settings: { notifications: { desktop: true } }, branch: 'feature' }); start(ctx, [task('T1')], { approve: false }); // off main: one approval
   const first = takeNotices(ctx, 'chat'); assert.equal(first.length, 1); assert.match(first[0].text, /approval is needed.*approve A-1/); assert.deepEqual(takeNotices(ctx, 'chat'), []);
   ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, { item: 'T1', title: 'Broken "; calc.exe; $(whoami)' })); const ran = []; const fake = (cmd, args, o) => { ran.push({ cmd, args, o }); return { unref() {} }; };
   assert.equal(desktopNotices(ctx, { start: fake, platform: 'win32' }), 2, 'the desktop has its own list'); assert.equal(desktopNotices(ctx, { start: fake, platform: 'win32' }), 0); assert.equal(ran.length, 1); assert.doesNotMatch(ran[0].args.join(' '), /calc/); assert.match(ran[0].o.env.DEVPILOT_TEXT, /calc/);

@@ -3,14 +3,14 @@
 // run() does the slow parts in one background process and ends as soon as the coordinator has something to start.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DevPilotError, fail, hashOf, nowIso, readJson, toPosix } from './util.mjs';
+import { clip, DevPilotError, fail, hashOf, nowIso, readJson, toPosix } from './util.mjs';
 import { leaves } from './plan.mjs';
 import { heldBy, isVerified, move, openGates } from './lifecycle.mjs';
 import { UNCHECKED, acceptRisk, addFinding, findingsOf, openBlocking, readyToVerify, verificationProblems } from './review.mjs';
 import { runChecks, taskSelection } from './testing.mjs';
 import { commitTask, findUnexpectedCommits, gitLock, rebaseOntoHead } from './commit.mjs';
 import { closeWorkspace, dropDrafts, restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
-import { addBlocker, applyDecision, askAboutGates, clearGate, openBlockers, openDecidedGates, pruneBlockers, resolveBlocker } from './blockers.mjs';
+import { addBlocker, applyDecision, askAboutGates, blockedBy, checkDecisions, clearGate, openBlockers, openDecidedGates, pruneBlockers, resolveBlocker } from './blockers.mjs';
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator, hostId, processStart } from './context.mjs';
@@ -25,6 +25,7 @@ import { progress, runnerAlive } from './report.mjs';
 import { desktopNotices } from './notify.mjs';
 import { autoRefreshKnowledge } from './knowledge.mjs';
 import { overlapIndex } from './graph.mjs';
+import { applyBranchAnswer } from './branch-policy.mjs';
 
 // The stages that study the project or plan: before one starts, the knowledge is brought up to date. Its packet gets the analysis.
 const PLANNING = new Set(PLANNING_STAGES);
@@ -44,6 +45,7 @@ function applyAnswers(ctx, d, emit) {
     if (a.kind === 'commit-task' && d.items[a.item]) d.items[a.item].commitAnswer = { status: a.status, snapshot: a.binding };
     if (a.kind === 'commit' && d.commits[a.decision]) d.commits[a.decision].status = a.status === 'approved' ? 'accepted' : 'excluded';
     if (a.kind === 'amend' && a.status === 'approved' && d.prs[a.item]) d.prs[a.item].amend = a.items;
+    if (a.kind === 'isolation') applyBranchAnswer(ctx, d, emit, a); // task worktrees: written into the configuration
     if (a.kind === 'accept-risk' && a.status === 'approved' && acceptRisk(ctx, d, emit, a)) {
       const item = d.items[a.item];
       for (const b of openBlockers(d)) if (b.findings.includes(a.decision) && b.findings.every((f) => !['OPEN', 'REOPENED', 'DISPUTED'].includes(d.findings[f]?.status))) resolveBlocker(ctx, d, emit, b.id, { resolution: `The user accepted the remaining risk in ${a.id}`, by: 'user' });
@@ -90,7 +92,7 @@ function heal(ctx, d, emit) {
   for (const i of leaves(d.items)) if (i.verification === 'fixing' && !openBlocking(ctx, d, i).length && !activeWorkers(d).some((w) => w.item === i.id)) move(i, 'verification', findingsOf(d, i).some((f) => UNCHECKED.has(f.status)) ? 'review' : 'testing', 'no open finding is left', ctx.now());
 }
 function resolveQuietly(ctx, d, emit, b, why) {
-  Object.assign(b, { status: 'resolved', resolution: why, closedAt: nowIso(ctx.now()) }); const i = d.items[b.item]; if (i?.hold?.blocker === b.id) i.hold = null;
+  Object.assign(b, { status: 'resolved', resolution: why, closedAt: nowIso(ctx.now()) }); const i = d.items[b.item]; if (i?.hold?.blocker === b.id) i.hold = blockedBy(d, i, nowIso(ctx.now())); // another open blocker keeps its hold
   emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` });
 }
 
@@ -132,6 +134,7 @@ export function reconcile(ctx) {
     d.meta.branch.name ??= ctx.git.branch();
     reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); applyAnswers(ctx, d, emit); designGates(ctx, d, emit); openDecidedGates(ctx, d); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
     importConfigured(ctx, d, emit);
+    checkDecisions(ctx, d, emit); // decision conflicts that arise during execution get their blocker now, not at the next planning
     findUnexpectedCommits(ctx, d, emit); askAboutCommits(ctx, d, emit); askToCommit(ctx, d, emit);
     if (ctx.config.mode !== 'advisory') askAboutGates(ctx, d, emit);
     reconcileCapabilities({ ...ctx, state: d }, d, emit);
@@ -203,17 +206,22 @@ export function commitVerified(ctx, { quick = false } = {}) {
   // With Git busy, a quick pass leaves the commits to the background process, which waits for Git.
   const busy = (e) => { if (!quick || e?.code !== 'LOCKED') return false; ctx.gitBusy = true; return true; };
   for (const it of leaves(ctx.state.items).filter((i) => i.moving)) { try { moveOntoHead(ctx, it.id, null, wait); } catch (e) { if (busy(e)) return made; contained(ctx, it.id, 'commit', e); } } // an earlier run was interrupted here
-  const failed = [];
+  // A branch that needs the user's approval holds every task of the project the same way: one refusal per pass is enough.
+  const failed = []; let branchHeld = false;
   for (const it of toCommit(ctx, ctx.state).sort((a, b) => (a.history.at(-1).at < b.history.at(-1).at ? -1 : 1))) {
     // When one task of a group could not be committed, the others of the group wait for it too.
     if (failed.some((f) => linked(ctx.state, ctx.state.items[f], ctx.state.items[it.id]))) continue;
+    if (branchHeld && !isCapability(it)) continue;
     try {
       const sha = commitTask(scoped(ctx, it), it.id, wait); if (sha) made.push({ item: it.id, sha });
       if (openBlockers(ctx.state).some((b) => b.source === 'commit' && b.item === it.id)) ctx.store.transact((d, emit) => { for (const b of openBlockers(d)) if (b.source === 'commit' && b.item === it.id) resolveQuietly(ctx, d, emit, b, 'Committed'); });
     } catch (e) {
       if (!(e instanceof DevPilotError)) throw e;
       if (busy(e)) break;
-      failed.push(it.id);
+      failed.push(it.id); if (e.code === 'BRANCH_POLICY' && !isCapability(it)) {
+        branchHeld = true; // an earlier refusal may name an approval that was answered since: only the newest one stays open
+        ctx.store.transact((d, emit) => { for (const b of openBlockers(d)) if (b.source === 'commit' && b.title !== clip(e.message, 500) && b.title.startsWith(`${b.item} is verified but not committed: `)) resolveQuietly(ctx, d, emit, b, 'Replaced by the newest state of the branch approval'); });
+      }
       if (e.code === 'CONFLICT') { try { moveOntoHead(ctx, it.id, e.details, wait); } catch (x) { if (busy(x)) break; contained(ctx, it.id, 'commit', x); } continue; }
       // A commit hook that formats files is normal. What it made is reviewed like any other change, and then committed.
       if (e.code === 'NOT_VERIFIED' || (e.code === 'COMMIT_MISMATCH' && (it.hookRounds ?? 0) < 2)) {

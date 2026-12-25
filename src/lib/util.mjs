@@ -100,7 +100,10 @@ export function globToRegExp(glob, { nocase = process.platform === 'win32' } = {
   globCache.set(key, re);
   return re;
 }
-export const matchesAny = (file, globs, opts) => asArray(globs).some((g) => globToRegExp(g, opts).test(toPosix(file)));
+// A pattern that is the file's own name always names it, even when the name holds pattern characters, such as
+// src/pages/{mdx.slug}.js, which as a pattern would mean "mdx" or "slug".
+const plainPath = (p) => toPosix(String(p)).replace(/^\.\//, '');
+export const matchesAny = (file, globs, opts) => asArray(globs).some((g) => plainPath(g) === plainPath(file) || globToRegExp(g, opts).test(toPosix(file)));
 
 const literalPrefix = (g) => toPosix(g).replace(/^\.\//, '').split(/[*?{]/)[0];
 /** Could two patterns name the same file? Errs towards yes, because a missed overlap loses work. */

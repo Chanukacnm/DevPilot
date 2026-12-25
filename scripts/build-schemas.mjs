@@ -46,9 +46,9 @@ const discover = obj({
 
 const route = obj({
   id: { type: 'string', pattern: '^[a-z0-9][a-z0-9-]{0,40}$' },
-  source: str('', 'Branch that holds verified commits. Empty means the working branch'),
+  source: str('', 'Branch that holds verified commits. Empty means the checked-out branch; when set, it must be the checked-out branch, or another route\'s target whose merged work is passed on'),
   target: { type: 'string', minLength: 1 },
-  strategy: oneOf('delivery-branch', ['delivery-branch', 'frozen-source'], 'delivery-branch: each pull request gets its own fixed branch. frozen-source: the source branch is pushed only while no pull request is open'),
+  strategy: oneOf('delivery-branch', ['delivery-branch', 'frozen-source'], 'Both values deliver from the checked-out branch, pushed only while no pull request of the route is open. DevPilot creates no branch for a pull request'),
   waitsFor: list([], undefined, 'Routes whose open pull request must finish first'),
 }, { required: ['id', 'target'] });
 
@@ -150,9 +150,13 @@ const schemas = {
       recoveryFrom: oneOf('auto', ['auto', 'quick-fix', 'feature', 'full', 'enterprise', 'team', 'audit'], 'Set by "devpilot mode set recovery": the workflow that "devpilot resume" returns to'),
       sources: obj({ requirements: list(), instructions: list() }),
       workspace: obj({
-        strategy: oneOf('worktree', ['worktree', 'shared'], 'worktree: each task gets its own working copy. shared: tasks use the project folder and file ownership keeps them apart'),
+        strategy: oneOf('shared', ['worktree', 'shared'], 'shared: tasks use the project folder, and file ownership keeps parallel tasks apart. worktree: each task gets its own working copy, only after the typed approval of task worktrees (devpilot branch allow-worktrees)'),
         link: list(['node_modules'], undefined, 'Ignored folders to link into task worktrees'),
         disposable: list(['dist', 'build', 'out', 'coverage', '.next', '.nuxt', '.turbo', '.cache', '.vite', '.parcel-cache', 'target', 'bin', 'obj', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '*.pyc', '*.tsbuildinfo', '*.log', '.eslintcache'], undefined, 'Ignored output that may be deleted together with a finished working copy. Anything else ignored keeps the copy'),
+      }),
+      branch: obj({
+        protected: list([], { type: 'string', minLength: 1, maxLength: 200 }, 'Branches protected besides main, master and develop: names or patterns such as release/*. Committing or pushing on a protected branch needs a typed approval'),
+        allowWorktrees: bool(false, 'Set by DevPilot when the typed approval of task worktrees is recorded. false stops new task worktrees'),
       }),
       concurrency: obj({
         maxWorkers: int(4, 1, 200, 'Builders, reviewers, fixers, testers and nested agents together'),
@@ -170,6 +174,10 @@ const schemas = {
         blocking: list(['critical', 'high', 'medium'], { type: 'string', enum: ['critical', 'high', 'medium', 'low'] }),
         extraCycles: int(3, 0, 20, 'Cycles allowed beyond the standard number before the task is escalated'),
         attemptsPerFinding: int(3, 1, 10),
+        // No defaults for these two: a default would change the approved policy of existing projects. The engine uses
+        // medium and 3 when they are not set (stage-findings.mjs).
+        securityFloor: { type: 'string', enum: ['critical', 'high', 'medium', 'low'], description: 'Planning-stage reviews: a security finding counts as at least this severity, and blocks until it is resolved or you accept it with a typed approval (medium when not set)' },
+        maxRoundsPerStage: { type: 'integer', minimum: 1, maximum: 20, description: 'Planning-stage reviews: rounds a review may use since its last round that requested no changes, or your guidance, counted across replans (3 when not set)' },
         requireRuntimeEvidence: bool(true, 'Accept a review only when Claude Code itself reported the reviewer finishing'),
         expandOn: list(['**/auth/**', '**/auth{-,_,.}*', '**/*{-,_}auth{-,_,.}*', '**/*auth.*', '**/*{Auth,auth}{Service,Guard,Provider,Middleware,Controller,Handler,Manager,Utils,Helper}*', '**/*authent*', '**/*authori{s,z}*', '**/*authz*', '**/security/**', '**/*permission*', '**/*permission*/**', '**/crypto/**', '**/migrations/**', '**/*.sql', '**/schema.*', '**/schema/**', '**/schemas/**', '**/*{Schema,_schema,-schema,.schema}.*', '**/*.prisma', '**/*.proto', '**/openapi*', '**/openapi/**', '**/shared/**', '**/contracts/**'], undefined, 'Sensitive areas: a change touching these files widens the next review and runs every check. Tests and documents do not count'),
       }),
@@ -393,7 +401,8 @@ schemas['stage-result'] = {
     notPlanned: { type: 'array', items: obj({ id: text(60), reason: text(600) }, { required: ['id', 'reason'] }) },
     tests: { type: 'object', description: 'Test settings for the project configuration' },
     verdict: { type: 'string', enum: ['pass', 'changes_requested'] },
-    findings: { type: 'array', items: obj({ severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] }, title: text(300), expected: short, actual: short, correction: { type: 'string', maxLength: 2000 } }, { required: ['severity', 'title', 'expected', 'actual'] }) },
+    findings: { type: 'array', items: obj({ id: { type: 'string', pattern: '^SF-\\d{1,6}$', description: 'Review stages: the ID of an open stage finding this one reports again' }, severity: { type: 'string', enum: ['critical', 'high', 'medium', 'low'] }, category: { type: 'string', maxLength: 60, description: 'security for security and privacy points: they count as at least review.securityFloor and always block' }, title: text(300), expected: short, actual: short, correction: { type: 'string', maxLength: 2000 }, supersedes: { type: 'array', items: { type: 'string', pattern: '^SF-\\d{1,6}$' }, description: 'Open stage findings this one replaces' } }, { required: ['severity', 'title', 'expected', 'actual'] }) },
+    resolved: { type: 'array', items: obj({ id: { type: 'string', pattern: '^SF-\\d{1,6}$' }, evidence: short }, { required: ['id'] }), description: 'Review stages: open stage findings that are corrected now, with the evidence' },
     blockers: { type: 'array', items: short },
   }, { required: ['ticket', 'status', 'summary'] }),
 };

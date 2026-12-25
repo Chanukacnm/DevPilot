@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Git } from './git.mjs';
+import { Git, ownEnv } from './git.mjs';
 import { clip, fail, nowIso, readJson, redact, redactDeep, sha256, toPosix, uniq, writeFileAtomic } from './util.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -355,7 +355,7 @@ const LIMIT = 32 * 1024 * 1024;
 export function runTool(cmd, args, { cwd, timeout = 180_000 } = {}) {
   return new Promise((resolve) => {
     let out = ''; let err = ''; let timedOut = false; let child;
-    try { child = spawn(cmd, args, { cwd, shell: false, windowsHide: true, env: { ...process.env, NO_COLOR: '1', npm_config_fund: 'false', npm_config_update_notifier: 'false' } }); } catch (e) { resolve({ code: null, stdout: '', stderr: '', error: e.code ?? e.message }); return; }
+    try { child = spawn(cmd, args, { cwd, shell: false, windowsHide: true, env: { ...ownEnv(), NO_COLOR: '1', npm_config_fund: 'false', npm_config_update_notifier: 'false' } }); } catch (e) { resolve({ code: null, stdout: '', stderr: '', error: e.code ?? e.message }); return; }
     const timer = setTimeout(() => { timedOut = true; child.kill(); }, timeout);
     child.stdout.on('data', (d) => { if (out.length < LIMIT) out += d; });
     child.stderr.on('data', (d) => { if (err.length < 1024 * 1024) err += d; });

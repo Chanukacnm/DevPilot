@@ -5,7 +5,7 @@ import { ancestors, leaves } from './plan.mjs';
 import { heldBy, phases, rows } from './lifecycle.mjs';
 import { UNCHECKED, findingsOf, isBlocking } from './review.mjs';
 import { ACTIVE, capacity } from './workers.mjs';
-import { blockerView, decisionView, openBlockers } from './blockers.mjs';
+import { blockerView, decisionViews, openBlockers } from './blockers.mjs';
 import { coverage } from './registry.mjs';
 import { evidenceLinks } from './testing.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
@@ -16,6 +16,8 @@ import { requestedModel } from './config.mjs';
 import { READINESS_LEVELS, phaseProgress, phaseText, readinessRecord, readinessText } from './readiness.mjs';
 import { ciText, ciView } from './ci-failures.mjs';
 import { classText, flakyChecks } from './test-reliability.mjs';
+import { isUnresolved, lineOf, reviewStatus, stageFindings, stageFindingsText, stageFindingsView } from './stage-findings.mjs';
+import { branchText, branchView } from './branch-policy.mjs';
 
 const pct = (a, b) => (b ? Math.floor((a / b) * 1000) / 10 : 0); // rounded down, so 100 % always means all of it
 const ago = (ctx, iso) => { const m = Math.max(0, Math.round((ctx.now() - Date.parse(iso)) / 60_000)); return m < 1 ? 'now' : m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`; };
@@ -247,10 +249,12 @@ export function overview(ctx, d = ctx.state) {
     tests, release: releaseReadiness(ctx, d, p, tests), mode: ctx.config.mode, workflow: ctx.config.workflow, modelPolicy: ctx.config.models.policy, run: d.meta.run?.state ?? 'running', reason: d.meta.run?.reason ?? '', activation: d.meta.activation ? { status: d.meta.activation.status, phase: d.meta.activation.phase ?? null, mode: d.meta.activation.mode, notes: d.meta.activation.notes ?? [], restrictions: d.meta.activation.restrictions ?? [] } : { status: 'INACTIVE', mode: null, notes: [], restrictions: [] },
     coordinator: !c ? 'none' : c.released ? 'ended' : Date.parse(c.expires) > now ? 'active' : 'expired', coordinatorSeen: c?.renewedAt ?? null, runner: runnerAlive(ctx, d),
     progress: { ...p, rows: undefined }, capacity: cap, workers, tasks,
-    stages: Object.values(d.stages).sort((a, b) => a.order - b.order).map((s) => ({ id: s.id, title: s.title, status: s.status, attempts: s.attempts })),
+    stages: Object.values(d.stages).sort((a, b) => a.order - b.order).map((s) => ({ id: s.id, title: s.title, status: s.status, attempts: s.attempts, ...(s.reviews ? { review: reviewStatus(ctx, d, s) } : {}) })),
+    stageFindings: stageFindingsView(ctx, d),
+    branch: branchView(ctx, d), // the checked-out branch and the pull request targets, shown apart (BR-1)
     blockers: openBlockers(d).map((b) => blockerView(ctx, b, d)).map(({ id, item, title, kind, options, recommended, affects, at, risks, owner, stale, touchedAt, class: cls, rootCause, evidence, choices, affected, alternatives, risk }) => ({ id, item, title, kind, options, recommended, affects, at, risks, owner, stale, touchedAt, class: cls, rootCause, evidence: clip(evidence ?? '', 500), choices, affected, alternatives, risk })),
-    approvals: pending, decisions: Object.values(d.decisions).map((q) => decisionView(d, q)).map(({ id, question, status, recommended, answer, approval, risks, consequences, authority, approvalEvidence, affected }) => ({ id, question, status, recommended, answer, approval, risks, consequences, authority, approvalEvidence, affected })),
-    delivery: { enabled: !!p.delivery, routes: ctx.config.delivery.routes.map((r) => ({ id: r.id, target: r.target, hold: d.routes[r.id]?.hold?.reason ?? null, error: d.routes[r.id]?.error ?? null, active: d.routes[r.id]?.active ?? null })), prs, queued: tasks.filter((t) => ['committed', 'queued'].includes(t.key)).map((t) => t.id) },
+    approvals: pending, decisions: decisionViews(d).map(({ id, alias, aliases, state, question, status, recommended, answer, approval, risks, consequences, authority, approvalEvidence, affected, supersedes, supersededBy, provenance }) => ({ id, alias, aliases, state, question, status, recommended, answer, approval, risks, consequences, authority, approvalEvidence, affected, supersedes, supersededBy, provenance })),
+    delivery: { enabled: !!p.delivery, routes: ctx.config.delivery.routes.map((r) => ({ id: r.id, target: r.target, hold: d.routes[r.id]?.hold?.reason ?? null, error: d.routes[r.id]?.error ?? null, waiting: d.routes[r.id]?.waiting ?? null, active: d.routes[r.id]?.active ?? null })), prs, queued: tasks.filter((t) => ['committed', 'queued'].includes(t.key)).map((t) => t.id) },
     capabilities: { enabled: ctx.config.capabilities.enabled, list: caps.map(({ id, name, type, version, status, uses, worked, failed, reason, at, versions, saved }) => ({ id, name, type, version, status, uses, worked, failed, reason, at, versions: (versions ?? []).map((v) => ({ version: v.version, status: v.status, hash: v.hash?.slice(0, 10) })), saved: saved ?? null })), patterns: Object.values(d.patterns ?? {}).map(({ id, name, count, capability, status }) => ({ id, name, count, capability, status })) },
     design: designOverview(ctx, d),
     readiness: readinessRecord(ctx, d, { release: releaseReadiness(ctx, d, p, tests), rows: p.rows }), phases: phaseProgress(ctx, d, { rows: p.rows }), ci: ciView(d),
@@ -259,7 +263,16 @@ export function overview(ctx, d = ctx.state) {
 }
 
 /** Which criteria and findings a result was evidence for. */
-const linksText = (e) => { const l = evidenceLinks(e); return `${l.acceptance.length ? `, for ${e.item ? `${e.item} ` : ''}${l.acceptance.join(', ')}` : ''}${l.findings.length ? `, findings ${l.findings.join(', ')}` : ''}`; };
+const linksText = (e) => { if (e.linkedFrom) return e.linkedFrom.map(linksText).join(''); const l = evidenceLinks(e); return `${l.acceptance.length ? `, for ${e.item ? `${e.item} ` : ''}${l.acceptance.join(', ')}` : ''}${l.findings.length ? `, findings ${l.findings.join(', ')}` : ''}`; };
+/**
+ * A run for the whole branch or a delivery belongs to no task, so it names no criteria. When a task ran the same check on
+ * the same content (the same fingerprint), the newest such run of each task says what the result is evidence for.
+ */
+const withTaskLinks = (d, e) => {
+  const l = evidenceLinks(e); if (e.item || l.acceptance.length || l.findings.length || !e.fingerprint) return e;
+  const byTask = new Map(); for (const x of Object.values(d.evidence).sort((a, b) => (a.n ?? 0) - (b.n ?? 0))) if (x.item && x.unit === e.unit && x.fingerprint === e.fingerprint && (x.acceptance?.length || x.findings?.length)) byTask.set(x.item, x);
+  return byTask.size ? { ...e, linkedFrom: [...byTask.values()] } : e;
+};
 const bar = (p) => { const n = Math.floor(p / 5); return `${'█'.repeat(n)}${'░'.repeat(20 - n)}`; };
 export function statusText(ctx, { p = null, plain = false } = {}) {
   const o = overview(ctx); p ??= o.progress; const out = [];
@@ -268,17 +281,20 @@ export function statusText(ctx, { p = null, plain = false } = {}) {
   out.push(`${o.project}: ${o.run}${o.reason ? ` (${o.reason})` : ''}`);
   if (o.workflow && o.workflow !== 'auto') out.push(`Workflow: ${o.workflow}${o.workflow === 'recovery' ? '. Nothing new starts until you resume' : ''}`);
   if (o.objective) out.push(`Objective: ${clip(o.objective, 200)}`);
+  out.push(...branchText(o.branch));
   if (p.total) out.push(`${bar(p.percent)} ${p.percent} %  ${p.verified} of ${p.total} tasks verified`);
   else { const s = o.stages.find((x) => !['done', 'skipped'].includes(x.status)); out.push(s ? `Preparing: ${s.title}${s.status === 'running' ? ' (running)' : s.status === 'blocked' ? ' (blocked)' : ''}` : 'There is no plan yet'); }
   if (p.total) out.push(['active', 'ready', 'waiting', 'blocked', 'failed', 'deferred'].filter((k) => p[k]).map((k) => `${p[k]} ${k}`).join(', ') || 'Nothing open');
   if (p.total) out.push(`Being fixed ${p.fixing}, being tested ${p.testing}, verified commits ${p.verifiedCommits}`);
   if (p.delivery) out.push(`Delivered ${p.delivery.delivered}, in an open pull request ${p.delivery.inReview}, queued ${p.delivery.queued}`);
+  for (const r of o.delivery.routes.filter((x) => x.waiting && !x.active && !x.hold && !x.error)) out.push(`Route ${r.id} is ${r.waiting}`);
   if (p.total) { const r = o.release; out.push(`Release readiness: ${r.met} of ${r.of} conditions met${r.ready ? ', ready' : `. Not yet: ${r.conditions.filter((c) => !c.met).map((c) => c.text).join('; ')}`}`); }
   const t = o.tests; const regression = t.retest.length + t.rerun.length;
   if (o.metrics.tests.executed || t.invalidated || regression) out.push(`Checks: ${o.metrics.tests.executed} run, ${o.metrics.tests.reused} reused, ${t.invalidated} result(s) invalidated by changes, ${regression} regression check(s) pending${regression ? ` (${[...t.retest.map((x) => `re-test of ${x}`), ...t.rerun.map((x) => `${x} again`)].slice(0, 6).join(', ')})` : ''}`);
   out.push(`Workers: ${o.capacity.active} of ${o.capacity.limit}${o.workers.length ? `\n${o.workers.map((w) => `  ${w.id} ${w.agent}: ${w.item ?? 'other work'}${w.cycle ? `, review ${w.cycle}` : ''} (${w.status}, ${w.elapsed})${w.model ? `, model requested: ${w.model}${w.modelTier ? ` (${w.modelTier})` : ''}${w.modelReported ? `, reported: ${w.modelReported}` : ''}` : ''}`).join('\n')}` : ''}`);
   const open = o.delivery.prs.filter((x) => x.state === 'open'); if (open.length) out.push(`Pull requests${ctx.config.delivery.provider === 'simulated' ? ' (simulated on this computer, not a real service)' : ''}:\n${open.map((x) => `  ${x.url || x.id}: ${x.source} → ${x.target}, review ${x.review}, checks ${x.checks}`).join('\n')}`);
   if (o.blockers.length) out.push(`Blockers:\n${o.blockers.map((b) => `  ${b.id}${b.item ? ` (${b.item})` : ''}${b.stale ? ' STALE' : ''}: ${b.title}${b.recommended ? `\n     Recommended: ${b.recommended}` : ''}\n     Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`).join('\n')}`);
+  out.push(stageFindingsText(o.stageFindings));
   if (o.approvals.length) out.push(`Waiting for you:\n${o.approvals.map((a) => `  ${a.title}. Answer: approve ${a.id}`).join('\n')}`);
   if (o.waits.length) out.push(`Waiting for:\n${o.waits.map((w) => `  ${w.what}, since ${when(w.since)}. Ends when ${w.endsWhen}`).join('\n')}`);
   out.push(`Last checkpoint: ${o.checkpoint ? `${when(o.checkpoint.at)}, ${o.checkpoint.what}` : 'none yet'}`);
@@ -348,11 +364,11 @@ ${m.reviews.total} reviews: ${m.reviews.full} complete, ${m.reviews.changeOnly} 
 
 ${m.tests.executed} checks were run, ${m.tests.reused} results were reused and ${m.tests.avoided} unaffected checks were not needed. Latest result for each check:
 
-${L([...last.values()].map(resultLine))}
+${L([...last.values()].map((e) => resultLine(withTaskLinks(d, e))))}
 ${flaky.length ? `\nFlaky checks (different results on the same content; they do not count as passing):\n\n${L(flaky.map((f) => `${f.unit}: ${f.passed ?? '?'} run(s) passed, ${f.failed ?? '?'} failed, ${f.evidence}${f.runs?.length ? ` (${f.runs.slice(-6).map((x) => `${x.id} ${String(x.result).toLowerCase()}`).join(', ')})` : ''}`))}\n` : ''}
 ## Still open
 
-${L([...laterPhases(d), ...openBlockers(d).map((b) => blockerView(ctx, b)).map((b) => `${b.id}${b.stale ? ' (stale)' : ''}: ${b.title}. Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`), ...Object.values(d.findings).filter((f) => f.status === 'ACCEPTED_RISK').map((f) => `${f.id} (${f.item}) left open as accepted risk, approved in ${f.acceptedIn}: ${f.title}`), ...cov.rows.filter((r) => r.state === 'uncovered').map((r) => `${r.id} has no task: ${d.meta.notPlanned?.[r.id] ?? r.text.slice(0, 160)}`), ...p.gatedForProduction.map((x) => `${x} needs approval before it is used in production`), ...work.flatMap((i) => (i.gates ?? []).filter((g) => g.status !== 'cleared' && ['qa'].includes(g.kind)).map((g) => `${i.id}: ${g.title}`))])}
+${L([...laterPhases(d), ...openBlockers(d).map((b) => blockerView(ctx, b)).map((b) => `${b.id}${b.stale ? ' (stale)' : ''}: ${b.title}. Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`), ...Object.values(d.findings).filter((f) => f.status === 'ACCEPTED_RISK').map((f) => `${f.id} (${f.item}) left open as accepted risk, approved in ${f.acceptedIn}: ${f.title}`), ...stageFindings(d).filter((f) => isUnresolved(f) || f.status === 'accepted').map((f) => (f.status === 'accepted' ? `${f.id} (${f.stageTitle || f.stage}) left open as accepted risk, approved in ${f.acceptedIn}: ${f.title}` : `Stage finding ${lineOf(f)}`)), ...cov.rows.filter((r) => r.state === 'uncovered').map((r) => `${r.id} has no task: ${d.meta.notPlanned?.[r.id] ?? r.text.slice(0, 160)}`), ...p.gatedForProduction.map((x) => `${x} needs approval before it is used in production`), ...work.flatMap((i) => (i.gates ?? []).filter((g) => g.status !== 'cleared' && ['qa'].includes(g.kind)).map((g) => `${i.id}: ${g.title}`))])}
 
 ## Deployment readiness
 

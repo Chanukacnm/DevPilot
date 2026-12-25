@@ -17,6 +17,8 @@ import { classifyMigration } from './migrations.mjs';
 const MAX_SIGNATURES = 20;
 const GATE_DECISIONS = { 'security-approval': 'security', release: 'release', uat: 'release', production: 'deployment' };
 const DESIGN_DECISIONS = { requirements: 'requirements', design: 'ui-design', architecture: 'architecture' };
+// Accepting the open findings of a planning-stage review is a decision about what that review checks (stage-findings.mjs).
+const STAGE_REVIEW_DECISIONS = { 'requirements-review': 'requirements', 'ux-review': 'ui-design', 'architecture-review': 'architecture', 'plan-review': 'scope' };
 // A planned file can be a glob. It counts as a migration when a file it could name would be one: these sample names
 // are tried under its fixed folder, so migration governance (classifyMigration) decides, with migrations.paths. A sample
 // that is a migration in any folder (a Flyway or Liquibase name) says nothing about the folder, so it does not count.
@@ -53,7 +55,11 @@ export function decisionsOf(a, d = null, { paths = [] } = {}) {
     case 'scope': case 'task': case 'policy-change': case 'deployment': case 'extension': return [a.kind];
     case 'design': return [DESIGN_DECISIONS[a.items?.gate] ?? 'ui-design'];
     case 'accept-security-risk': case 'accept-risk': return ['security'];
+    case 'accept-stage-findings': return [...(a.items?.security ? ['security'] : []), STAGE_REVIEW_DECISIONS[a.items?.review] ?? 'requirements'];
     case 'commit': return ['commit'];
+    // Task worktrees change how work runs; a commit or push on a protected branch (branch-policy.mjs).
+    case 'isolation': return ['policy-change'];
+    case 'protected-branch': return a.items?.action === 'push' ? ['release'] : ['commit'];
     // A destructive migration, a change to migration history or a run outside development (migrations.mjs).
     case 'migration': return ['migration'];
     // A breaking change of an API contract is an architecture decision (api-changes.mjs).

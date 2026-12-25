@@ -10,6 +10,18 @@ import { clearGate, openBlockers, requestGate, resolveBlocker } from '../src/lib
 import { acceptPlan } from '../src/lib/bootstrap.mjs';
 import { progress, releaseReadiness } from '../src/lib/report.mjs';
 import { findingsOf, reviewsOf } from '../src/lib/review.mjs';
+import { requestIsolation } from '../src/lib/branch-policy.mjs';
+import { resolveApproval } from '../src/lib/approvals.mjs';
+
+/**
+ * Separate working copies, as the user approves them in a typed answer (BR-1). The project folder is the default; these
+ * tests are about what only separate copies do: results bound to the whole content, and merging copies that conflict.
+ */
+function withCopies(t, opts = {}) {
+  const p = makeProject(t, { ...opts, settings: { ...opts.settings, workspace: { strategy: 'worktree' }, branch: { allowWorktrees: true } } });
+  p.ctx.store.transact((d, emit) => { const a = requestIsolation(p.ctx, d, emit); resolveApproval(p.ctx, d, emit, a.id, 'approved', { source: 'user-prompt', text: `approve ${a.id}` }); });
+  return p;
+}
 
 test('a task goes from plan to verified commit through five reviews', async (t) => {
   const { root, ctx } = makeProject(t);
@@ -76,7 +88,7 @@ test('a failing test becomes a finding, and the passing test closes it', async (
 });
 
 test('clean review cycles reuse test evidence instead of running tests again', async (t) => {
-  const { ctx } = makeProject(t); start(ctx, [task('T1')]); await drive(ctx);
+  const { ctx } = withCopies(t); start(ctx, [task('T1')]); await drive(ctx);
   const d = ctx.state; assert.equal(Object.values(d.evidence).filter((e) => e.item === 'T1').length, 1, 'one test file was affected and it ran once'); assert.equal(d.items.T1.testing.avoided, 1, 'the unrelated base test was not run');
   assert.deepEqual(Object.values(d.evidence).filter((e) => e.item !== 'T1').map((e) => e.purpose), ['branch'], 'at the end only the check that was left out runs once on the branch: the task result is reused for the same content');
 });
@@ -99,7 +111,7 @@ test('the worker limit counts every agent, including ones started outside the pl
 });
 
 test('a conflict with a newer commit goes to a fixer and is reviewed again', async (t) => {
-  const { root, ctx } = makeProject(t, { files: { 'src/shared.mjs': 'export const list = [\n];\n' } });
+  const { root, ctx } = withCopies(t, { files: { 'src/shared.mjs': 'export const list = [\n];\n' } });
   const both = (id) => task(id, { files: [`src/${id.toLowerCase()}.mjs`, `tests/${id.toLowerCase()}.test.mjs`] });
   start(ctx, [both('T1'), both('T2')]); let fixed = '';
   await drive(ctx, {
@@ -389,7 +401,9 @@ test('a high finding of a security review is told at once, even when its title d
 
 test('each evidence record names the acceptance criteria and the findings it was for', async (t) => {
   const { finalReport } = await import('../src/lib/report.mjs');
-  const { ctx } = makeProject(t); start(ctx, [task('T1', { acceptance: ['returns its name', 'is tested'] })]);
+  // In the project folder the full run on the branch repeats the check, and the report shows that newer record. Separate
+  // working copies keep the task's record as the latest one, which is what this test reads.
+  const { ctx } = withCopies(t); start(ctx, [task('T1', { acceptance: ['returns its name', 'is tested'] })]);
   await drive(ctx, {
     builder(a) { const r = defaults.builder(a); write(a.dir, 'src/t1.mjs', "export const t1 = () => 'wrong';\n"); return r; },
     fixer(a) { write(a.dir, 'src/t1.mjs', "export const t1 = () => 't1';\n"); return defaults.fixer(a); },

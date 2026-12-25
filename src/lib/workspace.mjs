@@ -1,13 +1,18 @@
 // Where a task's code lives, and immutable snapshots of it.
 //
+// shared:   the default. Tasks use the project folder, and file ownership decides which changes belong to which task.
 // worktree: each task has its own working copy under .devpilot/worktrees, on a detached commit, so no branch is created.
-// shared:   tasks use the project folder, and file ownership decides which changes belong to which task.
+//           Only after the user's typed approval of task worktrees (branch-policy.mjs). A task that already has a working
+//           copy, made by an earlier version or under that approval, keeps it until it is committed.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fail, findSecrets, matchesAny, nowIso, sha256, uniq } from './util.mjs';
 import { homeDir, isCapability } from './spaces.mjs';
 import { isVerified } from './lifecycle.mjs';
 import { ACTIVE, owners } from './workers.mjs';
+import { taskStrategy, worktreesAllowed } from './branch-policy.mjs';
+
+const ISOLATION = 'Making a separate working copy needs your approval of task worktrees: devpilot branch allow-worktrees';
 
 const AUTHOR = { GIT_AUTHOR_NAME: 'DevPilot', GIT_AUTHOR_EMAIL: 'snapshots@devpilot.invalid', GIT_COMMITTER_NAME: 'DevPilot', GIT_COMMITTER_EMAIL: 'snapshots@devpilot.invalid' };
 
@@ -106,27 +111,37 @@ export function dropDrafts(ctx, item) { try { fs.rmSync(draftsDir(ctx, item), { 
 export function openWorkspace(ctx, item) {
   const base = ctx.git.head(); const opened = nowIso(ctx.now());
   if (!base) fail('NO_COMMITS', 'The repository needs at least one commit before implementation can start.');
-  if (ctx.config.workspace.strategy === 'shared') {
-    if (item.base) return { workspace: '', base: item.base, opened: item.opened ?? opened, before: item.before ?? {} };
+  const rel = path.posix.join('.devpilot', 'worktrees', item.id);
+  const dir = path.join(ctx.root, rel);
+  // A working copy that exists is used as it is, whatever the strategy is now: it may hold the task's work.
+  if (item.workspace && item.base && fs.existsSync(path.join(ctx.root, item.workspace, '.git'))) return { workspace: item.workspace, base: item.base, opened: item.opened ?? opened };
+  if (item.workspace && item.snapshot && restoreWorkspace(ctx, item)) return { workspace: rel, base: item.base, opened: item.opened ?? opened };
+  if (taskStrategy(ctx) === 'shared') {
+    // A working copy that was assigned but recorded nothing, and is gone, holds nothing to keep: the task moves to the
+    // project folder. A folder in its place that is not a working copy may hold someone's files, so it stops the task.
+    if (item.workspace && fs.existsSync(path.join(ctx.root, item.workspace))) fail('WORKSPACE_IN_USE', `${item.workspace} exists but is not a working copy any more. Move it away, then try again.`);
+    if (item.base && !item.workspace) return { workspace: '', base: item.base, opened: item.opened ?? opened, before: item.before ?? {} };
     const dirty = ctx.git.dirty().map((d) => d.file).filter(outsideState); const mine = dirty.filter((f) => matchesAny(f, item.files));
     if (mine.length) fail('DIRTY_FILES', `${item.id} needs files that have uncommitted changes: ${mine.slice(0, 5).join(', ')}. Commit or stash them, so that your changes and the task do not mix. Work continues by itself then.`, { files: mine });
     keepDrafts(ctx, item, dirty);
     return { workspace: '', base, opened, before: Object.fromEntries(dirty.slice(0, 2000).map((f) => [f, signature(ctx.root, f)])) };
   }
-  const rel = path.posix.join('.devpilot', 'worktrees', item.id);
-  const dir = path.join(ctx.root, rel);
-  if (item.workspace && item.base && fs.existsSync(path.join(dir, '.git'))) return { workspace: rel, base: item.base, opened: item.opened ?? opened };
-  if (item.workspace && item.snapshot && restoreWorkspace(ctx, item)) return { workspace: rel, base: item.base, opened: item.opened ?? opened };
   if (fs.existsSync(dir)) {
     const at = fs.existsSync(path.join(dir, '.git')) ? ctx.git.at(dir).head() : null;
     if (!at || changedFiles(ctx, { ...item, workspace: rel, base: at, snapshot: null }).length) fail('WORKSPACE_IN_USE', `${rel} already exists and holds work that is not recorded. Move it away, then try again.`);
     if (at === base) { linkShared(ctx, dir); return { workspace: rel, base, opened }; } // prepared a moment ago
     removeDir(ctx, dir);
   }
-  ctx.git.run(['worktree', 'prune']);
-  ctx.git.run(['worktree', 'add', '--detach', '--quiet', dir, base]);
-  linkShared(ctx, dir);
+  addWorktree(ctx, dir, base);
   return { workspace: rel, base, opened };
+}
+
+/** The only place a worktree is made: on a detached commit, and only while task worktrees are allowed. */
+function addWorktree(ctx, dir, base) {
+  if (!worktreesAllowed(ctx)) fail('ISOLATION_NEEDED', ISOLATION);
+  ctx.git.run(['worktree', 'prune']);
+  ctx.git.run(['worktree', 'add', '--detach', '--quiet', dir, base], { allow: ['add'] });
+  linkShared(ctx, dir);
 }
 
 /** A working copy that was deleted by hand is made again from the last snapshot. Returns false when nothing was missing. */
@@ -134,14 +149,46 @@ export function restoreWorkspace(ctx, item) {
   const dir = item.workspace && path.join(ctx.root, item.workspace); const snap = item.snapshot && ctx.state.snapshots[item.snapshot];
   if (!dir || fs.existsSync(path.join(dir, '.git')) || !snap || isVerified(item)) return false;
   if (fs.existsSync(dir) && fs.readdirSync(dir).length) fail('WORKSPACE_IN_USE', `${item.workspace} is damaged and still holds files. Move it away, then try again. The last recorded content is safe.`);
-  ctx.git.run(['worktree', 'prune']); ctx.git.run(['worktree', 'add', '--detach', '--quiet', dir, item.base]); ctx.git.at(dir).run(['read-tree', '-u', '--reset', snap.tree]);
-  linkShared(ctx, dir);
+  if (!worktreesAllowed(ctx)) fail('ISOLATION_NEEDED', `The working copy of ${item.id} is missing. Its last recorded content is safe in ${item.snapshot}. ${ISOLATION}`);
+  addWorktree(ctx, dir, item.base); ctx.git.at(dir).run(['read-tree', '-u', '--reset', snap.tree]);
   return true;
 }
 
 function removeDir(ctx, dir) {
   unlinkShared(ctx, dir);
   ctx.git.run(['worktree', 'remove', '--force', dir], { allow: ['--force'] });
+}
+
+// ---- check copies ------------------------------------------------------------------------------------------------------
+// The checks of a combined result run on exactly its committed content, away from uncommitted files. A check copy is a
+// small repository of its own in .devpilot/checks: it borrows the objects of the project's repository (an alternates
+// file), has a detached HEAD and no branch, and is not registered as a worktree. It is deleted after the checks.
+const checksRoot = (ctx) => path.join(ctx.root, '.devpilot', 'checks');
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+/** Make a check copy of a commit. Returns its folder. Copies left behind by a process that ended are removed first. */
+export function openCheckCopy(ctx, commit) {
+  const top = checksRoot(ctx); fs.mkdirSync(top, { recursive: true });
+  for (const name of fs.readdirSync(top)) { const pid = Number(name.split('-').at(-1)); if (pid && pid !== process.pid && !alive(pid)) closeCheckCopy(ctx, path.join(top, name)); }
+  const dir = path.join(top, `${commit.slice(0, 10)}-${process.pid}`);
+  if (fs.existsSync(dir)) closeCheckCopy(ctx, dir);
+  fs.mkdirSync(dir, { recursive: true });
+  const git = ctx.git.at(dir); git.run(['init', '--quiet']);
+  const objects = path.resolve(ctx.root, ctx.git.text(['rev-parse', '--git-common-dir']), 'objects');
+  fs.writeFileSync(path.join(dir, '.git', 'objects', 'info', 'alternates'), `${slash(objects)}\n`);
+  // Line endings are written the way the project's own checkout writes them.
+  for (const key of ['core.autocrlf', 'core.eol', 'core.symlinks']) { const v = ctx.git.try(['config', '--get', key]); if (v) git.run(['config', key, v]); }
+  git.run(['update-ref', '--no-deref', 'HEAD', commit]);
+  git.run(['read-tree', '-u', '--reset', commit]);
+  linkShared(ctx, dir);
+  return dir;
+}
+
+/** Delete a check copy. Shared links are removed first, so the folders they lead to stay untouched. */
+export function closeCheckCopy(ctx, dir) {
+  if (!fs.existsSync(dir)) return;
+  try { unlinkShared(ctx, dir); } catch { /* its files are gone already */ }
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 }
 
 /** Ignored files that Git would delete without a trace. Build output and caches listed in workspace.disposable are fine to lose. */

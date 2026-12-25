@@ -16,11 +16,11 @@ DevPilot is a Claude Code plugin that plans software work, runs agents in parall
 
 Click the DevPilot icon in the Activity Bar:
 
-- **Overview**: project, run state, verified tasks of the approved scope, active, ready, waiting and blocked tasks, workers in use, verified commits, release readiness, the coordinating session and what the work waits for.
+- **Overview**: project, run state, verified tasks of the approved scope, active, ready, waiting and blocked tasks, workers in use, verified commits, release readiness, the coordinating session and what the work waits for. In development: the checked-out **Branch** and the **Pull request target**, shown apart, and **Stage findings** (open review findings of the planning stages, or a review status that is not clean, such as an accepted risk).
 - **Needs You**: approvals and decisions waiting for you, and open blockers with their recommendation.
 - **Agents, Tasks and Tests**: running agents, every task and micro-task with its state, review cycles with open and fixed findings, and test figures.
 - **Approvals**: approvals waiting for your answer, with the ones that count only when you type the answer marked.
-- **Implementation Plan**: the planning stages, the tasks by workstream, and progress by phase.
+- **Implementation Plan**: the planning stages (with their review status when it is not clean), the tasks by workstream, and progress by phase.
 - **Testing**: checks run and reused, failing and pending checks, the latest result of each check with its failure class, a flaky mark or a pass on a retry, and CI failures.
 - **Dependency Graph and Impact**: the graph in numbers, the tasks to re-check after a design revision, possible conflicts, and **Show the Impact of an ID or File**.
 - **Security Findings**: open findings, findings waiting for a re-review and accepted ones, how many hold delivery, and the last run of each scan.

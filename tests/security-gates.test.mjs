@@ -147,7 +147,7 @@ test('the licence and secret IDs stay the same when the scan is repeated', (t) =
 test('delivery waits while a high finding is unresolved, and goes ahead once the user accepted it', async (t) => {
   let time = Date.parse('2026-06-01T10:00:00Z');
   const settings = { delivery: { provider: 'simulated', authorized: true, pollSeconds: 5, backoffSeconds: 1, routes: [{ id: 'main', target: 'main' }] }, capabilities: { enabled: false }, concurrency: { maxWorkers: 4, reviewers: 2, testRunners: 2 } };
-  const { ctx } = makeProject(t, { remote: true, files: LOCKFILE, settings, now: () => time });
+  const { ctx } = makeProject(t, { remote: true, branch: 'feature', files: LOCKFILE, settings, now: () => time });
   const people = simulatedPeople(ctx.config.delivery, { git: ctx.git, root: ctx.root }); createSimulated(ctx.config.delivery, { git: ctx.git, root: ctx.root });
   await scanDeps(ctx, AUDIT); const id = highId(ctx);
   start(ctx, [task('T1')]); await drive(ctx);

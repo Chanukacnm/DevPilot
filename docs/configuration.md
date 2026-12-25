@@ -13,12 +13,16 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `concurrency.testRunners` | 1 | Tasks tested at the same time |
 | `concurrency.externalWorkers` | 0 | Agents you run elsewhere. They reduce the number here |
 | `concurrency.resources` | | How many tasks may use a shared resource, for example `{"database": 1}` |
-| `workspace.strategy` * | `worktree` | `shared` uses the project folder instead of separate working copies |
+| `workspace.strategy` | `shared` | `shared`: tasks use the project folder, and file ownership keeps parallel tasks apart. `worktree`: each task gets its own working copy, only after your typed approval of task worktrees. See [branches and parallel work](branches-and-workers.md) |
+| `branch.protected` * | | Branches protected besides `main`, `master` and `develop`: names or patterns such as `release/*`. Committing or pushing on a protected branch needs your typed approval. Adding or removing an entry asks for the scope again |
+| `branch.allowWorktrees` | `false` | Set by DevPilot when your typed approval of task worktrees is recorded. `false` stops new task worktrees |
 | `workspace.link` | `node_modules` | Ignored folders that working copies share. The project's own packages inside them lead to the working copy, so tests use the task's code |
 | `review.cycles` * | 5 | Review cycles for each task |
 | `review.earlyExit` * | off | Stop after the first clean review |
 | `review.blocking` * | critical, high, medium | Findings that must be fixed |
 | `review.attemptsPerFinding` * | 3 | After that you are asked |
+| `review.securityFloor` * | medium (when not set) | Planning-stage reviews: a security finding counts as at least this severity and blocks until it is resolved or you accept it with a typed approval. See [review findings of the planning stages](commands.md#review-findings-of-the-planning-stages) |
+| `review.maxRoundsPerStage` * | 3 (when not set) | Planning-stage reviews: rounds a review may use since its last round that requested no changes, or your guidance, counted across replans. Then a person decides |
 | `review.expandOn` * | auth, security, permissions, crypto, migrations, schemas, contracts and shared code | A change in these files widens the next review and runs every check. Tests and documents do not count |
 | `tests.discover` * | found in the project | File-based tests: a pattern and a command with `{file}` |
 | `tests.units` * | found in the project | Other checks, such as lint and build |
@@ -73,6 +77,8 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 For Azure DevOps use `"provider": "azure-devops"` and `"azure": { "organization": "...", "project": "...", "repository": "..." }`.
 
 Credentials are never stored. GitHub uses `GITHUB_TOKEN`, `GH_TOKEN` or the `gh` program. For GitHub Enterprise Server, set `GH_HOST` to the server's name, then `GH_ENTERPRISE_TOKEN` or one of the others is used. Azure DevOps uses `AZURE_DEVOPS_EXT_PAT`, `SYSTEM_ACCESSTOKEN` or the `az` program. Test the access with `/devpilot:delivery check`.
+
+Pull requests come from the checked-out branch. DevPilot creates no branch for them, never pushes to a route's target and pushes a protected branch only after your typed approval; when the checked-out branch is the target, delivery waits for you to check out a branch of your own. See [branches and parallel work](branches-and-workers.md).
 
 There is at most one open pull request for each route, and it does not change while people review it. Later commits wait for the next one, which is created when the first is merged. With several routes, `"waitsFor": ["dev"]` makes one wait for another, for example development before test.
 

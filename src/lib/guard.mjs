@@ -288,6 +288,8 @@ export function startsSession(command, budget = { n: 0, t0: performance.now() },
  * and "-C". Patterns are not expanded: a command that may change something and names .devpilot itself, its working copy
  * folder or a pattern there, counts as reaching the state. So do the copy ID files in the Git folder.
  */
+/** Changes of folder followed in one command; see reachesState. */
+export const MAX_MOVES = 64;
 export function reachesState(command, cwd, root, depth = 0, agent = false) {
   // In bash a backslash escapes the next letter (st\ate is state); on Windows it separates folders. Both readings count.
   if (depth === 0 && /\\/.test(String(command)) && reachesState(String(command).replace(/\\(.)/g, '$1'), cwd, root, 1, agent)) return true;
@@ -302,7 +304,12 @@ export function reachesState(command, cwd, root, depth = 0, agent = false) {
   const firsts = []; let start = true; for (const w of words(quiet)) { if (w.sep) { start = true; continue; } if (start) { firsts.push(w.text.toLowerCase().replace(/\.exe$/, '')); start = false; } }
   // Options that make a looking command write or run something: find -fls, tree -o, rg --pre.
   const reads = !/>/.test(quiet) && firsts.every((f) => LOOKS.has(f) || MOVES.has(f)) && !/\s-(?:exec|execdir|delete|ok|okdir|fprint\w*|fls)\b|\s--pre(?:-glob)?\b/i.test(String(command)) && !(firsts.includes('tree') && /\s-o\b/.test(String(command)));
-  let here = path.resolve(cwd ?? root); let move = false; let into = false; let shell = null; let flag = null;
+  // Where the command stands is followed through at most MAX_MOVES changes of folder. Each one costs time in proportion to the
+  // path so far, so an endless chain of "cd" could keep the check busy past the hook's time limit. A command that may write
+  // and changes folder more often than that counts as reaching the state.
+  let here = path.resolve(cwd ?? root); let move = false; let into = false; let shell = null; let flag = null; let moves = 0;
+  const inside = (dir) => { const r = path.relative(home, low(dir)); return !r.startsWith('..') && !path.isAbsolute(r); };
+  let within = inside(here);
   for (const w of list) {
     if (w.sep) { move = false; shell = null; flag = null; continue; }
     if (flag !== null) { const inner = decoded(flag, w.text); flag = null; shell = null; if (depth < 3 && reachesState(inner, here, root, depth + 1, agent)) return true; continue; }
@@ -311,9 +318,9 @@ export function reachesState(command, cwd, root, depth = 0, agent = false) {
     let word = w.text.replace(/^--?[\w-]+[=:](?=.)/, '').replace(/^\w+=(?=.)/, '').replace(/^\d*>+/, ''); if (!word) continue;
     if (MOVES.has(word.toLowerCase()) || word === '-C') { move = true; into = word !== '-C'; continue; } // -C: the folder is worked in
     if (move && word.startsWith('-')) continue;
-    const inHome = path.relative(home, low(here)); const within = !inHome.startsWith('..') && !path.isAbsolute(inHome); // after "cd .devpilot" every word may be a path in it
+    // after "cd .devpilot" every word may be a path in it (`within` is worked out again only when the folder changes)
     if (!move && !within && !/[\\/]/.test(word) && !/^\.\.?$/.test(word) && !/\.devpilot|devpilot-|~\d/i.test(word)) continue;
-    word = native(word); const to = low(longName(path.resolve(here, word))); const target = move && into; if (move) { here = to; move = false; }
+    word = native(word); const to = low(longName(path.resolve(here, word))); const target = move && into; if (move) { if (++moves > MAX_MOVES) return !reads; here = to; within = inside(here); move = false; }
     // The copy ID: without it the saved state no longer counts as this copy's.
     const inGit = path.relative(git, to); if (!reads && !inGit.startsWith('..') && !path.isAbsolute(inGit) && /^devpilot|[*?[\]{]/i.test(path.basename(to))) return true;
     const rel = path.relative(home, to); if (rel.startsWith('..') || path.isAbsolute(rel)) continue;

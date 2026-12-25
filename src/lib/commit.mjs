@@ -1,14 +1,17 @@
-// Creates one local commit for each verified task, containing exactly the reviewed content and nothing else.
+// Creates one local commit for each verified task, containing exactly the reviewed content and nothing else. Each commit
+// is limited to the task's own files, on the branch that is checked out; on a protected branch only after the user's typed
+// approval (branch-policy.mjs).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DevPilotError, fail, nowIso, toPosix, uniq } from './util.mjs';
+import { DevPilotError, fail, matchesAny, nowIso, toPosix, uniq } from './util.mjs';
 import { withLock } from './store.mjs';
 import { move } from './lifecycle.mjs';
 import { secretsIn, verificationProblems } from './review.mjs';
 import { closeWorkspace, currentTree, dropDrafts, taskDir } from './workspace.mjs';
 import { scanText } from './identity.mjs';
 import { homeDir, isCapability } from './spaces.mjs';
+import { askBranchApproval, commitHold } from './branch-policy.mjs';
 
 export const gitLock = (ctx, fn, { timeoutMs = 120_000 } = {}) => withLock(path.join(ctx.store.stateDir, 'git.lock'), fn, { timeoutMs, staleMs: 600_000, what: 'Git work of DevPilot' });
 
@@ -46,11 +49,20 @@ export function commitTask(ctx, itemId, { timeoutMs } = {}) {
     const snap = state.snapshots[item.snapshot];
     let sha = findEarlier(ctx, item, snap);
     if (!sha) {
+      // What the task was allowed to change: its files, including the ones that joined it after a review of why. A task
+      // without a list ran alone, so it has no limit here; the review and the checks looked at all of its files.
+      const outside = item.files?.length ? snap.files.filter((x) => !matchesAny(x, item.files)) : [];
+      if (outside.length) fail('OUTSIDE_TASK', `${item.id} may not change ${outside.slice(0, 5).join(', ')}: ${outside.length === 1 ? 'it is' : 'they are'} outside the files of the task, so nothing was committed.`, { files: outside });
       const problems = verificationProblems(ctx, state, item);
       if (problems.length) fail('NOT_VERIFIED', `${item.id} cannot be committed:\n- ${problems.map((p) => p.text).join('\n- ')}`, problems);
       const branch = ctx.git.branch();
       if (!branch) fail('DETACHED', 'The project is not on a branch, so verified work cannot be committed.');
       if (!isCapability(item) && branch !== state.meta.branch?.name) fail('WRONG_BRANCH', `Work started on "${state.meta.branch?.name}", but the project is now on "${branch}". Switch back to continue.`);
+      const hold = snap.files.length && !isCapability(item) ? commitHold(ctx, state) : null;
+      if (hold) {
+        const a = ctx.store.transact((d, emit) => askBranchApproval(ctx, d, emit, 'commit', hold.branch));
+        fail('BRANCH_POLICY', `${item.id} is verified but not committed: "${hold.branch}" is ${hold.why === 'target' ? 'the target of pull requests' : 'a protected branch'}. ${a?.status === 'rejected' ? `Committing there was rejected in ${a.id}. Check out your own branch to continue, or ask again: devpilot branch allow-protected` : `Approve committing there by typing: approve ${a?.id ?? 'the request'}. Or check out your own branch: work continues there`}`);
+      }
       if (!snap.files.length) sha = ctx.git.head(); // the behaviour already existed and was verified as it is
       else {
         if (secretsIn(ctx, snap).length) fail('SECRETS', `${item.id} adds what looks like a secret.`);
@@ -140,6 +152,9 @@ function commitFromWorktree(ctx, item, snap, message) {
  * intention (`to`) was saved before, so this can be repeated after an interruption at any point.
  */
 export function rebaseOntoHead(ctx, item, to) {
+  // Only a task's own detached working copy is moved. In the shared project folder this would repoint the user's checked-out
+  // branch (BR-1), so it is refused: a shared task never gets here, because its commit is made with --only on the branch.
+  if (!item.workspace) fail('SHARED_TASK', `${item.id} works in the project folder, so it is not moved onto newer commits. Nothing was changed.`);
   const dir = taskDir(ctx, item); const wt = ctx.git.at(dir); const snap = ctx.state.snapshots[item.snapshot];
   const patch = path.join(ctx.root, '.devpilot', 'packets', `${item.id}-before-conflict.diff`);
   if (wt.head() !== to.head || currentTree(ctx, { ...item, base: to.head, snapshot: null }).tree !== to.tree) {
@@ -168,8 +183,17 @@ export function registerForeign(ctx, d, emit, list) {
 
 export function findUnexpectedCommits(ctx, d, emit) {
   const b = d.meta.branch; const head = ctx.git.head();
-  if (!b || !head || head === b.lastSeen) return [];
-  if (ctx.git.branch() !== b.name) return [];
+  if (!b || !head) return [];
+  const branch = ctx.git.branch();
+  if (branch !== b.name) {
+    // The user checked out another branch, often a new one at the same commit ("check out your own branch"). When it holds
+    // everything DevPilot committed, work simply continues there. This is checked before anything else, so a branch made at
+    // the same commit counts too.
+    if (!branch || (b.lastSeen && !ctx.git.isAncestor(b.lastSeen, head))) return [];
+    emit('branch.continued', { key: `continued:${branch}:${head}`, summary: `Work continues on "${branch}", which you checked out. It holds every commit made on "${b.name}"` });
+    b.name = branch;
+  }
+  if (head === b.lastSeen) return [];
   if (b.lastSeen && !ctx.git.isAncestor(b.lastSeen, head)) {
     if (emit('commit.history-changed', { key: `history:${head}`, summary: `The history of ${b.name} was changed outside DevPilot. Delivery is on hold` })) b.hold = { reason: 'The branch history was changed outside DevPilot', at: nowIso(ctx.now()), head };
     b.lastSeen = head;

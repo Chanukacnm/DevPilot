@@ -72,6 +72,15 @@ const scenarios = {
       const typed = flat(api.nodes('devpilot.approvals')).find((n) => n.id === `approvals/${real.approvals[0].id}`); assert.match(typed.description, /typed answer only/);
       await until(() => flat(api.nodes('devpilot.security')).some((n) => n.id === 'security/counts'), 'the security section', 20_000);
     });
+    await check('the overview shows the checked-out branch and the pull request target apart, as the status service reports them', async () => {
+      const real = await statusJson(cfg.project); const o = api.overview(); const nodes = api.nodes('devpilot.overview');
+      assert.equal(real.branch?.policy, 'continue-current'); assert.deepEqual(o.branch, real.branch);
+      const branch = nodes.find((n) => n.id === 'branch'); assert.ok(branch, 'a Branch node'); assert.equal(branch.label, `Branch: ${real.branch.active}`);
+      assert.match(branch.tooltip, /creates no branch/);
+      const target = nodes.find((n) => n.id === 'target'); assert.ok(target, 'a Pull request target node'); assert.match(target.label, /^Pull request target: /);
+      // Protected branches need typed approvals; the status service and the view agree on what the branch needs.
+      if (real.branch.guard) assert.match(branch.description, new RegExp(`commits ${real.branch.commits}`));
+    });
     await check('approving only copies text: the clipboard gets "approve <id>", no program runs and nothing is approved', async () => {
       const saved = await vscode.env.clipboard.readText();
       const calls = []; const original = conn.cli.bind(conn); conn.cli = (args, opts) => { calls.push(args); return original(args, opts); };
