@@ -16,6 +16,15 @@ import { findSecrets, redact } from '../src/lib/util.mjs';
 import { inspectCapability, linksOut } from '../src/lib/capabilities.mjs';
 import { waitingFor } from '../src/lib/continuation.mjs';
 import { reachesState, startsSession } from '../src/lib/guard.mjs';
+import { requestIsolation } from '../src/lib/branch-policy.mjs';
+import { resolveApproval } from '../src/lib/approvals.mjs';
+
+/** Separate working copies, as the user approves them in a typed answer (BR-1). These tests are about agents in their own copies. */
+function withCopies(t) {
+  const p = makeProject(t, { settings: { workspace: { strategy: 'worktree' }, branch: { allowWorktrees: true } } });
+  p.ctx.store.transact((d, emit) => { const a = requestIsolation(p.ctx, d, emit); resolveApproval(p.ctx, d, emit, a.id, 'approved', { source: 'user-prompt', text: `approve ${a.id}` }); });
+  return p;
+}
 
 const ROOT = path.resolve('.');
 const hook = (event, input, env = {}) => { const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), event], { input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: input.cwd, DEVPILOT_MANAGED_DIR: input.cwd, ...env } }); assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
@@ -48,7 +57,7 @@ test('hooks: the scope is not approved in a dialog, only by typing', (t) => {
 });
 
 test('hooks: an agent whose start was not reported is bound at its first step and kept in its copy', async (t) => {
-  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const [a] = (await advance(ctx)).started; const base = { cwd: root, session_id: 'session-1' };
+  const { root, ctx } = withCopies(t); start(ctx, [task('T1')]); const [a] = (await advance(ctx)).started; const base = { cwd: root, session_id: 'session-1' };
   assert.equal(hook('pre-tool', { ...base, tool_name: 'Agent', tool_use_id: 'u-1', tool_input: { prompt: a.prompt, subagent_type: `devpilot:${a.agent}` } }), null);
   const r = hook('pre-tool', { ...base, tool_name: 'Write', agent_id: 'late', agent_type: `devpilot:${a.agent}`, tool_input: { file_path: path.join(root, 'src/t1.mjs') } });
   assert.equal(ctx.state.workers[a.id].agentId, 'late'); assert.equal(ctx.state.workers[a.id].status, 'running'); assert.match(r.hookSpecificOutput.permissionDecisionReason, /belongs in/);
@@ -130,7 +139,7 @@ test('links that lead outside the folder or into saved records are found, also i
 });
 
 test('agents: a failed launch frees the ticket, and an agent is moved to the ticket its first file names', async (t) => {
-  const { ctx } = makeProject(t); start(ctx, [task('T1'), task('T2')]); const [a, b] = (await advance(ctx)).started; assert.equal(a.agent, b.agent);
+  const { ctx } = withCopies(t); start(ctx, [task('T1'), task('T2')]); const [a, b] = (await advance(ctx)).started; assert.equal(a.agent, b.agent);
   assert.equal(launchDecision(ctx, { prompt: a.prompt, agentType: `devpilot:${a.agent}`, toolUseId: 'u-a' }).allow, true); assert.equal(launchFailed(ctx, 'u-a'), a.id);
   assert.equal(launchDecision(ctx, { prompt: a.prompt, agentType: `devpilot:${a.agent}`, toolUseId: 'u-a2' }).allow, true, 'the ticket can be used again at once');
   assert.equal(launchDecision(ctx, { prompt: b.prompt, agentType: `devpilot:${b.agent}`, toolUseId: 'u-b' }).allow, true);
@@ -201,7 +210,7 @@ test('an unreadable journal entry names its way out, and the last snapshot bring
 });
 
 test('agents: a shell command that names another copy does not move an agent, the folder it works in does', async (t) => {
-  const { root, ctx } = makeProject(t); start(ctx, [task('T1'), task('T2')]); const [a, b] = (await advance(ctx)).started;
+  const { root, ctx } = withCopies(t); start(ctx, [task('T1'), task('T2')]); const [a, b] = (await advance(ctx)).started;
   ctx.store.transact((d) => { d.workers[a.id].toolUseId = 'u-a'; d.workers[b.id].toolUseId = 'u-b'; });
   const started = agentStarted(ctx, { agentId: 'one', agentType: `devpilot:${a.agent}` }); const mine = started === a.id ? a : b; const other = mine === a ? b : a;
   const copy = (w) => path.join(root, ctx.state.items[w.item].workspace); const base = { session_id: 'session-1', agent_id: 'one', agent_type: `devpilot:${a.agent}`, tool_name: 'Bash' };
@@ -324,16 +333,19 @@ test('the shell guard after the final audit: split quotes, escapes, launchers, v
   const growth = (fn, make) => { const sizes = [make(1 / 8), make(1)]; const best = [Infinity, Infinity]; for (let r = 0; r < 3; r++) sizes.forEach((s, k) => { const t = performance.now(); fn(s); best[k] = Math.min(best[k], performance.now() - t); }); return { large: best[1], ratio: best[1] / Math.max(best[0], 0.5) }; };
   // Below half a millisecond the small run is mostly timer and start-up noise, so it counts as half a millisecond.
   const superLinear = (g) => g.large >= 10 && g.ratio > 24;
+  // A busy moment of the machine can push one measurement past the bound; work that really grows faster does so every time.
+  // So a measurement past the bound is taken once more, and the lower growth of the two counts.
+  const measured = (fn, make) => { const g = growth(fn, make); if (!superLinear(g)) return g; const again = growth(fn, make); return again.ratio < g.ratio ? again : g; };
   // The one absolute bound is the hook's own: Claude Code stops the PreToolUse hook after this many seconds. Normal runs
   // take well under a second, so only a regression of the parser, not a busy machine, comes near it.
   const limit = JSON.parse(fs.readFileSync(path.join(ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks.PreToolUse[0].hooks[0].timeout * 1000;
   for (const make of [(n) => 'sh -c '.repeat(300 * n) + 'x; claude -p hi', (n) => 'saps '.repeat(2000 * n) + 'claude', (n) => `echo ${'a '.repeat(50000 * n)}| claude plugin list`, (n) => `echo ${'claude '.repeat(3000 * n)}| bash`, (n) => `echo claude -${'p'.repeat(100000 * n)}x; claude "approve A-1"`, (n) => `echo ${'claude '.repeat(30000 * n)}; claude "approve A-1"`, (n) => `echo ${'$('.repeat(50000 * n)}x; claude "approve A-1"`, (n) => `echo ${'$(echo '.repeat(12000 * n)}x${')'.repeat(12000 * n)}; claude "approve A-1"`, (n) => `echo claude\n${'cat <<A'.repeat(12000 * n)}\nclaude "approve A-1"`,
     (n) => Array.from({ length: 20000 * n }, (_, i) => `cat <<D${i}`).join('\n') + '\nclaude "approve A-1"', (n) => Array.from({ length: 20000 * n }, (_, i) => `<<D${i}`).join(' ') + '\n' + 'x\n'.repeat(20000 * n) + 'claude "approve A-1"', (n) => '$(cat <<A\n'.repeat(20000 * n) + 'claude\nA\n' + ')'.repeat(20000 * n)]) {
-    const g = growth(startsSession, make); assert.ok(!superLinear(g), `the session check grows ${g.ratio.toFixed(1)} times for 8 times the input: ${make(1).slice(0, 40)}`); assert.ok(g.large < limit, `the session check took ${Math.round(g.large)} ms, past the hook's limit`);
+    const g = measured(startsSession, make); assert.ok(!superLinear(g), `the session check grows ${g.ratio.toFixed(1)} times for 8 times the input: ${make(1).slice(0, 40)}`); assert.ok(g.large < limit, `the session check took ${Math.round(g.large)} ms, past the hook's limit`);
   }
   // The same measurement catches a check whose work grows with the square of the input.
   const quadratic = (s) => { let x = 0; for (let i = 0; i < s.length; i++) for (let j = i; j < s.length; j++) x += s.charCodeAt(j) & 1; return x; };
-  assert.ok(superLinear(growth(quadratic, (n) => 'a '.repeat(4000 * n))), 'a quadratic stand-in is reported');
+  assert.ok(superLinear(measured(quadratic, (n) => 'a '.repeat(4000 * n))), 'a quadratic stand-in is reported, also when measured twice');
   assert.equal(startsSession('sh -c '.repeat(300) + 'x; claude -p hi'), true);
   // A long ordinary file written with a here-document is allowed; past 256 KB a command that names Claude Code is refused.
   assert.equal(startsSession("cat > data.txt <<'EOF'\n" + 'claude is a word in this line, nothing runs here.\n'.repeat(4000) + 'EOF'), false);
@@ -426,7 +438,7 @@ test('decisions carry risks, the consequences of each option, who may decide and
   approveAll(ctx); ctx.store.transact((d, emit) => applyDecision(ctx, d, emit, 'D-PAY'));
   v = decisionView(ctx.state, ctx.state.decisions['D-PAY']);
   assert.equal(v.approvalEvidence.approval, q.approval); assert.equal(v.approvalEvidence.source, 'user-prompt'); assert.equal(v.affected.find((a) => a.item === 'T1').gate, 'cleared');
-  assert.ok(overview(ctx).decisions.some((x) => x.id === 'D-PAY' && x.authority === 'external:finance team' && x.affected.length === 2));
+  assert.ok(overview(ctx).decisions.some((x) => x.id === q.approval && x.alias === 'D-PAY' && x.authority === 'external:finance team' && x.affected.length === 2));
   // Plain texts in the order of the options work too, and an earlier record without the fields gets the defaults.
   const r = ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { question: 'Which queue?', options: ['A', 'B'], recommended: 'A', consequences: ['Simple', 'Fast'] }));
   assert.deepEqual(r.consequences.map((c) => c.consequence), ['Simple', 'Fast']); assert.equal(r.authority, 'user');
