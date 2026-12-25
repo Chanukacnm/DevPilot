@@ -18,6 +18,7 @@ import { VISUAL_CATEGORY, comparePng, encodePng, percent, visualSettings, visual
 import { pruneVisualRuns } from './retention.mjs';
 import { relatedTests } from './graph.mjs';
 import { classifyFailure, flakyEvidence, mayRetry, recordFlaky, retrySettings, runOutcome } from './test-reliability.mjs';
+import { ownEnv } from './git.mjs';
 
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
 
@@ -201,7 +202,8 @@ export async function execute(unit, dir, extra = {}, { limitMs = unit.timeoutSec
   const cmd = resolveCommand(unit.command);
   const cwd = insideRoot(dir, unit.cwd || '.').abs;
   const port = await freePort();
-  const env = { ...process.env, TMP: tmp, TEMP: tmp, TMPDIR: tmp, DEVPILOT_TEST_PORT: String(port), CI: process.env.CI ?? '1', NO_COLOR: '1', FORCE_COLOR: '0' };
+  // An inherited GIT_DIR (set by a Git hook, for example) would make a check that uses Git act on another repository.
+  const env = { ...ownEnv(), TMP: tmp, TEMP: tmp, TMPDIR: tmp, DEVPILOT_TEST_PORT: String(port), CI: process.env.CI ?? '1', NO_COLOR: '1', FORCE_COLOR: '0' };
   delete env.NODE_TEST_CONTEXT; // set by an outer "node --test"; it would make an inner run report nothing
   for (const k of Object.keys(env)) if (k.startsWith('DEVPILOT_VISUAL_')) delete env[k]; // only what this run sets
   Object.assign(env, extra);

@@ -7,8 +7,11 @@ import { deliverOnce, retryRoute } from '../src/lib/delivery.mjs';
 import { findUnexpectedCommits } from '../src/lib/commit.mjs';
 
 const settings = (delivery = {}, more = {}) => ({ delivery: { provider: 'simulated', authorized: true, pollSeconds: 5, backoffSeconds: 1, routes: [{ id: 'main', target: 'main' }], ...delivery }, capabilities: { enabled: false }, concurrency: { maxWorkers: 4, reviewers: 2, testRunners: 2 }, ...more });
+// Pull requests come from the checked-out branch, and a route's target cannot be one (BR-1). As a developer does, the
+// project works on a branch of its own: "feature", made before DevPilot starts.
 function setup(t, opts = {}) {
   let time = Date.now(); const p = makeProject(t, { remote: true, settings: settings(opts.delivery, opts.more), now: () => time, ...opts.project }); const c = { git: p.ctx.git, root: p.root };
+  git(p.root, 'checkout', '-q', '-b', 'feature'); // DevPilot notices the checked-out branch by itself
   return { ...p, people: simulatedPeople(p.ctx.config.delivery, c), host: createSimulated(p.ctx.config.delivery, c), later: (s = 3600) => { time += s * 1000; } };
 }
 const prs = (ctx) => Object.values(ctx.state.prs);
@@ -21,12 +24,12 @@ for (const how of ['merge', 'squash', 'rebase']) {
     assert.equal(people.list().length, 1); const first = prs(ctx)[0]; const items = [...first.items]; assert.equal(first.state, 'open'); assert.ok(items.includes('T1'));
     for (const id of ['T1', 'T2', 'T3']) assert.equal(ctx.state.items[id].verification, 'verified', `${id} was finished while the pull request was open`);
     const waiting = ['T1', 'T2', 'T3'].filter((x) => !items.includes(x)); assert.ok(waiting.length, 'later work waits in the queue'); for (const w of waiting) assert.equal(ctx.state.items[w].delivery, 'committed');
-    const frozen = git(root, 'ls-remote', 'origin', first.branch).split('\t')[0]; assert.equal(frozen, first.head);
+    const frozen = git(root, 'ls-remote', 'origin', first.branch).split('\t')[0]; assert.equal(frozen, first.head); assert.equal(first.branch, 'feature');
     people.review('1', 'approved'); later(); await drive(ctx); assert.equal(prs(ctx)[0].state, 'open', 'approved is not merged'); assert.equal(prs(ctx)[0].review, 'approved'); assert.equal(prs(ctx).length, 1);
     people.merge('1', how); later(); await drive(ctx);
     assert.equal(prs(ctx)[0].state, 'merged'); for (const i of items) assert.equal(ctx.state.items[i].delivery, 'merged');
     assert.equal(prs(ctx).length, 2, JSON.stringify(Object.values(ctx.state.blockers))); assert.deepEqual([...prs(ctx)[1].items].sort(), waiting.sort()); assert.equal(people.list().length, 2);
-    assert.equal(git(root, 'ls-remote', 'origin', first.branch).split('\t')[0], frozen, 'the first branch never changed');
+    assert.equal(prs(ctx)[1].branch, 'feature'); assert.equal(git(root, 'merge-base', frozen, prs(ctx)[1].head), frozen, 'the branch only grew: nothing was rewritten or force-pushed');
     people.merge('2', how); later(); await drive(ctx); for (const i of ['T1', 'T2', 'T3']) { assert.equal(ctx.state.items[i].delivery, 'merged'); assert.ok(onMain(root).includes(`src/${i.toLowerCase()}.mjs`)); }
   });
 }
@@ -70,10 +73,11 @@ test('repeated failures stop with a clear blocker after a limited number of atte
   retryRoute(ctx, 'main'); await drive(ctx); assert.equal(prs(ctx)[0].state, 'open');
 });
 
+// The branch is pushed as it is, so a commit of someone else before the verified ones holds delivery until the user decides.
 test('a commit made by someone else is kept out until the user includes it', async (t) => {
   const { root, ctx, people, later } = setup(t); start(ctx, [task('T1')]); write(root, 'extra.txt', 'by hand\n'); git(root, 'add', 'extra.txt'); git(root, 'commit', '-q', '-m', 'By hand'); await drive(ctx);
-  assert.equal(git(root, 'ls-tree', '-r', '--name-only', prs(ctx)[0].head).includes('extra.txt'), false); const ask = Object.values(ctx.state.approvals).find((a) => a.kind === 'commit'); assert.equal(ask.status, 'pending');
-  approveAll(ctx); people.merge('1'); later(); await drive(ctx); assert.equal(git(root, 'ls-tree', '-r', '--name-only', prs(ctx)[1].head).includes('extra.txt'), true); assert.match(people.list()[1].body, /Not reviewed by DevPilot/);
+  assert.equal(prs(ctx).length, 0, 'nothing is pushed while it is not cleared'); assert.equal(git(root, 'ls-remote', 'origin', 'feature'), ''); const ask = Object.values(ctx.state.approvals).find((a) => a.kind === 'commit'); assert.equal(ask.status, 'pending');
+  approveAll(ctx); later(); await drive(ctx); assert.equal(git(root, 'ls-tree', '-r', '--name-only', prs(ctx)[0].head).includes('extra.txt'), true); assert.match(people.list()[0].body, /Not reviewed by DevPilot/); assert.ok(prs(ctx)[0].items.includes('T1'));
 });
 
 test('changed branch history holds delivery and changes nothing', async (t) => {
@@ -82,18 +86,20 @@ test('changed branch history holds delivery and changes nothing', async (t) => {
 });
 
 test('a failing combined check keeps the change on this machine', async (t) => {
-  const { root, ctx, people } = setup(t); git(root, 'checkout', '-q', '-b', 'other'); write(root, 'tests/count.test.mjs', "import test from 'node:test';\nimport fs from 'node:fs';\nimport assert from 'node:assert/strict';\ntest('few files', () => assert.ok(fs.readdirSync(new URL('../src/', import.meta.url)).length < 2));\n"); git(root, 'add', '.'); git(root, 'commit', '-q', '-m', 'limit'); git(root, 'push', '-q', 'origin', 'other:main'); git(root, 'checkout', '-q', 'main');
+  const { root, ctx, people } = setup(t); git(root, 'checkout', '-q', '-b', 'other'); write(root, 'tests/count.test.mjs', "import test from 'node:test';\nimport fs from 'node:fs';\nimport assert from 'node:assert/strict';\ntest('few files', () => assert.ok(fs.readdirSync(new URL('../src/', import.meta.url)).length < 2));\n"); git(root, 'add', '.'); git(root, 'commit', '-q', '-m', 'limit'); git(root, 'push', '-q', 'origin', 'other:main'); git(root, 'checkout', '-q', 'feature');
   start(ctx, [task('T1')]); await drive(ctx); assert.equal(ctx.state.items.T1.verification, 'verified'); assert.equal(people.list().length, 0); assert.ok(Object.values(ctx.state.blockers).some((b) => /combined change for main fails/.test(b.title)));
 });
 
-test('a commit that conflicts with the target waits, and the rest is delivered', async (t) => {
-  const { root, ctx } = setup(t); const base = git(root, 'rev-parse', 'HEAD'); git(root, 'checkout', '-q', '-b', 'other'); write(root, 'src/t1.mjs', 'export const other = true;\n'); git(root, 'add', '.'); git(root, 'commit', '-q', '-m', 'same file'); git(root, 'push', '-q', 'origin', 'other:main'); git(root, 'checkout', '-q', 'main'); assert.equal(git(root, 'rev-parse', 'HEAD'), base);
-  start(ctx, [task('T1'), task('T2'), task('T3', { dependsOn: ['T1'] })]); await drive(ctx); const items = prs(ctx).flatMap((p) => p.items); assert.deepEqual(items, ['T2']); assert.equal(ctx.state.items.T3.verification, 'verified'); assert.ok(Object.values(ctx.state.blockers).some((b) => b.item === 'T1' && /conflicts with the target/.test(b.title)));
+// The checked-out branch is pushed as it is, so a conflict is the user's to resolve on it: nothing is rebuilt or left out.
+test('a branch that conflicts with the target is not pushed, and a blocker names the files', async (t) => {
+  const { root, ctx } = setup(t); const base = git(root, 'rev-parse', 'HEAD'); git(root, 'checkout', '-q', '-b', 'other'); write(root, 'src/t1.mjs', 'export const other = true;\n'); git(root, 'add', '.'); git(root, 'commit', '-q', '-m', 'same file'); git(root, 'push', '-q', 'origin', 'other:main'); git(root, 'checkout', '-q', 'feature'); assert.equal(git(root, 'rev-parse', 'HEAD'), base);
+  start(ctx, [task('T1'), task('T2'), task('T3', { dependsOn: ['T1'] })]); await drive(ctx); assert.equal(prs(ctx).length, 0); assert.equal(git(root, 'ls-remote', 'origin', 'feature'), '', 'nothing was pushed'); assert.equal(ctx.state.items.T3.verification, 'verified');
+  assert.ok(Object.values(ctx.state.blockers).some((b) => b.status === 'open' && /conflicts with main in src\/t1\.mjs/.test(b.title)), JSON.stringify(Object.values(ctx.state.blockers).map((b) => b.title)));
 });
 
 test('a route without extra branches pushes the working branch only while nothing is open', async (t) => {
   const { root, ctx, people, later } = setup(t, { delivery: { routes: [{ id: 'dev', source: 'work', target: 'main', strategy: 'frozen-source' }] }, project: {} });
-  git(root, 'checkout', '-q', '-b', 'work'); ctx.store.transact((d) => { d.meta.branch.name = 'work'; }); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await drive(ctx);
+  git(root, 'checkout', '-q', '-b', 'work'); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await drive(ctx);
   const pr = prs(ctx)[0]; assert.equal(pr.branch, 'work'); assert.deepEqual(pr.items, ['T1']); assert.equal(git(root, 'ls-remote', 'origin', 'work').split('\t')[0], pr.head, 'T2 was not pushed'); assert.equal(ctx.state.items.T2.delivery, 'committed');
   people.merge('1'); later(); await drive(ctx); assert.deepEqual(prs(ctx)[1].items, ['T2']);
 });
@@ -117,7 +123,7 @@ test('an open pull request is extended only after the user approves exactly that
 test('closed and left-out work holds back what depends on it, also on a route without extra branches', async (t) => {
   const a = setup(t, { delivery: { maxCommitsPerPr: 1 } }); start(a.ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await drive(a.ctx); a.people.close('1'); a.later(); await drive(a.ctx); a.later(); await drive(a.ctx);
   assert.deepEqual(prs(a.ctx).map((p) => [p.items, p.state]), [[['T1'], 'closed']], 'T2 needs T1, which came back');
-  const b = setup(t, { delivery: { routes: [{ id: 'dev', source: 'work', target: 'main', strategy: 'frozen-source' }] } }); git(b.root, 'checkout', '-q', '-b', 'work'); b.ctx.store.transact((d) => { d.meta.branch.name = 'work'; }); start(b.ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await drive(b.ctx);
+  const b = setup(t, { delivery: { routes: [{ id: 'dev', source: 'work', target: 'main', strategy: 'frozen-source' }] } }); git(b.root, 'checkout', '-q', '-b', 'work'); start(b.ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await drive(b.ctx);
   b.people.close('1'); b.later(); await drive(b.ctx); b.later(); await drive(b.ctx); assert.equal(prs(b.ctx).length, 1, 'the closed commits are not sent again without a request');
 });
 

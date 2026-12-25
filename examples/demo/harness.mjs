@@ -12,8 +12,10 @@ import { agentStarted, completeWorker, launchDecision } from '../../src/lib/work
 import { resolveApproval } from '../../src/lib/approvals.mjs';
 import { findingsOf } from '../../src/lib/review.mjs';
 import { taskDir } from '../../src/lib/workspace.mjs';
+import { ownEnv } from '../../src/lib/git.mjs';
 
-export const git = (dir, ...args) => { const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true }); if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`); return r.stdout.trim(); };
+// Without inherited Git variables: run from a Git hook, GIT_DIR would point every command at the developer's own repository.
+export const git = (dir, ...args) => { const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8', windowsHide: true, env: ownEnv() }); if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`); return r.stdout.trim(); };
 export const write = (dir, file, text) => { const p = path.join(dir, file); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); };
 export const read = (dir, file) => fs.readFileSync(path.join(dir, file), 'utf8');
 
@@ -24,13 +26,15 @@ export function tempDir(t, name = 'devpilot-test-') {
 }
 
 /** A small existing project with one commit and, if wanted, a local bare repository as its remote. */
-export function makeProject(t, { files = {}, settings = {}, remote = false, session = 'session-1', now, init = {} } = {}) {
+export function makeProject(t, { files = {}, settings = {}, remote = false, branch = null, session = 'session-1', now, init = {} } = {}) {
   const root = tempDir(t); git(root, 'init', '-q', '-b', 'main'); git(root, 'config', 'user.name', 'Sample Developer'); git(root, 'config', 'user.email', 'dev@example.invalid'); git(root, 'config', 'core.autocrlf', 'false');
   write(root, 'package.json', '{"name":"sample","type":"module","private":true}\n'); write(root, 'src/base.mjs', 'export const base = 1;\n'); write(root, 'tests/base.test.mjs', "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { base } from '../src/base.mjs';\ntest('base', () => assert.equal(base, 1));\n");
   for (const [f, text] of Object.entries(files)) write(root, f, text);
   git(root, 'add', '.'); git(root, 'commit', '-q', '-m', 'Existing project');
   let origin = null;
   if (remote) { origin = tempDir(t, 'devpilot-origin-'); git(origin, 'init', '-q', '--bare', '-b', 'main'); git(root, 'remote', 'add', 'origin', origin); git(root, 'push', '-q', 'origin', 'main'); }
+  // A developer's own branch, checked out before DevPilot starts: pull requests need a source branch other than their target.
+  if (branch) git(root, 'checkout', '-q', '-b', branch);
   initProject(root, { name: 'Sample', settings: { concurrency: { maxWorkers: 4, reviewers: 2, testRunners: 2 }, capabilities: { enabled: false }, ...settings }, ...init });
   const ctx = createContext(root, { session, ...(now ? { now } : {}) });
   return { root, origin, ctx };

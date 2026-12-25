@@ -5,6 +5,7 @@ import { policyFingerprint, withDesignPolicy } from './config.mjs';
 import { ancestors, leaves } from './plan.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
 import { addSignature, localIdentity, progressOf, requirementText, roleGate, signatureOf, waitingText, whoText } from './roles.mjs';
+import { protectedBranches, scopeBranch, targetsOf, taskStrategy } from './branch-policy.mjs';
 
 const ID = 'A-\\d{1,6}';
 
@@ -12,7 +13,7 @@ const ID = 'A-\\d{1,6}';
  * What only the user's own typed "approve A-n" answers, never a choice in a dialog. An agent puts a dialog together, so it
  * cannot show which plan, design, deployment, weaker policy or accepted risk is meant. The hook and the policy use this too.
  */
-export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance', migration: 'a destructive migration, a change to migration history or a migration run outside development', 'breaking-api-change': 'a breaking API change', extension: 'an extension' });
+export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance', migration: 'a destructive migration, a change to migration history or a migration run outside development', 'breaking-api-change': 'a breaking API change', extension: 'an extension', 'accept-stage-findings': 'an acceptance of planning-stage review findings', isolation: 'task worktrees for parallel agents', 'protected-branch': 'a commit or push on a protected branch' });
 export const typedOnly = (kind) => Object.hasOwn(TYPED_ONLY, kind);
 
 export function requestApproval(ctx, d, emit, { kind, title, details = [], binding, items = null, decision = null, item = null, authors = null }) {
@@ -45,14 +46,20 @@ export function requestScopeApproval(ctx, d, emit) {
     ...(c.deferred.length ? [`Left for later: ${c.deferred.join(', ')}`] : []),
     ...(Object.keys(documents).length ? [`Documents: ${Object.keys(documents).join(', ')}`] : []),
     `Mode: ${c.mode}${c.mode === 'strict' ? ' (each task also needs its own approval)' : ''}`,
-    `Workers: at most ${c.concurrency.maxWorkers} at once, in ${c.workspace.strategy === 'worktree' ? 'separate working copies' : 'the project folder'}`,
+    `Workers: at most ${c.concurrency.maxWorkers} at once, in ${taskStrategy(ctx, d) === 'worktree' ? 'separate working copies' : 'the project folder; tasks whose files overlap run one after the other'}`,
     `Reviews: ${c.review.cycles} independent cycles${c.review.earlyExit ? '. Asks to stop after the first clean review' : ''}`,
     `Testing: affected checks for each task, ${c.tests.deliveryScope === 'all' ? 'every check' : 'affected checks'} before delivery`,
     `Commits: ${c.commits.auto ? 'created automatically after verification' : 'not created automatically'}`,
+    `Protected branches (commits and pushes there need their own typed approval): ${protectedBranches(c).filter((b) => !targetsOf(c).includes(b)).join(', ') || 'none besides the targets'}${targetsOf(c).length ? `. Pull request targets (commits there need their own typed approval, and DevPilot never pushes them): ${targetsOf(c).join(', ')}` : ''}`,
+    ...(c.team?.enabled ? [`Team coordination: DevPilot creates and updates the branch "${c.team.branch}" on ${c.team.remote}. It holds task claims and worker counts${c.team.share?.length ? `, and also ${c.team.share.map((k) => ({ blockers: 'your open blockers', approvals: 'your approvals with who gave them', delivery: 'your pull request records' })[k] ?? k).join(', ')} (titles and links, redacted)` : ''}, no project files`] : []),
     `Own skills and agents: ${c.capabilities.enabled ? `created, reviewed and tested automatically for repeated work, at most ${c.capabilities.maxActive}. They stay in this project` : 'off'}`,
     `Pull requests: ${c.delivery.authorized && c.delivery.provider !== 'none' ? `created automatically (${c.delivery.provider}) for ${c.delivery.routes.map((r) => `${r.source || 'the working branch'} → ${r.target}`).join(', ')}. People approve and merge them` : 'off. Verified commits stay local'}`,
   ];
-  return requestApproval(ctx, d, emit, { kind: 'scope', title: 'Approve the project scope and execution policies', details, binding, items: { scope: items, policy, documents } });
+  const scope = requestApproval(ctx, d, emit, { kind: 'scope', title: 'Approve the project scope and execution policies', details, binding, items: { scope: items, policy, documents } });
+  // BR-1: commits on a protected branch need their own approval, asked right after the scope, which names it in a warning.
+  const guarded = scopeBranch(ctx, d, emit); const warning = (x) => /^Warning: .*Approving the scope does not allow commits on it/.test(x);
+  if (scope.status === 'pending') scope.details = [...scope.details.filter((x) => !warning(x)), ...(guarded ? [guarded.text] : [])];
+  return scope;
 }
 
 export function resolveApproval(ctx, d, emit, id, answer, { source, session = null, text = '', note = '', env = process.env }) {

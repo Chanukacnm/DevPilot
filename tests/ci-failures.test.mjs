@@ -13,7 +13,7 @@ import { createProvider } from '../src/providers/index.mjs';
 
 const settings = { delivery: { provider: 'simulated', authorized: true, pollSeconds: 5, backoffSeconds: 1, routes: [{ id: 'main', target: 'main' }] }, ci: { infraRechecks: 3, recheckMinutes: 10 } };
 function setup(t) {
-  let time = Date.now(); const p = makeProject(t, { remote: true, settings, now: () => time }); const c = { git: p.ctx.git, root: p.root };
+  let time = Date.now(); const p = makeProject(t, { remote: true, branch: 'feature', settings, now: () => time }); const c = { git: p.ctx.git, root: p.root };
   return { ...p, clock: () => time, people: simulatedPeople(p.ctx.config.delivery, c), host: createSimulated(p.ctx.config.delivery, c), later: (s = 3600) => { time += s * 1000; } };
 }
 const head = async (host) => (await host.getPullRequest('1')).headSha;

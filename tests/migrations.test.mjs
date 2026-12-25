@@ -156,7 +156,7 @@ test('the delivery gate reads the delivered commits and holds them with one bloc
 test('delivery waits for a destructive migration and goes ahead once the user typed the approval', async (t) => {
   let time = Date.parse('2026-06-01T10:00:00Z');
   const settings = { delivery: { provider: 'simulated', authorized: true, pollSeconds: 5, backoffSeconds: 1, routes: [{ id: 'main', target: 'main' }] }, capabilities: { enabled: false }, concurrency: { maxWorkers: 4, reviewers: 2, testRunners: 2 } };
-  const { ctx } = makeProject(t, { remote: true, settings, now: () => time });
+  const { ctx } = makeProject(t, { remote: true, branch: 'feature', settings, now: () => time });
   const people = simulatedPeople(ctx.config.delivery, { git: ctx.git, root: ctx.root }); createSimulated(ctx.config.delivery, { git: ctx.git, root: ctx.root });
   start(ctx, [task('T1', { files: ['src/t1.mjs', 'tests/t1.test.mjs', 'db/migrations/002_drop.sql'] })]);
   await drive(ctx, { builder: (a) => { write(a.dir, 'db/migrations/002_drop.sql', DROP); return defaults.builder(a); } });

@@ -218,7 +218,7 @@ test('a recorded contract version that was changed afterwards holds delivery: br
 test('delivery waits for the typed approval of a breaking API change, then goes ahead', async (t) => {
   let time = Date.parse('2026-06-01T10:00:00Z');
   const settings = { delivery: { provider: 'simulated', authorized: true, pollSeconds: 5, backoffSeconds: 1, routes: [{ id: 'main', target: 'main' }] }, capabilities: { enabled: false }, concurrency: { maxWorkers: 4, reviewers: 2, testRunners: 2 } };
-  const { root, ctx } = makeProject(t, { remote: true, settings, now: () => time });
+  const { root, ctx } = makeProject(t, { remote: true, branch: 'feature', settings, now: () => time });
   const people = simulatedPeople(ctx.config.delivery, { git: ctx.git, root: ctx.root }); createSimulated(ctx.config.delivery, { git: ctx.git, root: ctx.root });
   approveVersion(root, V1); approveVersion(root, { ...v2(), info: { version: '2' } });
   start(ctx, [task('T1')]); await drive(ctx);

@@ -2,9 +2,12 @@
 //
 // A ticket is reserved before an agent starts and is the only thing that lets it start. Claude Code's own events then
 // tell the engine that the agent started and finished. Nothing is assumed from an agent's silence.
+//
+// Tasks share the project folder unless the user approved task worktrees (branch-policy.mjs). There a task's file list is
+// its lock: tasks whose files overlap run one after the other, and a task whose files are not known exactly runs alone.
 import fs from 'node:fs';
 import path from 'node:path';
-import { clip, fail, nowIso, toPosix, uniq } from './util.mjs';
+import { clip, fail, matchesAny, nowIso, toPosix, uniq } from './util.mjs';
 import { loadSchema, validate } from './schema.mjs';
 import { PRIORITY, criticalPath, effectiveDeps, filesConflict, leaves } from './plan.mjs';
 import { isVerified, move, readiness, satisfiesDependents } from './lifecycle.mjs';
@@ -25,6 +28,7 @@ import { refsOf } from './artifacts.mjs';
 import { designOverlap, overlapIndex } from './graph.mjs';
 import { visualProblems } from './testing.mjs';
 import { contractProblems } from './contract.mjs';
+import { noticeNewDefault, taskStrategy } from './branch-policy.mjs';
 
 const RESERVED_MINUTES = 10;
 export const ACTIVE = new Set(['reserved', 'running']);
@@ -51,6 +55,20 @@ export function capacity(ctx, d) {
 export const owners = (d) => leaves(d.items).filter((i) => i.delivery === 'none' && (isVerified(i) || ['assigned', 'in_progress', 'implemented'].includes(i.impl) || (['interrupted', 'failed'].includes(i.impl) && i.base) || i.verification !== 'none'));
 export function ownershipConflict(d, item) {
   return owners(d).find((o) => o.id !== item.id && isCapability(o) === isCapability(item) && filesConflict(o.files, item.files)) ?? null;
+}
+/** The file locks of the shared folder: who holds which files, as the screens and docs/branches-and-workers.md describe. */
+export const fileLocks = (d) => owners(d).filter((o) => !isCapability(o) && !o.workspace).map((o) => ({ task: o.id, files: o.files ?? [] }));
+
+/**
+ * A task whose files are not known exactly: no list, or a pattern whose first folder is itself a pattern ("**", "*.js").
+ * In the shared folder it could touch any file, so it runs alone, and nothing else starts while it runs.
+ */
+export const uncertainFiles = (item) => !item.files?.length || item.files.some((p) => /[*?[{]/.test(String(p).split('/')[0]));
+function aloneObstacle(ctx, d, item) {
+  if (isCapability(item) || item.workspace || taskStrategy(ctx, d) !== 'shared') return null;
+  const here = activeWorkers(d).filter((w) => ['builder', 'fixer'].includes(w.role) && w.item !== item.id).map((w) => d.items[w.item]).filter((o) => o && !isCapability(o) && !o.workspace);
+  const wide = here.find(uncertainFiles); if (wide) return `${wide.id} runs alone in the project folder, because its files are not known exactly`;
+  return here.length && uncertainFiles(item) ? `its files are not known exactly, so it runs alone in the project folder after ${uniq(here.map((o) => o.id)).join(', ')}` : null;
 }
 function resourceConflict(ctx, d, item) {
   const holders = owners(d);
@@ -150,7 +168,7 @@ function otherObstacle(ctx, d, item) {
   if (limit !== undefined && activeWorkers(d).filter((w) => w.role === 'builder' && w.workstream === item.workstream).length >= limit) return `workstream ${item.workstream} is at its limit`;
   if (isCapability(item) && activeWorkers(d).filter((w) => isCapability(d.items[w.item])).length >= ctx.config.capabilities.maxInProgress) return 'enough capability work is running';
   const res = resourceConflict(ctx, d, item);
-  return res ? `${res} is in use` : null;
+  return res ? `${res} is in use` : aloneObstacle(ctx, d, item);
 }
 
 /** Choose what starts. `open` prepares the place for a new task and `begin` hands out the ticket. */
@@ -162,6 +180,7 @@ function fill(ctx, d, { open, begin, skip = () => {} }) {
   for (const { item, role } of candidates(ctx, d)) {
     if (free <= 0) { skip(item, 'all workers are busy'); continue; }
     if (role === 'reviewer' && reviewers >= ctx.config.concurrency.reviewers) { skip(item, 'all reviewers are busy'); continue; }
+    if (role === 'fixer') { const why = aloneObstacle(ctx, d, item); if (why) { skip(item, why); continue; } }
     if (role === 'builder') {
       const o = obstacleOf(ctx, d, item, index); const why = o?.why ?? open(item); if (why) { skip(item, why, o?.conflict ?? null); continue; }
       move(item, 'impl', 'assigned', '', ctx.now());
@@ -189,7 +208,7 @@ export function dispatch(ctx) {
   // against its evidence grows with the project.
   const prepared = n ? prepareSources(ctx, draft) : null;
   return ctx.store.transact((d, emit) => {
-    ctx.assertCoordinator(d); useSources(d, prepared);
+    ctx.assertCoordinator(d); useSources(d, prepared); noticeNewDefault(ctx, d, emit);
     const started = []; const skipped = []; const waiting = new Set();
     fill(ctx, d, {
       // A task that waits for another one's files or design elements says so once, and keeps the reason until it starts.
@@ -487,6 +506,11 @@ function recordWork(ctx, d, emit, item, w, result) {
  * another task holds them, because both changes would mix. Separate working copies are merged later, with conflicts shown.
  */
 function acceptOutside(ctx, d, emit, item, snap) {
+  // In the shared folder a file another task owns is never taken into this task's snapshot (workspace.mjs). When the agent
+  // named it, it edited that task's file: a finding asks it to undo exactly its own edits there.
+  const theirs = item.workspace ? [] : (item.reported ?? []).filter((f) => !matchesAny(f, item.files) && !snap.outside.includes(f) && owners(d).some((o) => o.id !== item.id && isCapability(o) === isCapability(item) && filesConflict(o.files, [f])));
+  const open = new Set(findingsOf(d, item).filter((x) => ['OPEN', 'REOPENED'].includes(x.status)).map((x) => x.key));
+  for (const f of theirs) if (!open.has(`theirs:${f}`)) addFinding(ctx, d, emit, item, { key: `theirs:${f}`, severity: 'high', source: 'engine', category: 'scope', file: f, title: `Changed files that belong to another task: ${f}`, expected: 'Only files owned by this task change', actual: `${f} belongs to ${owners(d).find((o) => o.id !== item.id && filesConflict(o.files, [f]))?.id ?? 'another task'}, which is working in the same folder`, correction: `Undo only your own edits in ${f}, never by restoring it from Git, and do not name it in your result. If this task needs a change there, say so in your summary`, evidence: `Snapshot ${snap.id}` });
   if (!snap.outside.length) return;
   const clash = snap.outside.filter((f) => owners(d).some((o) => o.id !== item.id && isCapability(o) === isCapability(item) && filesConflict(o.files, [f])));
   if (clash.length && !item.workspace) {

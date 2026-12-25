@@ -9,6 +9,7 @@ import path from 'node:path';
 import { clip, sha256, shortId, toPosix } from './util.mjs';
 import { findTool } from './supply.mjs';
 import { redactLine } from './codescan.mjs';
+import { ownEnv } from './git.mjs';
 
 export const TOOL_NAMES = ['semgrep', 'trivy', 'checkov', 'gitleaks'];
 const SEMGREP_CONFIG = ['.semgrep.yml', '.semgrep.yaml', 'semgrep.yml', 'semgrep.yaml', '.semgrep'];
@@ -36,7 +37,7 @@ export function runScanner(cmd, args, { cwd, timeout = 300_000, graceMs = 5000 }
   return new Promise((resolve) => {
     let out = ''; let err = ''; let timedOut = false; let settled = false; let grace = null; let child;
     const done = (x) => { if (settled) return; settled = true; clearTimeout(timer); clearTimeout(grace); try { child?.stdout?.destroy(); child?.stderr?.destroy(); } catch { /* closed */ } resolve({ stdout: out, stderr: err, timedOut, ...x }); };
-    try { child = spawn(cmd, args, { cwd, shell: false, windowsHide: true, detached: process.platform !== 'win32', env: { ...process.env, NO_COLOR: '1' } }); } catch (e) { resolve({ code: null, stdout: '', stderr: '', error: e.code ?? e.message }); return; }
+    try { child = spawn(cmd, args, { cwd, shell: false, windowsHide: true, detached: process.platform !== 'win32', env: { ...ownEnv(), NO_COLOR: '1' } }); } catch (e) { resolve({ code: null, stdout: '', stderr: '', error: e.code ?? e.message }); return; }
     const timer = setTimeout(() => { timedOut = true; stopTree(child); grace = setTimeout(() => done({ code: null }), graceMs); }, timeout);
     child.stdout.on('data', (d) => { if (out.length < OUTPUT) out += d; });
     child.stderr.on('data', (d) => { if (err.length < 1024 * 1024) err += d; });

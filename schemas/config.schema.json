@@ -103,8 +103,8 @@
             "worktree",
             "shared"
           ],
-          "default": "worktree",
-          "description": "worktree: each task gets its own working copy. shared: tasks use the project folder and file ownership keeps them apart"
+          "default": "shared",
+          "description": "shared: tasks use the project folder, and file ownership keeps parallel tasks apart. worktree: each task gets its own working copy, only after the typed approval of task worktrees (devpilot branch allow-worktrees)"
         },
         "link": {
           "type": "array",
@@ -145,6 +145,27 @@
             "type": "string"
           },
           "description": "Ignored output that may be deleted together with a finished working copy. Anything else ignored keeps the copy"
+        }
+      }
+    },
+    "branch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "protected": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "description": "Branches protected besides main, master and develop: names or patterns such as release/*. Committing or pushing on a protected branch needs a typed approval"
+        },
+        "allowWorktrees": {
+          "type": "boolean",
+          "default": false,
+          "description": "Set by DevPilot when the typed approval of task worktrees is recorded. false stops new task worktrees"
         }
       }
     },
@@ -257,6 +278,22 @@
           "default": 3,
           "minimum": 1,
           "maximum": 10
+        },
+        "securityFloor": {
+          "type": "string",
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low"
+          ],
+          "description": "Planning-stage reviews: a security finding counts as at least this severity, and blocks until it is resolved or you accept it with a typed approval (medium when not set)"
+        },
+        "maxRoundsPerStage": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "description": "Planning-stage reviews: rounds a review may use since its last round that requested no changes, or your guidance, counted across replans (3 when not set)"
         },
         "requireRuntimeEvidence": {
           "type": "boolean",
@@ -633,7 +670,7 @@
               "source": {
                 "type": "string",
                 "default": "",
-                "description": "Branch that holds verified commits. Empty means the working branch"
+                "description": "Branch that holds verified commits. Empty means the checked-out branch; when set, it must be the checked-out branch, or another route's target whose merged work is passed on"
               },
               "target": {
                 "type": "string",
@@ -646,7 +683,7 @@
                   "frozen-source"
                 ],
                 "default": "delivery-branch",
-                "description": "delivery-branch: each pull request gets its own fixed branch. frozen-source: the source branch is pushed only while no pull request is open"
+                "description": "Both values deliver from the checked-out branch, pushed only while no pull request of the route is open. DevPilot creates no branch for a pull request"
               },
               "waitsFor": {
                 "type": "array",

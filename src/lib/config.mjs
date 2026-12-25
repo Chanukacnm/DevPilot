@@ -80,7 +80,12 @@ export function policyFingerprint(c, d = null) {
   // The workflow counts only when one was chosen, so approvals given before workflows existed stay valid. Recovery is a
   // pause, not a policy: the workflow it returns to counts.
   const workflow = activeWorkflow(c);
-  const base = hashOf({ mode: c.mode, review: c.review, workspace: c.workspace.strategy, maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests: c.tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities, ...(workflow !== 'auto' ? { workflow } : {}) });
+  // Until release 0.2.3 a configuration without workspace.strategy meant worktree, and approvals were bound to that value.
+  // Separate working copies need their own typed isolation approval now (branch-policy.mjs), so the strategy alone changes
+  // no policy and always counts as that value: approving worktrees, or writing down the default, keeps the scope approval. The protected branches the user added
+  // count once set: removing one (or adding one) needs a new typed scope approval, so the protection cannot be dropped quietly.
+  const protectedSet = c.branch?.protected?.length ? { protectedBranches: [...new Set(c.branch.protected)].sort() } : {};
+  const base = hashOf({ mode: c.mode, review: c.review, workspace: 'worktree', maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests: c.tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities, ...(workflow !== 'auto' ? { workflow } : {}), ...protectedSet });
   const design = designPolicy(c, d);
   return design ? hashOf({ policy: base, design }) : base;
 }

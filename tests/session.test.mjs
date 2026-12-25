@@ -13,6 +13,15 @@ import { briefing, stopDecision } from '../src/lib/continuation.mjs';
 import { runnerAlive, statusText } from '../src/lib/report.mjs';
 import { commitTask } from '../src/lib/commit.mjs';
 import { activate } from '../src/lib/activation.mjs';
+import { requestIsolation } from '../src/lib/branch-policy.mjs';
+import { resolveApproval } from '../src/lib/approvals.mjs';
+
+/** Separate working copies, as the user approves them in a typed answer (BR-1). These tests are about agents in their own copies. */
+function withCopies(t) {
+  const p = makeProject(t, { settings: { workspace: { strategy: 'worktree' }, branch: { allowWorktrees: true } } });
+  p.ctx.store.transact((d, emit) => { const a = requestIsolation(p.ctx, d, emit); resolveApproval(p.ctx, d, emit, a.id, 'approved', { source: 'user-prompt', text: `approve ${a.id}` }); });
+  return p;
+}
 
 const ROOT = path.resolve('.');
 const hook = (event, input, env = {}) => { const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), event], { input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: input.cwd, DEVPILOT_MANAGED_DIR: input.cwd, ...env } }); assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
@@ -42,7 +51,7 @@ test('the turn may end while only the user is needed, after a pause and after ev
 });
 
 test('what the work waits for is kept as records that end when the wait ends and that a restart reads back', async (t) => {
-  let time = Date.parse('2026-01-05T10:00:00Z'); const { root, ctx } = makeProject(t, { now: () => time }); start(ctx, [task('T1')], { approve: false }); await advance(ctx); stopDecision(ctx);
+  let time = Date.parse('2026-01-05T10:00:00Z'); const { root, ctx } = makeProject(t, { now: () => time, branch: 'feature' }); start(ctx, [task('T1')], { approve: false }); await advance(ctx); stopDecision(ctx); // off main: one approval to wait for
   const asked = ctx.state.wakeups.approval; assert.equal(asked.status, 'waiting'); assert.match(asked.what, /your answer to A-1/); assert.equal(asked.endsWhen, 'the user answers'); assert.deepEqual(asked.refs, ['A-1']);
   time += 5 * 60_000; stopDecision(ctx); assert.equal(ctx.state.wakeups.approval.since, asked.since, 'a wait that goes on keeps the time it began');
   assert.match(statusText(ctx), /Waiting for:\n {2}your answer to A-1, since 5 min ago\. Ends when the user answers/);
@@ -65,7 +74,7 @@ test('hooks: approvals come only from what the user typed', async (t) => {
 });
 
 test('hooks: agents start only with a fresh ticket and stay in their own copy', async (t) => {
-  const { root, ctx } = makeProject(t); start(ctx, [task('T1'), task('T2')]); const r = await advance(ctx); const [a, b] = r.started; const base = { cwd: root, session_id: 'session-1' }; const go = (w, type = w.agent, extra = {}) => hook('pre-tool', { ...base, tool_name: 'Agent', tool_use_id: `u-${w.id}`, tool_input: { prompt: w.prompt, subagent_type: `devpilot:${type}` }, ...extra });
+  const { root, ctx } = withCopies(t); start(ctx, [task('T1'), task('T2')]); const r = await advance(ctx); const [a, b] = r.started; const base = { cwd: root, session_id: 'session-1' }; const go = (w, type = w.agent, extra = {}) => hook('pre-tool', { ...base, tool_name: 'Agent', tool_use_id: `u-${w.id}`, tool_input: { prompt: w.prompt, subagent_type: `devpilot:${type}` }, ...extra });
   assert.match(go(a, 'fixer').hookSpecificOutput.permissionDecisionReason, /is for the agent/); assert.equal(go(a), null); assert.match(go(a).hookSpecificOutput.permissionDecisionReason, /already been used/); hook('agent-start', { ...base, agent_id: 'ag1', agent_type: 'devpilot:builder' });
   const edit = (file, agent = 'ag1') => hook('pre-tool', { ...base, tool_name: 'Write', agent_id: agent, tool_input: { file_path: path.join(root, file) } }); const ws = ctx.state.items.T1.workspace;
   assert.equal(edit(`${ws}/src/t1.mjs`), null); assert.match(edit('src/t1.mjs').hookSpecificOutput.permissionDecisionReason, /belongs in/); assert.match(edit('.devpilot/state/snapshot.json', undefined).hookSpecificOutput.permissionDecisionReason, /records/);
