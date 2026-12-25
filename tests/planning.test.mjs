@@ -29,7 +29,8 @@ const planner = (root, hooks = {}, seen = []) => ({ stage({ w, ctx }) {
 test('an idea in an empty folder becomes reviewed documents, a plan, one approval and finished work', async (t) => {
   const { root, ctx } = fresh(t, { idea: 'A small tool where staff request leave and managers approve it' }); assert.equal(ctx.config.project.type, 'new'); const seen = []; const roles = planner(root, {}, seen); await drive(ctx, roles);
   assert.deepEqual(seen, ['requirements', 'requirements-review', 'stack', 'architecture', 'architecture-review', 'plan', 'plan-review']); assert.match(read(root, '.devpilot/packets/W-1.md'), /staff request leave/); assert.doesNotMatch(read(root, '.devpilot/packets/W-3.md'), /in the user's words/);
-  const pending = Object.values(ctx.state.approvals).filter((a) => a.status === 'pending'); assert.equal(pending.length, 1, 'one approval for everything'); assert.equal(pending[0].kind, 'scope'); assert.equal(Object.values(ctx.state.workers).some((w) => w.role === 'builder'), false, 'nothing is built before it');
+  const pending = Object.values(ctx.state.approvals).filter((a) => a.status === 'pending'); // One approval for everything, and on main (a protected branch) committing there is its own typed approval, asked right after it.
+  assert.deepEqual(pending.map((a) => a.kind), ['scope', 'protected-branch'], 'one scope approval, then the separate one for committing on main'); assert.equal(pending[1].items.branch, 'main'); assert.equal(Object.values(ctx.state.workers).some((w) => w.role === 'builder'), false, 'nothing is built before it');
   for (const f of ['IMPLEMENTATION_PLAN.md', 'TASKS.md', 'TEST_STRATEGY.md', 'REVIEW_POLICY.md', 'DELIVERY_POLICY.md', 'DECISIONS.md', 'PROJECT_STATUS.md']) assert.ok(fs.existsSync(path.join(root, '.devpilot/docs', f)), f); assert.match(read(root, '.devpilot/docs/DECISIONS.md'), /One manager for each person/);
   approveAll(ctx); await drive(ctx, roles); assert.equal(ctx.state.items.T2.delivery, 'committed'); assert.deepEqual(coverage(ctx.state).rows.map((r) => r.state), ['verified', 'verified', 'verified']); assert.equal(git(root, 'status', '--porcelain'), '');
 });
@@ -114,13 +115,15 @@ test('a contradiction between levels of authority is settled by the higher one, 
 
 test('a small goal in an existing project is planned by one agent and checked by another', async (t) => {
   const { root, ctx } = fresh(t, { idea: 'Add leave requests', compact: true }, { 'package.json': '{"type":"module"}', 'src/a.mjs': 'export const a = 1;\n' }); const seen = []; let first = '';
-  await drive(ctx, planner(root, { plan: ({ packet }) => { first = packet; doc(root, 'PRD.md', PRD); } }, seen)); assert.deepEqual(seen, ['plan', 'plan-review']); assert.match(first, /Add leave requests/); assert.match(first, /Add nothing the user did not ask for/); assert.ok(ctx.state.instructions['FR-1']); assert.equal(Object.values(ctx.state.approvals).filter((a) => a.status === 'pending').length, 1);
+  await drive(ctx, planner(root, { plan: ({ packet }) => { first = packet; doc(root, 'PRD.md', PRD); } }, seen)); assert.deepEqual(seen, ['plan', 'plan-review']); assert.match(first, /Add leave requests/); assert.match(first, /Add nothing the user did not ask for/); assert.ok(ctx.state.instructions['FR-1']); assert.deepEqual(Object.values(ctx.state.approvals).filter((a) => a.status === 'pending').map((a) => a.kind), ['scope', 'protected-branch'], 'the scope, and committing on main asked separately');
   ctx.store.transact((d, emit) => replan(d, emit, ctx.config, { idea: 'A whole new area' })); assert.ok(ctx.state.stages.discovery, 'a larger goal gets the full preparation');
 });
 
-test('small remarks after the first check go along instead of restarting the document', async (t) => {
-  const { root, ctx } = fresh(t, { idea: 'Leave requests' }); const seen = []; let plan = ''; const f = (severity, title) => ({ status: 'completed', summary: 'x', verdict: 'changes_requested', findings: [{ severity, title, expected: 'e', actual: 'a' }] });
-  await drive(ctx, planner(root, { 'requirements-review': ({ n }) => (n === 1 ? f('medium', 'First gap') : f('medium', 'Say which time zone')), plan: ({ packet }) => { plan = packet; } }, seen)); assert.equal(seen.filter((s) => s === 'requirements').length, 2); assert.match(plan, /Say which time zone/);
+test('findings that do not block go along to the later stages instead of restarting the document', async (t) => {
+  // review.blocking decides what sends a document back (DP-018); a finding outside it is carried forward with its ID.
+  const { root, ctx } = fresh(t, { idea: 'Leave requests', settings: { capabilities: { enabled: false }, review: { blocking: ['critical', 'high'] } } }); const seen = []; let plan = ''; const f = (severity, title) => ({ status: 'completed', summary: 'x', verdict: 'changes_requested', findings: [{ severity, title, expected: 'e', actual: 'a' }] });
+  await drive(ctx, planner(root, { 'requirements-review': ({ n }) => (n === 1 ? f('high', 'First gap') : f('medium', 'Say which time zone')), plan: ({ packet }) => { plan = packet; } }, seen)); assert.equal(seen.filter((s) => s === 'requirements').length, 2); assert.match(plan, /SF-2 \(medium\) Requirements: Say which time zone/);
+  assert.equal(ctx.state.stages['requirements-review'].reviewStatus, 'findings-carried-forward');
 });
 
 test('a hybrid project keeps the layers it has and designs only the missing ones', async (t) => {

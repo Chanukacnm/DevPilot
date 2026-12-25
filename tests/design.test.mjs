@@ -22,6 +22,7 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const env = (root) => ({ CLAUDE_CONFIG_DIR: path.join(root, '.no-config'), DEVPILOT_MANAGED_DIR: path.join(root, '.no-managed') });
 function fresh(t, init = {}) {
   const root = tempDir(t); initProject(root, { name: 'Leave desk', idea: 'Staff request leave and managers approve it', settings: { capabilities: { enabled: false } }, design: true, ...init }); git(root, 'config', 'user.name', 'Sample Developer'); git(root, 'config', 'user.email', 'dev@example.invalid');
+  git(root, 'checkout', '-q', '-b', 'feature'); // a branch of the developer's own: committing on main needs an approval of its own
   const ctx = createContext(root, { session: 's1' }); activate(ctx, { env: env(root) }); claimCoordinator(ctx); return { root, ctx };
 }
 const doc = (root, name, text) => write(root, `.devpilot/docs/${name}`, typeof text === 'string' ? text : JSON.stringify(text, null, 2));
@@ -118,7 +119,7 @@ test('plans must use known design IDs and cover every screen, entity and endpoin
 });
 
 test('without a design setting, a project keeps the earlier stages and nothing is versioned', async (t) => {
-  const root = tempDir(t); initProject(root, { name: 'Old', idea: 'x', settings: { capabilities: { enabled: false } } }); git(root, 'config', 'user.name', 'Sample Developer'); git(root, 'config', 'user.email', 'dev@example.invalid'); const ctx = createContext(root, { session: 's1' });
+  const root = tempDir(t); initProject(root, { name: 'Old', idea: 'x', settings: { capabilities: { enabled: false } } }); git(root, 'config', 'user.name', 'Sample Developer'); git(root, 'config', 'user.email', 'dev@example.invalid'); git(root, 'checkout', '-q', '-b', 'feature'); const ctx = createContext(root, { session: 's1' });
   assert.equal(JSON.parse(read(root, '.devpilot/config.json')).design, undefined); assert.equal(ctx.config.design.firstEnabled, false); assert.deepEqual(normaliseConfig({ schema: 1 }).design, { firstEnabled: false, gates: ['requirements', 'design', 'architecture'], interface: 'auto' });
   assert.deepEqual(stageList(ctx.state).map((s) => [s.id, s.agent]), [['requirements', 'analyst'], ['requirements-review', 'requirements-checker'], ['stack', 'stack-advisor'], ['architecture', 'architect'], ['architecture-review', 'requirements-checker'], ['plan', 'planner'], ['plan-review', 'requirements-checker']]);
   assert.ok(stageList(ctx.state).every((s) => !('design' in s) && !('gate' in s) && !('set' in s)));

@@ -10,7 +10,8 @@ import { Store } from './store.mjs';
 import { applyPlan, checkPlan, leaves } from './plan.mjs';
 import { loadSchema, validate } from './schema.mjs';
 import { classify, coverage, importSource } from './registry.mjs';
-import { addBlocker, addDecision, openBlockers, resolveBlocker } from './blockers.mjs';
+import { addBlocker, addDecision, checkDecisions, openBlockers, resolveBlocker } from './blockers.mjs';
+import { currentAssumptions, decisionLines } from './decisions.mjs';
 import { requestApproval, requestScopeApproval, scopeApproval } from './approvals.mjs';
 import { ARTIFACTS, GATES, REF_KINDS, alteredGate, boundChecks, currentVersion, designOn, endpointIds, gateArtifacts, gateBinding, knownIds, markVersions, readManifest, snapshotArtifact, staleArtifacts, workingFiles } from './artifacts.mjs';
 import { activeWorkers, capacity, reserve } from './workers.mjs';
@@ -25,6 +26,7 @@ import { currentFacts, readKnowledge } from './knowledge.mjs';
 import { classificationText } from './classify.mjs';
 import { recordRequirementImpact } from './change-impact.mjs';
 import { deploymentErrors, designSystemReport, prdReport } from './design-checks.mjs';
+import { applyStageAcceptances, askToAcceptStageFindings, blockingStageFinding, checkRoundRefs, effectiveSeverity, judgedBy, lineOf, markReassess, maxRounds, recordReviewRound, reviewStatus, reviewStatusText, stageFindings, unresolvedStageFindings } from './stage-findings.mjs';
 
 export const DOCS = '.devpilot/docs';
 const MAX_ATTEMPTS = 3;
@@ -125,10 +127,16 @@ function setStages(d, config, { idea, compact = false }) {
   // The quick-fix workflow always plans compactly; the full workflow also reviews the stack of an existing project.
   const small = (compact || config.workflow === 'quick-fix') && t !== 'new'; const design = designOn(config) && !small; const deps = design && lifecycleOf(config) === 'dependencies';
   const order = small ? ['plan', 'plan-review'] : design ? [...(t === 'new' ? [] : ['discovery']), 'requirements', 'requirements-review', 'ux-design', 'ux-review', ...(t === 'existing' && config.workflow !== 'full' ? [] : ['stack']), 'architecture', ...(deps ? ['database', 'domain-model', 'api-design', 'deployment'] : ['data-model']), 'architecture-review', 'plan', 'plan-review'] : t === 'new' ? ['requirements', 'requirements-review', 'stack', 'architecture', 'architecture-review', 'plan', 'plan-review'] : t === 'hybrid' ? ['discovery', 'requirements', 'requirements-review', 'stack', 'architecture', 'architecture-review', 'plan', 'plan-review'] : ['discovery', 'requirements', 'requirements-review', 'plan', 'plan-review'];
-  d.stages = {};
-  order.forEach((id, i) => { d.stages[id] = { id, order: i, ...STAGE[id], status: 'pending', attempts: 0, findings: [], ...(id === 'requirements' && imported && !idea ? { mode: 'reconcile' } : {}), ...(id === 'plan' && order.length === 2 ? { mode: 'compact' } : {}), ...(design ? designFields(config, id) : {}), ...(deps ? { needs: (NEEDS[id] ?? []).filter((x) => order.includes(x)), ...(OWN_WRITES[id] ? { writes: OWN_WRITES[id] } : {}) } : {}) }; });
+  // A review keeps its rounds when the stages are set again, so the bound on rounds holds across replans (DP-022).
+  const before = d.stages ?? {}; d.stages = {};
+  order.forEach((id, i) => { d.stages[id] = { id, order: i, ...STAGE[id], status: 'pending', attempts: 0, findings: [], ...(id === 'requirements' && imported && !idea ? { mode: 'reconcile' } : {}), ...(id === 'plan' && order.length === 2 ? { mode: 'compact' } : {}), ...(design ? designFields(config, id) : {}), ...(deps ? { needs: (NEEDS[id] ?? []).filter((x) => order.includes(x)), ...(OWN_WRITES[id] ? { writes: OWN_WRITES[id] } : {}) } : {}), ...roundsOf(before[id]) }; });
   if (design && config.design.interface === 'none') for (const id of UX) Object.assign(d.stages[id], { status: 'skipped', note: 'The configuration says that the product has no user interface', skippedBy: 'config' });
 }
+/** What a review stage keeps when the stages are set again: its round count and the result of every round. */
+const roundsOf = (s) => (s?.reviews ? { ...(s.round !== undefined ? { round: s.round, roundBase: s.roundBase ?? 0 } : {}), ...(s.results?.length ? { results: s.results } : {}) } : {});
+/** The unresolved blocking stage findings of a stage, in the form its packet lists them ("correct these findings"). */
+const toCorrect = (config, d, id) => stageFindings(d).filter((f) => (f.carriedTo ?? f.stage) === id && blockingStageFinding({ config }, f)).map(packetFinding);
+const packetFinding = (f) => ({ id: f.id, severity: effectiveSeverity(f), title: f.title, expected: f.expected, actual: f.actual, correction: f.correction, ...(f.status === 'reassess' ? { reassess: true } : {}) });
 const designFields = (config, id) => ({ design: true, ...(SET[id] ? { set: SET[id] } : {}), ...(REVIEW_SET[id] && config.design.gates.includes(REVIEW_SET[id]) ? { gate: REVIEW_SET[id] } : {}), ...(id === 'architecture-review' ? { agent: 'architecture-reviewer' } : {}) });
 /**
  * A new workflow changes the stages only while planning has not begun: no stage started and no plan exists. Later the
@@ -152,16 +160,21 @@ function withdrawStage(d, s, note) {
 /** A complete plan that a person supplied makes the preparation stages unnecessary. */
 export function skipStages(d, emit, reason) { for (const s of stageList(d)) withdrawStage(d, s, reason); for (const s of stageList(d)) if (s.status !== 'done') { s.status = 'skipped'; s.note = reason; } emit('stage.skipped', { summary: reason }); }
 
-/** Start preparation again, for a new goal or changed requirements. What is already built stays. */
+/**
+ * Start preparation again, for a new goal or changed requirements. What is already built stays. Stage findings that are
+ * not resolved stay with their IDs: a restarted stage gets its blocking ones to correct, and each review keeps its round
+ * count, so planning again never gives an endless run of review rounds.
+ */
 export function replan(d, emit, config, { idea = '', from = 'requirements', compact = false, guidance = '' } = {}) {
   const before = reaches(d, from); for (const s of stageList(d)) if (before(s)) withdrawStage(d, s, 'Planning started again');
   if (!Object.keys(d.stages).length || (idea && compact !== (d.stages.plan?.mode === 'compact'))) setStages(d, config, { idea, compact });
   const hit = reaches(d, from); const head = d.stages[from] ?? stageList(d)[0];
   // What the configuration left out stays out. A stage left out because of the requirements returns when they are written again.
   const keep = (s) => s.skippedBy === 'config' || (s.skippedBy && UX.includes(s.id) && !(d.stages.requirements ? hit(d.stages.requirements) : true));
-  for (const s of stageList(d)) if (hit(s) && !keep(s)) { Object.assign(s, { status: 'pending', attempts: 0, findings: [], note: '', guidance: s === head ? guidance : '' }); delete s.skippedBy; delete s.approval; }
+  for (const s of stageList(d)) if (hit(s) && !keep(s)) { Object.assign(s, { status: 'pending', attempts: 0, findings: toCorrect(config, d, s.id), note: '', guidance: s === head ? guidance : '' }); delete s.skippedBy; delete s.approval; }
   if (idea) d.meta.idea = clip(`${d.meta.idea ? `${d.meta.idea}\n\nAdded later: ` : ''}${idea}`, 20_000);
-  emit('stage.restarted', { summary: `Planning starts again from: ${d.stages[from]?.title ?? 'the beginning'}` });
+  const open = unresolvedStageFindings(d);
+  emit('stage.restarted', { summary: `Planning starts again from: ${d.stages[from]?.title ?? 'the beginning'}${open.length ? `. ${open.length} open stage finding(s) are kept: ${open.slice(0, 12).map((f) => f.id).join(', ')}` : ''}` });
 }
 
 /**
@@ -194,6 +207,8 @@ export function noteChangedRequirements(ctx, d, emit, news) {
   emit('requirements.changed', { summary: `Requirements changed: ${of('added').length} new, ${of('changed').length} changed, ${of('removed').length} removed. Affected tasks: ${of('affected').join(', ') || 'none'}` });
   // One assessment of what the change reaches, recorded before planning starts again. It lists; it changes nothing.
   d.meta.requirementChanges.assessment = recordRequirementImpact(ctx, d, emit, { added: of('added'), changed: of('changed'), removed: of('removed') });
+  // Stage findings the change reaches are reassessed by the next round of their review. None is deleted.
+  markReassess(ctx, d, emit, { added: of('added'), changed: of('changed'), removed: of('removed') });
   replan(d, emit, ctx.config, { from: 'requirements' });
 }
 
@@ -225,8 +240,11 @@ export function dispatchStages(ctx, d, emit) {
   for (const s of readyStages(d)) {
     if (capacity(ctx, d).free <= 0) break; // the same limit as every other agent: external workers and the team's share count
     if (s.status !== 'pending') continue; // an import below can start planning again
-    if (s.attempts >= MAX_ATTEMPTS) { s.status = 'blocked'; addBlocker(ctx, d, emit, { kind: 'technical', title: `${s.title} was not finished after ${s.attempts} attempts`, source: 'stage', recommended: 'Look at the findings, give guidance, then run: devpilot stage retry' }); continue; }
-    if (!imported) { importConfigured(ctx, d, emit); imported = true; if (!readyStages(d).includes(s)) continue; }
+    // A review has a number of rounds since its last clean round or guidance, counted across replans (DP-022). When they
+    // are used up, a person decides: planning again, importing or carrying findings never starts another round by itself.
+    if (s.reviews && roundsUsed(s) >= maxRounds(ctx.config)) { s.status = 'blocked'; s.reviewStatus = 'blocked'; const b = addBlocker(ctx, d, emit, { kind: 'technical', title: `${s.title}: ${roundsUsed(s)} review round(s) since the last clean round, across replans. A person decides how to go on`, evidence: unresolvedStageFindings(d).filter((f) => judgedBy(f) === s.id).map(lineOf).join('\n'), source: 'stage', options: ['Give guidance and review again', 'Accept the open findings and go on'], recommended: 'Give guidance with: devpilot stage retry <guidance>. Or accept the open findings with: devpilot stage accept (needs your typed approval)' }); b.stage = s.id; continue; }
+    if (!s.reviews && s.attempts >= MAX_ATTEMPTS) { s.status = 'blocked'; addBlocker(ctx, d, emit, { kind: 'technical', title: `${s.title} was not finished after ${s.attempts} attempts`, source: 'stage', recommended: 'Look at the findings, give guidance, then run: devpilot stage retry' }); continue; }
+    if (!imported) { importConfigured(ctx, d, emit); checkDecisions(ctx, d, emit); imported = true; if (!readyStages(d).includes(s)) continue; }
     s.status = 'running'; s.startedAt = nowIso(ctx.now());
     if (s.design && REVIEW_SET[s.id]) markVersions(ctx.root, gateArtifacts(readManifest(ctx.root), REVIEW_SET[s.id]), 'in-review', { only: ['draft'] });
     const body = stagePacket(ctx, d, s);
@@ -265,7 +283,7 @@ function stagePacket(ctx, d, s) {
   const inputs = [...Object.values(d.sources).filter((x) => x.kind === 'requirements').map((x) => `- ${x.path.startsWith('external:') ? ctx.config.sources.requirements.find((f) => path.basename(f) === path.basename(x.path.slice(9).split('#')[0])) ?? x.path : x.path}`), ...['EXISTING.md', 'PRD.md', 'TECH_STACK.md', 'ARCHITECTURE.md', 'DATABASE_DESIGN.md', 'API_CONTRACTS.md', ...(s.design ? DESIGN_INPUTS : [])].map(done)].filter(Boolean).filter((l) => l !== `- ${file(s.document)}` || s.attempts > 0);
   const registry = Object.values(d.instructions).filter((r) => r.status === 'active');
   const need = registry.filter((r) => ['requirement', 'acceptance', 'constraint'].includes(r.type)); const rules = registry.filter((r) => r.type === 'rule' || r.type === 'constraint');
-  const decided = Object.values(d.decisions).map((q) => `- ${q.id}: ${q.question} ${q.status === 'approved' ? `Answer: ${q.answer}` : `Not answered yet. Recommended: ${q.recommended}`}`);
+  const decided = decisionLines(d); // A-n IDs and states; superseded ones left out, conflicts listed (decisions.mjs)
   const found = d.meta.detected ?? {}; const changes = d.meta.requirementChanges;
   const plain = {
     requirements: s.mode === 'reconcile'
@@ -283,21 +301,40 @@ function stagePacket(ctx, d, s) {
   // A hybrid project has some layers already: those stay, and only the missing ones are designed.
   const hybrid = ctx.config.project.type === 'hybrid' && ['stack', 'architecture', 'architecture-review'].includes(s.id) ? `## Parts that already exist\n\nThis project already has some of its layers (see ${file('EXISTING.md')}). Keep every existing layer, technology and convention as it is, and mark each one "existing". Recommend or design only the layers that are missing, mark each one "new", and say why it fits next to what exists.${s.reviews ? ' A replaced existing layer is a high finding unless a decision of the user asks for it.' : ''}` : '';
   const review = !!s.reviews;
-  const shape = review ? { ticket: '', status: 'completed', summary: '', verdict: 'pass | changes_requested', findings: [{ severity: 'critical | high | medium | low', title: '', expected: '', actual: '', correction: '' }] }
+  const shape = review ? { ticket: '', status: 'completed', summary: '', verdict: 'pass | changes_requested', findings: [{ severity: 'critical | high | medium | low', category: 'security | requirements | design | plan | other', title: '', expected: '', actual: '', correction: '' }], resolved: [] }
     : { ticket: '', status: s.design && SKIPPABLE.includes(s.id) ? 'completed | blocked | skipped' : 'completed | blocked', summary: '', ...(s.design && s.id === 'requirements' ? { interface: { kind: 'ui | none', reason: '' } } : {}), documents: [file(s.document)], assumptions: [], decisions: [{ question: '', context: '', options: [], recommended: '', reason: '', sensitive: false, risks: [], consequences: [{ option: '', consequence: '' }], authority: 'user' }], ...(s.id === 'requirements' ? { registry: [{ id: 'REQ-001', type: 'requirement | rule | constraint | acceptance | preference | context', note: '' }] } : {}), ...(s.id === 'stack' || (s.id === 'discovery' && noChecks(ctx)) ? { tests: {} } : {}), ...(s.id === 'plan' ? { notPlanned: [{ id: 'FR-9', reason: '' }] } : {}), blockers: [] };
   return (id) => [
     `# ${id}: ${s.title}`, `Project: ${ctx.config.project.name} (${ctx.config.project.type})\nFolder: ${ctx.root}`, `## Task\n\n${task}`,
     d.meta.idea && (['requirements', 'requirements-review', 'discovery', ...(s.design ? ['ux-design'] : [])].includes(s.id) || d.stages.plan?.mode === 'compact') ? `## The idea, in the user's words\n\n${d.meta.idea}` : '', inputs.length ? `## Read\n\n${inputs.join('\n')}` : '',
-    s.findings.length ? `## Correct these findings from the last review\n\n${s.findings.map((f) => `- (${f.severity}) ${f.title}. Expected: ${f.expected}. Actual: ${f.actual}.${f.correction ? ` Suggested: ${f.correction}` : ''}`).join('\n')}\n\nChange what they name. Keep the rest.` : '',
+    s.findings.length ? `## Correct these findings from the last review\n\n${s.findings.map((f) => `- ${f.id ? `${f.id} ` : ''}(${f.severity}${f.reassess ? ', to reassess' : ''}) ${f.title}. Expected: ${f.expected}. Actual: ${f.actual}.${f.correction ? ` Suggested: ${f.correction}` : ''}`).join('\n')}\n\nChange what they name. Keep the rest.` : '',
+    stageFindingsSection(ctx, d, s),
     d.meta.remarks?.length && !review ? `## Remarks from earlier checks\n\nTake these into account:\n\n${d.meta.remarks.map((r) => `- ${r.text}`).join('\n')}` : '',
     s.guidance ? `## Guidance\n\n${s.guidance}` : '', hybrid, PLANNING_STAGES.includes(s.id) ? `## What DevPilot found in the project\n\n${analysis(ctx, d)}\n\nFound from the files, with the evidence named. Check it against the code; where they differ, the code is right.` : '', review && s.design ? staticChecks(ctx, d, s) : '',
     need.length && ['requirements', 'plan', 'plan-review', 'architecture', 'architecture-review', 'ux-design', 'ux-review', 'data-model', 'database', 'domain-model', 'api-design', 'deployment'].includes(s.id) ? `## Requirements\n\n${need.map((r) => `- ${r.id} (${r.type}): ${clip(r.text, 400)}`).join('\n')}` : '',
     ctx.config.deferred.length && !['discovery', 'stack'].includes(s.id) ? `## Left for later\n\nThe user put these off. Do not plan them. In "notPlanned" give "left for later" as the reason if a requirement asks for one:\n\n${ctx.config.deferred.map((x) => `- ${x}`).join('\n')}` : '',
     rules.length && !['discovery'].includes(s.id) ? `## Standing rules\n\n${rules.slice(0, 80).map((r) => `- ${r.id}: ${clip(r.text, 300)}`).join('\n')}` : '', decided.length ? `## Decisions\n\n${decided.join('\n')}` : '',
     changes && s.id !== 'stack' ? `## What changed since the last plan\n\nNew: ${changes.added.join(', ') || 'none'}\nChanged: ${changes.changed.join(', ') || 'none'}\nRemoved: ${changes.removed.join(', ') || 'none'}\nTasks built on them: ${changes.affected.join(', ') || 'none'}\n\nPlan again only what these changes affect. A task whose criteria change is listed with its ID and the new criteria, even when it is finished.` : '',
-    `## Rules\n\n${(review ? ['Do not change any file.', 'Report only real problems, with what you expected and what you found. An empty list is a good answer.', 'Critical, high and medium findings send the work back. Use them only when the result would be wrong, unsafe or impossible to build or check. Use low for wording and suggestions.', RULES[5]] : RULES).concat(s.design ? fullStack(ctx) : []).map((r) => `- ${r}`).join('\n')}`,
+    `## Rules\n\n${(review ? ['Do not change any file.', 'Report only real problems, with what you expected and what you found. An empty list is a good answer.', `Findings of severity ${ctx.config.review.blocking.join(', ') || 'none'} send the work back, and so does every security finding. Use them only when the result would be wrong, unsafe or impossible to build or check. Use low for wording and suggestions. Every finding is kept with an ID until it is settled.`, 'Give security and privacy points the category "security".', RULES[5]] : RULES).concat(s.design ? fullStack(ctx) : []).map((r) => `- ${r}`).join('\n')}`,
     `## Result\n\n${resultBlock(shape, id)}`,
   ].filter(Boolean).join('\n\n');
+}
+
+/**
+ * Open stage findings for a packet. A review gets the ones it judges, with how to settle each. A stage that writes a
+ * document gets the open findings of its own and earlier stages, and those carried to it, that it is not already asked
+ * to correct.
+ */
+function stageFindingsSection(ctx, d, s) {
+  const line = (f) => `- ${f.id} (${effectiveSeverity(f)}${f.security ? ', security' : ''}${f.status === 'reassess' ? ', to reassess' : ''}) ${f.stageTitle || d.stages[f.stage]?.title || f.stage}: ${clip(f.title, 300)}. Expected: ${clip(f.expected, 300)}. Actual: ${clip(f.actual, 300)}.`;
+  const open = unresolvedStageFindings(d);
+  if (s.reviews) {
+    const mine = open.filter((f) => judgedBy(f) === s.id); if (!mine.length) return '';
+    return `## Findings still open from earlier rounds\n\n${mine.slice(0, 40).map(line).join('\n')}\n\nFor each one: if it still applies, report it again with its ID in "id", for example {"id": "SF-1", "severity": ...}. If it is corrected, name it in "resolved" with the evidence: {"id": "SF-1", "evidence": "..."}. One you neither report again nor name counts as resolved by this round. A finding that replaces one of these names it in "supersedes".`;
+  }
+  const asked = new Set(s.findings.map((f) => f.id).filter(Boolean));
+  const rel = open.filter((f) => !asked.has(f.id) && (f.carriedTo === s.id || (d.stages[f.carriedTo ?? f.stage]?.order ?? Infinity) <= s.order));
+  if (!rel.length) return '';
+  return `## Open findings from earlier reviews\n\nThese are still open. Take them into account where your document covers them, and do not contradict them. Name a finding's ID where you address it:\n\n${rel.slice(0, 40).map(line).join('\n')}`;
 }
 
 // Design first: what the design stages read, the rules every design stage follows, and the tasks of each stage.
@@ -463,6 +500,8 @@ function askGate(ctx, d, emit, s) {
  * revision, becomes a new version and is asked again. A gate without a live request (after "stage accept") is asked.
  */
 export function designGates(ctx, d, emit) {
+  // Typed acceptances of stage findings first: a review they let go on may have a gate to ask.
+  settleStageFindings(ctx, d, emit);
   // The gates in the saved state count, not only the setting: turning design first off does not stop the checks of work
   // that was designed.
   if (!designOn(ctx.config) && !hasDesignStages(d)) return;
@@ -520,6 +559,54 @@ export function applyDesignAnswer(ctx, d, emit, a) {
   addBlocker(ctx, d, emit, { kind: 'decision', title: `The ${what} was rejected in ${a.id} without saying what should change`, source: 'stage', owner: 'user', options: ['Say what should be different', 'Accept it as it is'], recommended: 'Ask the user what should be different. Then run: devpilot stage retry <what to change>' });
 }
 
+/** Rounds a review used since its last clean round or guidance. A stage saved before rounds were counted used its attempts. */
+const roundsUsed = (s) => (s.round === undefined ? s.attempts ?? 0 : s.round - (s.roundBase ?? 0));
+function startRound(s) {
+  if (s.round === undefined) { s.round = s.results?.length ?? 0; s.roundBase = Math.max(0, s.round - (s.attempts ?? 0)); }
+  s.round += 1; return s.round;
+}
+
+/**
+ * One round of a stage review (DP-018, DP-019). The verdict is stored as the reviewer gave it, and every finding is kept
+ * with its SF-n ID (stage-findings.mjs). What blocks follows review.blocking, and every security finding blocks. Blocking
+ * findings send the reviewed document back while rounds are left; after that the stage is blocked, and only guidance or
+ * the user's typed acceptance lets it go on. Findings that do not block go along to the later stages, and the review is
+ * then "findings carried forward", never "clean".
+ */
+function applyReview(ctx, d, emit, s, result, at) {
+  const target = d.stages[s.reviews]; const given = result.findings ?? [];
+  if (result.verdict === 'changes_requested' && !given.length) fail('INCOMPLETE_REVIEW', 'Changes were requested without a finding that says what is wrong.');
+  checkRoundRefs(d, s, result); // before anything changes, so a wrong ID refuses the whole result
+  const round = startRound(s); s.attempts += 1; s.summary = result.summary;
+  const r = recordReviewRound(ctx, d, emit, s, result, { target });
+  const entry = { round, at, verdict: result.verdict ?? (given.length ? 'changes_requested' : 'pass'), ...(result.verdict ? {} : { verdictGiven: null }), findings: given.map((f, i) => ({ ...f, id: r.ids[i] })), ...(result.resolved?.length ? { resolved: result.resolved } : {}) };
+  s.results = [...(s.results ?? []), entry].slice(-50);
+  const blocking = r.blocking; const used = roundsUsed(s); const list = (fs) => fs.map((f) => `${f.id} ${effectiveSeverity(f)}`).join(', ');
+  if (!blocking.length) {
+    // A round that requested no changes ends the loop, so a later change gets its own rounds: a clean round, or one that
+    // passed with findings that do not block left open. A round whose verdict requested changes keeps counting, so
+    // replans that each meet new findings stay bounded (DP-022).
+    s.status = 'done'; s.doneAt = at; if (!r.unresolved.length || entry.verdict !== 'changes_requested') s.roundBase = s.round;
+    s.reviewStatus = reviewStatus(ctx, d, s); entry.status = s.reviewStatus;
+    if (s.gate) askGate(ctx, d, emit, s); else if (s.design && REVIEW_SET[s.id]) markVersions(ctx.root, gateArtifacts(readManifest(ctx.root), REVIEW_SET[s.id]), 'draft', { only: ['in-review'] });
+    afterPlanning(ctx, d, emit);
+    emit('stage.finished', { summary: `${s.title}: ${reviewStatusText(s.reviewStatus)}${r.unresolved.length ? ` (open: ${list(r.unresolved)})` : ''}` });
+    return { next: 'stage' };
+  }
+  if (used >= maxRounds(ctx.config)) {
+    s.status = 'blocked'; s.reviewStatus = 'blocked'; entry.status = 'blocked';
+    const b = addBlocker(ctx, d, emit, { kind: 'technical', title: `${s.title}: ${blocking.length} blocking finding(s) remain after ${used} rounds`, evidence: blocking.map(lineOf).join('\n'), source: 'stage', options: ['Give guidance and continue', 'Accept the remaining findings'], recommended: 'Give guidance with: devpilot stage retry <guidance>. Or accept the remaining findings with: devpilot stage accept (needs your typed approval)' });
+    b.stage = s.id;
+    return { next: 'blocked' };
+  }
+  const correct = blocking.filter((f) => (f.carriedTo ?? f.stage) === target.id || f.review === s.id).map(packetFinding);
+  Object.assign(target, { status: 'pending', findings: correct, attempts: Math.max(0, target.attempts - 1) }); s.status = 'pending'; s.reviewStatus = 'changes-requested'; entry.status = 'changes-requested';
+  // Design first: the documents written after the one reviewed belong to the same set and are corrected too.
+  if (s.design) for (const x of stageList(d)) if (x.set && x.set === target.set && x.order > target.order && x.order < s.order && x.status === 'done') Object.assign(x, { status: 'pending', findings: correct });
+  emit('stage.returned', { summary: `${s.title}: changes requested, ${blocking.length} blocking finding(s) (${list(blocking)}). ${target.title} is corrected next` });
+  return { next: 'stage' };
+}
+
 /** Check a stage's output and move on. Throws when the agent has to correct it. */
 export function applyStage(ctx, d, emit, w, result) {
   const errors = validate(loadSchema('stage-result'), result);
@@ -528,21 +615,7 @@ export function applyStage(ctx, d, emit, w, result) {
   if (!s || s.worker !== w.id) fail('STALE_REVIEW', `${w.id} is not the current worker of this stage.`);
   if (result.status === 'skipped') return skipStage(ctx, d, emit, s, result);
   if (result.status === 'blocked') { s.status = 'blocked'; addBlocker(ctx, d, emit, { kind: 'technical', title: clip(result.blockers?.[0] ?? result.summary, 400), evidence: result.summary, source: 'stage' }); return { next: 'blocked' }; }
-  if (s.reviews) {
-    // The first check sends everything that matters back. After that only serious findings do, and the rest goes along as
-    // remarks for the next stage, so that a document is not rewritten again and again for small points.
-    const target = d.stages[s.reviews]; const minor = (f) => f.severity === 'low' || (f.severity === 'medium' && s.attempts > 0); const real = (result.findings ?? []).filter((f) => !minor(f));
-    if (result.verdict === 'changes_requested' && !(result.findings ?? []).length) fail('INCOMPLETE_REVIEW', 'Changes were requested without a finding that says what is wrong.');
-    s.attempts += 1; s.summary = result.summary; s.results = [...(s.results ?? []), { at, verdict: real.length ? 'changes_requested' : 'pass', findings: result.findings ?? [] }];
-    const remarks = (result.findings ?? []).filter((f) => f.severity === 'medium' && minor(f)); if (!real.length && remarks.length) d.meta.remarks = [...(d.meta.remarks ?? []), ...remarks.map((f) => ({ stage: s.reviews, text: clip(`${f.title}. ${f.correction || f.expected}`, 400) }))].slice(-20);
-    if (!real.length) { s.status = 'done'; s.doneAt = at; if (s.gate) askGate(ctx, d, emit, s); else if (s.design && REVIEW_SET[s.id]) markVersions(ctx.root, gateArtifacts(readManifest(ctx.root), REVIEW_SET[s.id]), 'draft', { only: ['in-review'] }); afterPlanning(ctx, d, emit); emit('stage.finished', { summary: `${s.title}: clean` }); return { next: 'stage' }; }
-    if (s.attempts >= MAX_ATTEMPTS) { s.status = 'blocked'; addBlocker(ctx, d, emit, { kind: 'technical', title: `${s.title}: ${real.length} finding(s) remain after ${s.attempts} rounds`, evidence: real.map((f) => `${f.severity}: ${f.title}`).join('\n'), source: 'stage', options: ['Give guidance and continue', 'Accept the remaining findings'] }); return { next: 'blocked' }; }
-    Object.assign(target, { status: 'pending', findings: real, attempts: Math.max(0, target.attempts - 1) }); s.status = 'pending';
-    // Design first: the documents written after the one reviewed belong to the same set and are corrected too.
-    if (s.design) for (const x of stageList(d)) if (x.set && x.set === target.set && x.order > target.order && x.order < s.order && x.status === 'done') Object.assign(x, { status: 'pending', findings: real });
-    emit('stage.returned', { summary: `${s.title}: ${real.length} finding(s). ${target.title} is corrected next` });
-    return { next: 'stage' };
-  }
+  if (s.reviews) return applyReview(ctx, d, emit, s, result, at);
   const doc = path.join(ctx.root, file(s.document));
   if (!fs.existsSync(doc) || fs.statSync(doc).size < 20) fail('NO_DOCUMENT', `${file(s.document)} was not written.`);
   for (const f of uniq([file(s.document), ...(result.documents ?? [])])) { const p = insideRoot(ctx.root, f); if (!p.rel.startsWith(`${DOCS}/`)) fail('WRONG_PLACE', `Documents belong in ${DOCS}. ${f} is outside it.`); if (fs.existsSync(p.abs) && !fs.statSync(p.abs).isFile()) fail('NOT_A_FILE', `${f} is a folder. Name the files in it.`); if (fs.existsSync(p.abs) && findSecrets(fs.readFileSync(p.abs, 'utf8')).length) fail('SECRETS', `${f} contains what looks like a secret. Remove it.`); }
@@ -565,7 +638,7 @@ export function applyStage(ctx, d, emit, w, result) {
   if (s.design) for (const id of writes(s)) { try { snapshotArtifact(ctx.root, id, { at: ctx.now(), summary: result.summary, checks: reports[id] ?? null }); } catch (e) { if (e.code !== 'DESIGN_HISTORY') throw e; s.status = 'blocked'; addBlocker(ctx, d, emit, { kind: 'technical', title: `The ${s.title} could not be recorded: ${clip(e.message, 300)}`, source: 'stage', owner: 'user' }); return { next: 'blocked' }; } }
   Object.assign(s, { status: 'done', doneAt: at, attempts: s.attempts + 1, findings: [], summary: result.summary, hash: sha256(fs.readFileSync(doc)), assumptions: result.assumptions ?? [] });
   if (Object.keys(reports).length) s.checks = boundChecks({ passed: Object.values(reports).flatMap((r) => r.passed), problems: Object.values(reports).flatMap((r) => r.problems), notChecked: Object.values(reports).flatMap((r) => r.notChecked) }); else delete s.checks;
-  d.meta.assumptions = uniq([...(d.meta.assumptions ?? []), ...(result.assumptions ?? [])]).slice(0, 200);
+  d.meta.assumptions = currentAssumptions(d).map((a) => a.text); // replaced on replan, not accumulated (decisions.mjs)
   emit('stage.finished', { summary: `${s.title} is ready` });
   afterPlanning(ctx, d, emit);
   return { next: 'stage' };
@@ -606,14 +679,41 @@ export function applyRejectedScope(ctx, d, emit, a) {
   if (!a.note || !d.stages.plan || stageList(d).every((s) => s.status === 'skipped')) return;
   replan(d, emit, ctx.config, { from: 'plan', compact: d.stages.plan.mode === 'compact', guidance: `The user did not accept the last plan. What they said: ${a.note}` });
 }
-/** Try a blocked stage again. For a review, the document it checks gets the last findings and the guidance, not the reviewer. */
+/**
+ * Try a blocked stage again. For a review, the document it checks gets its open blocking findings and the guidance, not
+ * the reviewer, and the review gets new rounds. With accept, the remaining findings of a blocked review are not accepted
+ * here: the user is asked, and only a typed "approve A-n" lets the stages after it go on (see settleStageFindings).
+ * Returns that approval request when accepting.
+ */
 export function retryStage(ctx, d, emit, { accept = false, guidance = '' } = {}) {
   const s = stageList(d).find((x) => x.status === 'blocked'); if (!s) fail('NO_STAGE', 'No preparation stage is blocked.');
   if (accept && !s.reviews) fail('USAGE', 'Only the remaining findings of a review stage can be accepted.');
-  if (accept) Object.assign(s, { status: 'done', accepted: true });
-  else if (s.reviews) { const target = d.stages[s.reviews]; Object.assign(target, { status: 'pending', attempts: 0, guidance, findings: (s.results?.at(-1)?.findings ?? []).filter((f) => f.severity !== 'low') }); if (s.design) for (const x of stageList(d)) if (x.set && x.set === target.set && x.order > target.order && x.order < s.order && x.status === 'done') Object.assign(x, { status: 'pending', attempts: 0, guidance }); Object.assign(s, { status: 'pending', attempts: 0 }); } else Object.assign(s, { status: 'pending', attempts: 0, guidance });
-  for (const b of openBlockers(d)) if (b.source === 'stage') resolveBlocker(ctx, d, emit, b.id, { resolution: accept ? 'Remaining findings accepted' : 'Tried again' });
-  if (accept) afterPlanning(ctx, d, emit);
+  if (accept) return askToAcceptStageFindings(ctx, d, emit, [], { stage: s.id });
+  if (s.reviews) {
+    const target = d.stages[s.reviews]; const correct = stageFindings(d).filter((f) => judgedBy(f) === s.id && blockingStageFinding(ctx, f)).map(packetFinding);
+    Object.assign(target, { status: 'pending', attempts: 0, guidance, findings: correct });
+    if (s.design) for (const x of stageList(d)) if (x.set && x.set === target.set && x.order > target.order && x.order < s.order && x.status === 'done') Object.assign(x, { status: 'pending', attempts: 0, guidance });
+    if (s.round === undefined) s.round = s.results?.length ?? 0; // a stage saved before rounds were counted gets its count first
+    Object.assign(s, { status: 'pending', attempts: 0, roundBase: s.round }); s.reviewStatus = reviewStatus(ctx, d, s);
+  } else Object.assign(s, { status: 'pending', attempts: 0, guidance });
+  for (const b of openBlockers(d)) if (b.source === 'stage' && (!b.stage || b.stage === s.id)) resolveBlocker(ctx, d, emit, b.id, { resolution: 'Tried again' });
+  return null;
+}
+
+/**
+ * Applies the user's typed acceptances of stage findings (once each, see applyStageAcceptances). A blocked review whose
+ * remaining findings were accepted is done as accepted risk, and the stages after it can start. Run on every pass of the
+ * engine, before the design gates are checked.
+ */
+export function settleStageFindings(ctx, d, emit) {
+  for (const a of applyStageAcceptances(ctx, d, emit)) {
+    if (!a.items?.advance) continue;
+    const s = d.stages[a.items.stage]; if (!s || s.status !== 'blocked') continue;
+    Object.assign(s, { status: 'done', accepted: true, acceptedIn: a.id, doneAt: nowIso(ctx.now()), roundBase: s.round ?? 0 }); s.reviewStatus = 'accepted-risk';
+    for (const b of openBlockers(d)) if (b.source === 'stage' && (!b.stage || b.stage === s.id)) resolveBlocker(ctx, d, emit, b.id, { resolution: `The user accepted the remaining findings in ${a.id}`, by: 'user' });
+    emit('stage.finished', { summary: `${s.title}: accepted risk (${a.id})` });
+    afterPlanning(ctx, d, emit);
+  }
 }
 
 /** Once preparation is complete, ask for one approval that covers everything. */

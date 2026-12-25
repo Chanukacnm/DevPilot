@@ -10,6 +10,7 @@ import { taskDir } from './workspace.mjs';
 import { designReferences, refsOf } from './artifacts.mjs';
 import { addedLineHits } from './codescan.mjs';
 import { MANDATORY_RULES, contextPackage } from './context-packages.mjs';
+import { decisionLabel } from './decisions.mjs';
 
 const DIFF_LIMIT = 400 * 1024;
 const bullets = (list, empty = 'None') => (list?.length ? list.map((x) => `- ${x}`).join('\n') : `- ${empty}`);
@@ -69,7 +70,8 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
 
   if (fit?.agent) out.push(section('Your specialization', `Read ${fit.agent.file} first. It was made for work like this (${fit.agent.id}, ${fit.agent.name}). The rules in this assignment come first.`));
   if (fit?.skills.length) out.push(section('Proven skills for this', `${bullets(fit.skills.map((s) => `${s.id} ${s.name}: ${s.file}`))}\n\nRead the ones that fit and follow them instead of working the steps out again. Report in "usedCapabilities" whether each worked, failed or was not needed.`));
-  if (item.guidance?.length) out.push(section('Guidance and decisions', bullets(item.guidance.map((g) => `${g.decision ?? g.blocker}: ${g.text}`))));
+  // A decision is named by the ID the user answers it with (A-n), also in guidance recorded under its key (D-n) earlier.
+  if (item.guidance?.length) out.push(section('Guidance and decisions', bullets(item.guidance.map((g) => `${g.decision ? decisionLabel(d, g.decision) : g.blocker}: ${g.text}`))));
 
   if (w.role === 'builder') {
     if (item.description) out.push(section('Details', item.description));

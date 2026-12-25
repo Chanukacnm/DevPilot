@@ -234,6 +234,11 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^SF-\\d{1,6}$",
+            "description": "Review stages: the ID of an open stage finding this one reports again"
+          },
           "severity": {
             "type": "string",
             "enum": [
@@ -242,6 +247,11 @@
               "medium",
               "low"
             ]
+          },
+          "category": {
+            "type": "string",
+            "maxLength": 60,
+            "description": "security for security and privacy points: they count as at least review.securityFloor and always block"
           },
           "title": {
             "type": "string",
@@ -261,6 +271,14 @@
           "correction": {
             "type": "string",
             "maxLength": 2000
+          },
+          "supersedes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^SF-\\d{1,6}$"
+            },
+            "description": "Open stage findings this one replaces"
           }
         },
         "required": [
@@ -270,6 +288,28 @@
           "actual"
         ]
       }
+    },
+    "resolved": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^SF-\\d{1,6}$"
+          },
+          "evidence": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1500
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "description": "Review stages: open stage findings that are corrected now, with the evidence"
     },
     "blockers": {
       "type": "array",
