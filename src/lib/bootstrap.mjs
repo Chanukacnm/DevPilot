@@ -15,7 +15,7 @@ import { currentAssumptions, decisionLines } from './decisions.mjs';
 import { requestApproval, requestScopeApproval, scopeApproval } from './approvals.mjs';
 import { ARTIFACTS, GATES, REF_KINDS, alteredGate, boundChecks, currentVersion, designOn, endpointIds, gateArtifacts, gateBinding, knownIds, markVersions, readManifest, snapshotArtifact, staleArtifacts, workingFiles } from './artifacts.mjs';
 import { activeWorkers, capacity, reserve } from './workers.mjs';
-import { FOREIGN, foreignState, markOwnState } from './context.mjs';
+import { CHANGED, FOREIGN, copyOf, markOwnState } from './context.mjs';
 import { resultBlock } from './packets.mjs';
 import { writeDocuments } from './documents.mjs';
 import { CONFIG_VERSION } from './migrate.mjs';
@@ -66,7 +66,7 @@ export function initProject(root, { name = '', idea = '', type = null, requireme
     saveConfig(root, raw); made.push('configuration');
   }
   const config = normaliseConfig(readJson(conf));
-  const store = new Store(root); if (store.exists && foreignState({ root, git, store, state: store.read() })) fail('FOREIGN_STATE', FOREIGN);
+  const store = new Store(root); const copy = store.exists ? copyOf({ root, git, store }, store.read()) : 'own'; if (copy === 'changed') fail('COPY_CHANGED', CHANGED); if (copy !== 'own') fail('FOREIGN_STATE', FOREIGN);
   store.transact((d, emit) => {
     if (d.meta.createdAt) return;
     markOwnState({ root, git }, d);

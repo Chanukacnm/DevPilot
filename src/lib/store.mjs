@@ -188,12 +188,39 @@ export class Store {
   read() { return this.load().state; }
 
   /**
+   * For a caller that has to decide something even when the state cannot be loaded (the hook, PV-13): the last checked
+   * state, with stopped saying why it could not be loaded. Only the entries before the first unreadable one count, and a
+   * snapshot of a newer schema is taken as it is. Nothing is changed on it: read() and transact() still refuse.
+   */
+  loadAny() {
+    try { return this.load(); } catch (e) {
+      let snap = null; try { snap = readJson(this.snapshotFile, null); } catch { snap = null; }
+      const base = snap?.state && typeof snap.state === 'object' ? snap : { seq: 0, offset: 0, state: emptyState() };
+      const state = { ...emptyState(), ...base.state }; let seq = Number(base.seq) || 0;
+      if (!(snap?.schema > SCHEMA_VERSION)) {
+        try { for (const x of this.readJournal(Number(base.offset) || 0, { tolerant: true }).entries) { if (!x) break; applyPatch(state, x.patch ?? {}); seq = x.seq; } } catch { /* the snapshot alone */ }
+      }
+      return { state, seq, stopped: { code: e.code ?? 'UNREADABLE', message: e.message, unread: this.unreadSays(seq) } };
+    }
+  }
+
+  /** Whether the journal text after entry seq, readable or not, speaks of activation, restrictions or approvals. */
+  unreadSays(seq) {
+    let text; try { text = fs.readFileSync(this.journalFile, 'utf8'); } catch { return true; }
+    // A journal shorter than the snapshot counts has lost its end, and nobody can tell what was in it.
+    let snap = null; try { snap = readJson(this.snapshotFile, null); } catch { snap = null; } if (snap && Number(snap.offset) > Buffer.byteLength(text)) return true;
+    return text.split('\n').some((l) => { if (!l) return false; try { const x = JSON.parse(l); if (Number(x?.seq) <= seq) return false; } catch { /* not readable: its text counts */ } return /activation|restriction|approvals\//i.test(l); });
+  }
+
+  /**
    * Change state. fn receives a draft and an emit(type, info) function. Each event may carry a `key`: an event whose key
    * was already recorded is refused by emit (returns false), which makes retried operations harmless.
    */
   transact(fn, { actor = 'engine' } = {}) {
     return withLock(this.lockFile, () => {
       const cur = this.load();
+      // A state that is not this copy's own is not changed (the context sets the check). A new state has nothing to check yet.
+      if (cur.seq > 0) this.check?.(cur.state);
       if (cur.torn) fs.truncateSync(this.journalFile, cur.offset);
       const draft = clone(cur.state);
       draft.meta.keys ??= {};

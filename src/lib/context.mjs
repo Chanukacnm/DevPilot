@@ -19,6 +19,18 @@ export function findRoot(from = process.cwd()) {
   for (;;) { if (fs.existsSync(configFile(dir))) return dir; const up = path.dirname(dir); if (up === dir) return null; dir = up; }
 }
 
+/**
+ * The project a folder belongs to: the nearer of the folder with settings and the folder with a saved state. A project whose
+ * settings file is gone still has its saved state, also inside another project (PV-13, SS-4, SS-9); noSettings says so.
+ */
+export function projectRoot(from = process.cwd()) {
+  const set = findRoot(from); let dir = path.resolve(from); let saved = null;
+  for (;;) { if (['journal.jsonl', 'snapshot.json'].some((f) => fs.existsSync(path.join(dir, '.devpilot', 'state', f)))) { saved = dir; break; } const up = path.dirname(dir); if (up === dir) break; dir = up; }
+  if (saved && (!set || saved.length > set.length)) return { root: saved, noSettings: true };
+  return set ? { root: set, noSettings: false } : null;
+}
+export const settingsMissing = (root) => `The settings file ${path.join(root, '.devpilot', 'config.json')} is missing, but the project's saved state is in ${path.join(root, '.devpilot', 'state')}. Until the file is back, DevPilot records nothing there, and pushes, commits and branch changes are refused in Claude Code. Put it back from Git (git checkout -- .devpilot/config.json) or from a backup.`;
+
 export function createContext(root, { session = process.env.CLAUDE_CODE_SESSION_ID || 'terminal', now = () => Date.now(), config = null } = {}) {
   const store = new Store(root, { clock: now });
   let cached = null; let stamp = '';
@@ -48,15 +60,28 @@ export function createContext(root, { session = process.env.CLAUDE_CODE_SESSION_
       if (identity) { const me = claudeProcess(); if (me.pid) { if (start === undefined) start = processStart(me.pid); if (me.pid !== c.pid || (start !== null && (!Number.isFinite(c.start) || !sameStart(start, c.start)))) me.start = start; } Object.assign(c, me); } c.renewedAt = nowIso(now()); c.expires = nowIso(now() + ctx.config.continuation.leaseMinutes * 60_000);
     },
   };
+  store.check = (s) => { if (copyOf(ctx, s) === 'changed') fail('COPY_CHANGED', CHANGED); };
   return ctx;
 }
 
-const cloneFile = (ctx) => { const dir = path.join(ctx.root, '.git'); return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? path.join(dir, 'devpilot-id') : path.resolve(ctx.root, ctx.git.text(['rev-parse', '--git-path', 'devpilot-id'])); };
+const cloneFiles = new WeakMap();
+const cloneFile = (ctx) => { if (cloneFiles.has(ctx)) return cloneFiles.get(ctx); const f = cloneFileOf(ctx); cloneFiles.set(ctx, f); return f; };
+const cloneFileOf = (ctx) => { const dir = path.join(ctx.root, '.git'); return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? path.join(dir, 'devpilot-id') : path.resolve(ctx.root, ctx.git.text(['rev-parse', '--git-path', 'devpilot-id'])); };
 /** Ties the saved state to this copy of the repository. The ID lies in the Git folder, which is never cloned or committed. */
 export function markOwnState(ctx, d) { d.meta.copy = shortId(16); const f = cloneFile(ctx); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, `${d.meta.copy}\n`); }
-const cloneId = (ctx) => { try { return fs.readFileSync(cloneFile(ctx), 'utf8').trim(); } catch { return null; } };
+/** The ID in the Git folder: null when there is no such file (or no repository); an empty or unreadable file still counts as one. */
+const cloneId = (ctx) => { let f; try { f = cloneFile(ctx); } catch { return fs.existsSync(path.join(ctx.root, '.git')) ? '' : null; /* a repository whose Git folder cannot be found (SS-6) */ } try { return fs.readFileSync(f, 'utf8').trim(); } catch (e) { return ['ENOENT', 'ENOTDIR'].includes(e.code) ? null : ''; } };
 /** State that another copy of the repository saved, or that has no copy ID, is not this copy's: its approvals do not count. */
-export function foreignState(ctx) { const own = ctx.state.meta.copy; return !own || own !== cloneId(ctx); }
+export function foreignState(ctx) { return copyOf(ctx) !== 'own'; }
+/**
+ * Whose the saved state is. The ID file in the Git folder decides. "own": it carries this copy's ID. "foreign": this copy has
+ * no ID file, so it never had a state of its own; the state came with the repository, for example a colleague's clone with
+ * a committed .devpilot/state, and it is ignored. "changed": this copy had a state of its own, and the saved state does not
+ * carry its ID (it was replaced, or its ID was taken out), so work stops until the user looks (PV-13). Deleting both the
+ * ID file and the state's ID still looks foreign.
+ */
+export function copyOf(ctx, state = ctx.state) { const id = cloneId(ctx); const own = state?.meta?.copy; return own && own === id ? 'own' : id !== null ? 'changed' : 'foreign'; }
+export const CHANGED = 'This copy of the project had a saved state of its own, and the saved state now in .devpilot does not carry its ID, so DevPilot changes nothing until you look. Run "devpilot doctor" in your own terminal. If the state was replaced on purpose, put the earlier one back from a backup, or delete .devpilot/state and set the project up again with /devpilot:start.';
 export const FOREIGN = 'The saved state in .devpilot did not come from this copy of the project, so its approvals and settings do not count here. Look at it, delete .devpilot/state and set the project up again with /devpilot:start.';
 
 /** This computer, stored as a hash, not by name. A process number means something only on the computer that gave it. */

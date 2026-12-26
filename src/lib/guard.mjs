@@ -314,6 +314,7 @@ export function startsSession(command, budget = { n: 0, t0: performance.now() },
  */
 /** Changes of folder followed in one command; see reachesState. */
 export const MAX_MOVES = 64;
+const REMOVES = new Set(['rm', 'del', 'erase', 'rmdir', 'rd', 'unlink', 'shred', 'mv', 'move', 'ren', 'rename', 'remove-item', 'ri', 'move-item', 'mi', 'rename-item', 'rni']);
 export function reachesState(command, cwd, root, depth = 0, agent = false) {
   // In bash a backslash escapes the next letter (st\ate is state); on Windows it separates folders. Both readings count.
   if (depth === 0 && /\\/.test(String(command)) && reachesState(String(command).replace(/\\(.)/g, '$1'), cwd, root, 1, agent)) return true;
@@ -351,6 +352,8 @@ export function reachesState(command, cwd, root, depth = 0, agent = false) {
     const [first = '', second = ''] = rel.split(/[\\/]/);
     if (/^(?:state|inbox)$/i.test(first)) return true;
     if (reads || target) continue;
+    // Without its settings file the project is no longer found, so the file is not removed or moved by a command (SS-4).
+    if (/^config\.json$/i.test(first) && (firsts.some((f) => REMOVES.has(f)) || /\bgit(?:\.exe)?\b[^;&|\n]*\s(?:rm|mv)\b/i.test(String(command)))) return true;
     // Recorded design versions are written only by the engine, for everyone: an approval names their exact content.
     if (/^artifacts$/i.test(first)) return true;
     // An agent writes in .devpilot only in working copies and planning documents, never in the settings.

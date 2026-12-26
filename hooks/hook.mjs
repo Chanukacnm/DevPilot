@@ -8,7 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { clip, matchesAny, nowIso, redact, toPosix } from '../src/lib/util.mjs';
-import { continueSession, createContext, findRoot, foreignState, isCoordinator, leaseHeld, releaseCoordinator } from '../src/lib/context.mjs';
+import { continueSession, copyOf, createContext, isCoordinator, leaseHeld, projectRoot, releaseCoordinator } from '../src/lib/context.mjs';
 import { fullPath, reachesState, startsSession } from '../src/lib/guard.mjs';
 import { PR_PATH, WEB_PROGRAMS, webRequestChange } from '../src/lib/webrequest.mjs';
 import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
@@ -21,7 +21,7 @@ import { desktopNotices, takeNotices } from '../src/lib/notify.mjs';
 import { briefing, isContinuePrompt, stopDecision } from '../src/lib/continuation.mjs';
 import { autoRefreshKnowledge } from '../src/lib/knowledge.mjs';
 
-const out = (v) => { process.stdout.write(JSON.stringify(v)); };
+let said = false; const out = (v) => { said = true; process.stdout.write(JSON.stringify(v)); };
 const context = (event, text) => { if (text) out({ hookSpecificOutput: { hookEventName: event, additionalContext: text } }); };
 const deny = (reason) => out({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
 
@@ -45,6 +45,8 @@ const sendsAnswer = (input) => looksLikeAnswer(JSON.stringify(input)) || texts(i
 const bump = (ctx, key) => ctx.store.transact((d) => { d.meta.metrics = { ...d.meta.metrics, [key]: (d.meta.metrics?.[key] ?? 0) + 1 }; });
 
 const STATE = /(^|\/)\.devpilot\/(?!docs\/)/i;
+/** The copy ID in the Git folder (context.mjs). It decides whose the saved state is, so no tool writes it. */
+const ID_FILE = /(^|\/)devpilot-id(?::.*)?$/i; // also a Windows stream name of it (devpilot-id::$DATA)
 // Branch continuity (BR-1): while DevPilot runs, no session or agent creates, switches, renames, copies or deletes a branch
 // (here or on a remote), makes or moves a worktree, writes a branch ref or HEAD by command (update-ref, symbolic-ref, a
 // fetch into a local branch, branch -f, rebase --update-refs), starts a bisect, or pushes, and no EnterWorktree or agent with
@@ -733,7 +735,7 @@ const handlers = {
     if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
       const file = input.file_path ?? input.notebook_path; if (!file) return;
       const rel = toPosix(path.relative(fullPath(ctx.root), fullPath(path.resolve(e.cwd ?? ctx.root, file))));
-      if (STATE.test(`/${rel}`) && !(agent ? /^\.devpilot\/worktrees\//i : /^\.devpilot\/(worktrees\/|config\.json$)/i).test(rel)) return deny('DevPilot keeps its records here and changes them only itself. Use the "devpilot" command.');
+      if ((STATE.test(`/${rel}`) && !(agent ? /^\.devpilot\/worktrees\//i : /^\.devpilot\/(worktrees\/|config\.json$)/i).test(rel)) || ID_FILE.test(rel)) return deny('DevPilot keeps its records here and changes them only itself. Use the "devpilot" command.');
       const w = agent ? settleAgent(ctx, agent, path.resolve(e.cwd ?? ctx.root, file)) ?? last(ctx, agent) : null;
       if ((!w || w.untracked) && /^devpilot:/.test(String(e.agent_type ?? '')) && active(ctx)) return deny('This agent has no current assignment of DevPilot, so it changes nothing. Stop and say so in one sentence.');
       if (!w || w.untracked) return;
@@ -886,17 +888,79 @@ function watched(raw, e, root) {
 if (CHILD && Number(process.env.DEVPILOT_HOOK_TEST_DELAY_MS) > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(Number(process.env.DEVPILOT_HOOK_TEST_DELAY_MS), 60_000));
 // The tools of an agent of the plugin that are refused when its step cannot be checked.
 const GUARDED = ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell', 'Monitor', ...WEB];
+/**
+ * PV-13: the saved state cannot be used. It cannot be loaded (an unreadable journal entry, a newer schema), or this copy had
+ * a state of its own and the saved one does not carry its ID. Nothing is recorded then. Unless the last checked state shows
+ * DevPilot clearly off (turned off, with no restriction of the user and no request waiting, as for W4-11), nothing in any
+ * session pushes, commits or otherwise changes the history or a branch, changes a pull request, starts another Claude Code
+ * session or writes to .devpilot; an agent of the plugin changes nothing. Reading, "devpilot doctor" and "devpilot status"
+ * stay allowed. Until the state carries a check of its own (DP-027b), a state that only says it is off is believed.
+ */
+const clearlyOff = (s) => { const a = s?.meta?.activation; return !!a && a.status !== 'ACTIVE' && ![a.restrictions].flat().some((r) => r?.owner === 'user') && !Object.values(s.approvals ?? {}).some((q) => q?.status === 'pending'); };
+const STOPPED_WAY = 'The user runs "devpilot doctor" in their own terminal to see what is wrong and how to go on.';
+/** Why the state cannot be used, as a session is told it. The restore command is not named: only the user decides to go back. */
+const stoppedText = (s) => (s.code === 'JOURNAL_CORRUPT' ? (/unreadable entry after sequence \S+/.exec(s.message) ? `its journal has an ${/unreadable entry after sequence \S+/.exec(s.message)[0]}` : 'its journal is missing or shorter than it was') : s.code === 'SCHEMA_NEWER' ? s.message : `it cannot be read (${s.code})`);
+function unusable(ctx, e, l, why) {
+  // "Off" is believed only when the unread part of the journal says nothing about activation, restrictions or requests (SS-1).
+  if (clearlyOff(l.state) && !l.stopped?.unread) return;
+  const reason = `DevPilot cannot use its saved state (${clip(redact(why), 300)})`;
+  if (event === 'session-start') return out({ systemMessage: `${reason}. Until that is put right, pushes, commits, branch changes, other sessions started from a command and changes to .devpilot are refused in this project. ${STOPPED_WAY}` });
+  if (event === 'user-prompt') { if (parseAnswer(typed(e.prompt))) out({ decision: 'block', reason: `${reason}, so this answer was not recorded. Nothing was approved or rejected. ${STOPPED_WAY} Then type the answer again.` }); return; }
+  if (event === 'post-tool') { if (e.tool_name === 'AskUserQuestion' && Object.keys(e.tool_response?.answers ?? {}).some((q) => /\bA-\d{1,6}\b/.test(q))) context('PostToolUse', `Not recorded: ${reason}. Nothing was approved or rejected. ${STOPPED_WAY}`); return; }
+  if (event !== 'pre-tool') return;
+  const tool = e.tool_name; const input = e.tool_input ?? {}; const no = (what) => deny(`${reason}, so ${what}. ${STOPPED_WAY}`);
+  if (/^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(tool)) return no('this agent changes nothing. Stop and say so in one sentence');
+  if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
+    const file = input.file_path ?? input.notebook_path; if (!file) return;
+    const rel = toPosix(path.relative(fullPath(ctx.root), fullPath(path.resolve(e.cwd ?? ctx.root, file))));
+    // The user's own session may still put its settings right; they hold no restriction and no approval.
+    if ((STATE.test(`/${rel}`) && !(!e.agent_id && /^\.devpilot\/config\.json$/i.test(rel))) || ID_FILE.test(rel)) return no('nothing in .devpilot and no copy ID is changed');
+    return;
+  }
+  if (tool === 'AskUserQuestion') { if (input.answers && Object.keys(input.answers).length) deny('Only the user answers questions. Ask again without answers.'); return; }
+  if (['CronCreate', 'ScheduleWakeup', 'SendMessage', 'RemoteTrigger'].includes(tool)) { if (sendsAnswer(input)) deny('An answer to an approval request can only be typed or chosen by the user. It cannot be scheduled or sent.'); return; }
+  if (tool === 'EnterWorktree' || (['Agent', 'Task'].includes(tool) && input.isolation === 'worktree')) return no('no worktree is made');
+  if (!SHELL.includes(tool)) return;
+  const c = String(input.command ?? '');
+  if (c.length > HUGE || tooLong(c) || tooLongState(c)) return no('a command this long is not run');
+  if (encodedHidden(c, tool)) return no('a command whose PowerShell part cannot be read is not run');
+  if (/\bdoctor\b[^;&|]*--(?:restore-snapshot|repair)/i.test(c)) return no('its saved state is not put back from this session');
+  let change = null; prKinds = true; try { change = branchChange(c, 0, false, true, tool); } finally { prKinds = false; pushStops = true; }
+  change ||= branchChange(c, 0, false, false, tool);
+  if (change || doubtful(c, tool, true)) return no('nothing in this session pushes, commits or otherwise changes the history or a branch, or changes a pull request');
+  if (startsSession(c)) return no('no other Claude Code session is started from a command');
+  if (forged(c) || reachesState(c, e.cwd, ctx.root, 0, !!e.agent_id)) return no('its saved state and hooks are not used from the command line');
+}
 // Shorter than the time limits in hooks.json, so that a hook can still say what went wrong.
 const WAIT = { 'user-prompt': 40_000, 'agent-stop': 40_000 };
 const event = process.argv[2]; let root = null; let e = {};
 try {
   const raw = fs.readFileSync(0, 'utf8'); e = raw.trim() ? JSON.parse(raw) : {};
-  root = findRoot(e.cwd ?? process.cwd()) ?? (process.env.CLAUDE_PROJECT_DIR ? findRoot(process.env.CLAUDE_PROJECT_DIR) : null);
+  // A project whose settings file is gone still has its saved state, and that state stops work as one that cannot be read (SS-4, SS-9).
+  const found = projectRoot(e.cwd ?? process.cwd()) ?? (process.env.CLAUDE_PROJECT_DIR ? projectRoot(process.env.CLAUDE_PROJECT_DIR) : null);
+  root = found?.root ?? null; const noSettings = !!found?.noSettings;
   if (root && handlers[event] && !watched(raw, e, root)) { const ctx = createContext(root, { session: e.session_id }); ctx.store.lockWaitMs = CHILD ? 5_000 : WAIT[event] ?? 8_000; /* a child gives up on the lock before the watchdog stops it */ if (ctx.store.exists) {
+    // State that cannot be loaded, or that is not this copy's own although this copy had one, stops work (PV-13).
+    const l = ctx.store.loadAny(); const copy = copyOf(ctx, l.state);
+    let settings = noSettings ? 'its settings file .devpilot/config.json is missing' : null; if (!settings) { try { void ctx.config; } catch (x) { settings = `its settings file .devpilot/config.json cannot be used: ${x.message}`; } }
+    if (copy !== 'foreign' && (l.stopped || copy === 'changed' || settings)) {
+      const why = l.stopped ? stoppedText(l.stopped) : copy === 'changed' ? 'this copy of the project had a saved state of its own, and the saved state now in .devpilot does not carry its ID' : settings;
+      try {
+        unusable(ctx, e, l, why);
+        // Where nothing was refused or said, the problem is still shown to the user, without blocking, as a failed hook is.
+        if (!said) { process.stderr.write(`DevPilot hook "${event}" failed: DevPilot cannot use its saved state (${redact(why)})\n`); process.exitCode = 1; }
+      } catch (x) {
+        // A check that fails here refuses what it guards, for every session; it never lets it through.
+        const why = `DevPilot cannot use its saved state, and this step could not be checked (${clip(redact(x.message), 200)}). ${STOPPED_WAY}`;
+        if (event === 'pre-tool' && [...GUARDED, 'EnterWorktree', 'Agent', 'Task'].includes(e.tool_name)) deny(why);
+        else if (event === 'user-prompt' && looksLikeAnswer(typed(e.prompt))) out({ decision: 'block', reason: `${why} Nothing was approved or rejected.` });
+        else throw x;
+      }
+    }
+    else if (copy === 'own') handlers[event](ctx, e);
     // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
-    if (!foreignState(ctx)) handlers[event](ctx, e);
     // The copy ID of an active project is gone or changed: an agent of the plugin changes nothing until "devpilot doctor" has looked.
-    else if (event === 'pre-tool' && ctx.state.meta.copy && ctx.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(e.tool_name)) deny('The saved state of DevPilot does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
+    else if (event === 'pre-tool' && l.state.meta?.copy && l.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(e.tool_name)) deny('The saved state of DevPilot does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
     else if (event === 'session-start') out({ systemMessage: 'DevPilot: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
   } }
 } catch (err) {

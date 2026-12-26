@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DevPilotError, clip, fail, hashOf, insideRoot, nowIso, readJson, redact, redactDeep, writeJson } from '../src/lib/util.mjs';
-import { FOREIGN, claimCoordinator, createContext, findRoot, foreignState, releaseCoordinator } from '../src/lib/context.mjs';
+import { CHANGED, FOREIGN, claimCoordinator, copyOf, createContext, findRoot, foreignState, projectRoot, releaseCoordinator, settingsMissing } from '../src/lib/context.mjs';
 import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages, workflowStages } from '../src/lib/bootstrap.mjs';
 import { activate, deactivate, inspectPlugins, requestRestrictionRelease, restrict, unrestrict } from '../src/lib/activation.mjs';
 import { advance, reconcile, run, saveCheckpoint, setRun } from '../src/lib/engine.mjs';
@@ -66,7 +66,7 @@ const write = (s) => process.stdout.write(`${s}\n`);
 const print = (s) => write(redact(s));
 const json = (v) => write(JSON.stringify(redactDeep(v), null, 2));
 const show = (v, text) => (flags.json ? json(v) : print(text));
-const project = () => { const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet. Run /devpilot:start or /devpilot:init.'); const ctx = createContext(root); if (!ctx.store.exists) fail('NOT_INITIALISED', 'This folder has settings but is not set up on this computer yet. Run /devpilot:start or /devpilot:init.'); if (foreignState(ctx)) fail('FOREIGN_STATE', FOREIGN); return ctx; };
+const project = () => { const orphan = projectRoot(process.cwd()); if (orphan?.noSettings) fail('SETTINGS_MISSING', settingsMissing(orphan.root)); const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet. Run /devpilot:start or /devpilot:init.'); const ctx = createContext(root); if (!ctx.store.exists) fail('NOT_INITIALISED', 'This folder has settings but is not set up on this computer yet. Run /devpilot:start or /devpilot:init.'); const copy = copyOf(ctx); if (copy === 'changed') fail('COPY_CHANGED', CHANGED); if (copy !== 'own') fail('FOREIGN_STATE', FOREIGN); return ctx; };
 /** Active by itself only the first time. What the user turned off stays off until they turn it on. */
 const ensureActive = (ctx) => { const a = ctx.state.meta.activation; if (a?.status === 'INACTIVE') fail('INACTIVE', 'DevPilot was turned off for this project. The user can turn it on with /devpilot:activate.'); if (a?.status !== 'ACTIVE') activate(ctx); };
 const need = (v, what) => v || fail('USAGE', `${what} is missing. See: devpilot help`);
@@ -324,7 +324,7 @@ const commands = {
     if (sub === 'export') { const r = exportAudit(ctx, { since: str(flags.since) || null, out: str(flags.out) || null }); show(r, `${r.records} action(s)${r.since ? ` since ${r.since}` : ''} written to ${r.file}${r.retentionDays ? ` (audit.retentionDays: ${r.retentionDays})` : ''}\nChain: ${r.chain.ok ? 'intact' : `${r.chain.breaks} break(s). See: devpilot audit verify`}. Head hash: ${r.chain.head ?? 'none yet'}`); return; }
     fail('USAGE', 'Use: devpilot audit verify [--anchor <hash>]   or: devpilot audit export [--since <ISO time>] [--out <file>]');
   },
-  async doctor() { const root = findRoot(process.cwd()); const r = await doctor(root ? createContext(root) : null, { repair: !!flags.repair, restore: !!flags['restore-snapshot'] }); show(r, r.map((c) => `${c.ok === true ? 'ok     ' : c.ok === false ? 'PROBLEM' : 'note   '} ${c.name}: ${c.text}`).join('\n')); if (r.some((c) => c.ok === false)) process.exitCode = 1; },
+  async doctor() { const found = projectRoot(process.cwd()); const root = found && !found.noSettings ? found.root : null; const r = await doctor(root ? createContext(root) : null, { orphan: found?.noSettings ? found.root : null, repair: !!flags.repair, restore: !!flags['restore-snapshot'] }); show(r, r.map((c) => `${c.ok === true ? 'ok     ' : c.ok === false ? 'PROBLEM' : 'note   '} ${c.name}: ${c.text}`).join('\n')); if (r.some((c) => c.ok === false)) process.exitCode = 1; },
   scan() { const ctx = project(); const r = scanRepository(ctx); print(JSON.stringify(r, null, 2)); if (!r.ok) process.exitCode = 1; },
   checkpoint() { const ctx = project(); const v = ctx.store.verify(); saveCheckpoint(ctx, 'saved with "devpilot checkpoint"', 'Checkpoint saved'); writeDocuments(ctx); print(v.ok ? `Saved. ${v.entries} entries, all intact.` : `Saved, with problems: ${v.problems.join('; ')}`); },
   // CI/CD for the project in this folder, which need not be set up for DevPilot. A dry run unless --write, which only creates new files.
