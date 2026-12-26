@@ -320,16 +320,22 @@ export function askAboutGates(ctx, d, emit) {
   }
 }
 
-/** Clear a gate that needs outside evidence. Security, acceptance, release and production gates can only be cleared by a user approval. */
+/**
+ * Clear a gate that needs outside evidence. Security, acceptance, release and production gates can only be cleared by a user
+ * approval. An approval, whatever the kind of gate, counts only when it is approved and was asked for this gate as it is now:
+ * the request of a gate that was renamed or changed since clears nothing (DP-027).
+ */
 export function clearGate(ctx, d, emit, gateId, { evidence, approval = null }) {
   for (const it of Object.values(d.items)) {
     const g = it.gates?.find((x) => x.id === gateId);
     if (!g) continue;
     if (g.status === 'cleared') return g;
-    if (BY_USER.has(g.kind)) {
-      const a = d.approvals[approval];
-      if (!a || a.status !== 'approved' || a.binding !== gateBinding(it, g)) fail('NEEDS_USER', `${gateId} can only be cleared by the user. Ask with: devpilot gate request ${gateId}`);
-    } else if (!evidence) fail('NO_EVIDENCE', `Give the evidence that ${gateId} is met.`);
+    if (approval !== null) {
+      const a = Object.hasOwn(d.approvals, approval) ? d.approvals[approval] : null;
+      const why = !a ? `there is no approval ${clip(String(approval), 40)}` : a.status !== 'approved' ? `${a.id} is ${a.status}, not approved` : a.kind !== 'gate' || a.gate !== gateId ? `${a.id} was not asked for ${gateId}` : a.binding !== gateBinding(it, g) ? `${a.id} was asked for ${gateId} as it was before ("${clip(a.title ?? '', 120)}"); the gate is now "${clip(g.title ?? '', 120)}"` : '';
+      if (why) fail('STALE_APPROVAL', `${gateId} stays open: ${why}. Ask again with: devpilot gate request ${gateId}`);
+    } else if (BY_USER.has(g.kind)) fail('NEEDS_USER', `${gateId} can only be cleared by the user. Ask with: devpilot gate request ${gateId}`);
+    else if (!evidence) fail('NO_EVIDENCE', `Give the evidence that ${gateId} is met.`);
     Object.assign(g, { status: 'cleared', evidence: clip(evidence ?? `Approved in ${approval}`, 1000), at: nowIso(ctx.now()) });
     if (g.kind === 'production' && it.activation === 'gated' && !it.gates.some((x) => x.kind === 'production' && x.status !== 'cleared')) move(it, 'activation', 'approved', gateId, ctx.now());
     emit('gate.cleared', { item: it.id, summary: `${gateId}: ${g.title}` });
