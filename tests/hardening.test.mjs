@@ -103,7 +103,7 @@ test('personal access tokens are found and hidden in the forms that tools use', 
 test('state without the ID of this copy is never taken over, whatever it says about its age', (t) => {
   const cli = (root, ...args) => spawnSync(process.execPath, [path.join(ROOT, 'bin/devpilot.mjs'), ...args], { cwd: root, encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '' } });
   for (const createdAt of ['2020-01-01T00:00:00.000Z', '2999-01-01T00:00:00.000Z']) {
-    const { root, ctx } = makeProject(t); ctx.store.transact((d) => { delete d.meta.copy; d.meta.createdAt = createdAt; }); fs.rmSync(path.join(root, '.git', 'devpilot-id'), { force: true });
+    const { root, ctx } = makeProject(t); ctx.store.transact((d) => { delete d.meta.copy; delete d.meta.place; d.meta.createdAt = createdAt; }); /* a state that knows its folder is this folder's (SS-12) */ fs.rmSync(path.join(root, '.git', 'devpilot-id'), { force: true });
     assert.equal(foreignState(createContext(root)), true);
     for (const cmd of [['next'], ['resume'], ['deactivate']]) { const r = cli(root, ...cmd); assert.notEqual(r.status, 0, cmd[0]); assert.match(r.stderr + r.stdout, /did not come from this copy/, cmd[0]); }
     assert.equal(fs.existsSync(path.join(root, '.git', 'devpilot-id')), false, 'nothing was taken over');

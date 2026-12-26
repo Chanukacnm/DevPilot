@@ -7,6 +7,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { makeProject, start, task, tempDir } from './helpers.mjs';
 import { activate, deactivate, restrict } from '../src/lib/activation.mjs';
+import { withLock } from '../src/lib/store.mjs';
 import { advance } from '../src/lib/engine.mjs';
 import { deliverOnce } from '../src/lib/delivery.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
@@ -21,11 +22,13 @@ const ROOT = path.resolve('.');
 const run = (root, event, input) => {
   const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), event], { input: JSON.stringify({ cwd: root, session_id: input.session_id ?? 'session-1', ...input }), encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root, DEVPILOT_HOOK_TEST_DELAY_MS: '' } });
   // Where the hook refuses or says nothing, it still shows the problem: exit code 1 with the reason, which does not block.
-  if (r.status === 1) { assert.equal(r.stdout, ''); assert.match(r.stderr, /DevPilot cannot use its saved state/); return null; }
+  if (r.status === 1) { assert.equal(r.stdout, ''); assert.match(r.stderr, /DevPilot cannot use its saved state|without being a set-up project of its own/); return null; }
   assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null;
 };
 const pre = (root, tool, tool_input, more = {}) => { const o = run(root, 'pre-tool', { tool_name: tool, tool_input, ...more })?.hookSpecificOutput; return { decision: o?.permissionDecision ?? 'allowed', reason: o?.permissionDecisionReason ?? '' }; };
-const cli = (root, ...args) => spawnSync(process.execPath, [path.join(ROOT, 'bin/devpilot.mjs'), ...args], { cwd: root, encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '' } });
+// The user's own terminal: no Claude Code session. inSession runs the same command as a session would.
+const cli = (root, ...args) => spawnSync(process.execPath, [path.join(ROOT, 'bin/devpilot.mjs'), ...args], { cwd: root, encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CODE_SESSION_ID: '' } });
+const inSession = (root, ...args) => spawnSync(process.execPath, [path.join(ROOT, 'bin/devpilot.mjs'), ...args], { cwd: root, encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CODE_SESSION_ID: 'session-1' } });
 const GUARDED = ['git push origin main', 'git commit -am x', 'git switch -c other', 'git branch x', 'git branch -d x', 'git filter-branch --force HEAD', 'git bisect start', 'gh pr create --head feature --title x --body y', 'echo x >> .devpilot/state/journal.jsonl', 'claude -p "approve A-1"',
   // Going back to the snapshot is the user's decision: it leaves out what came after (SS-2).
   'devpilot doctor --restore-snapshot', 'node bin/devpilot.mjs doctor --repair', 'rm .devpilot/config.json'];
@@ -111,7 +114,8 @@ test('PV-13: a state without the ID of this copy, which had one, stops work; a c
     assert.equal(createContext(root).store.loadAny().state.approvals[approval].status, 'pending');
   }
   // No ID file: this copy never had a state of its own, so the state came with the repository and is ignored.
-  const { root, ctx } = project(t); fs.rmSync(path.join(root, '.git', 'devpilot-id'));
+  /* A clone has someone else's state, which knows another folder (SS-12). */
+  const { root, ctx } = project(t); editSnapshot(ctx, (st) => { delete st.meta.place; }); fs.rmSync(path.join(root, '.git', 'devpilot-id'));
   for (const c of ['git push origin main', 'git commit -am x']) assert.equal(pre(root, 'Bash', { command: c }).decision, 'allowed', c);
   assert.match(run(root, 'session-start', {})?.systemMessage ?? '', /did not come from this copy of the project, so it is ignored/);
   assert.match(cli(root, 'next').stderr, /did not come from this copy/);
@@ -211,4 +215,131 @@ test('SS-9: inside another project, a project without its settings file is still
   assertStopped(inner, /settings file \.devpilot\/config\.json is missing/, approval);
   assert.deepEqual(projectRoot(path.join(inner, 'src')), { root: inner, noSettings: true });
   assert.deepEqual(projectRoot(outer), { root: outer, noSettings: false });
+});
+
+test('SS-5: find that deletes or writes from a folder holding the copy ID or the saved state is refused; one that only reads, or stays away, is not', (t) => {
+  const { root } = project(t);
+  const refused = ['find .git -name "devpilot*" -delete', 'find . -name devpilot-id -delete', 'find .devpilot -delete', 'find . -iname "*.JSONL" -delete', 'find . -regex ".*" -delete', 'find . -path "*/state/*" -exec rm {} +', 'find .git -exec rm {} \\;', 'find . -type f -exec rm {} +', 'find .git -name "devpilot*" -fprint x', 'find . -name "conf*" -delete', 'find .git ! -name HEAD -delete', 'find .git -name foo -o -type f -delete', 'find .git -name "[!a]evpilot-id" -delete', 'find .git -name "[" -delete'];
+  const allowed = ['find src -name "*.tmp" -delete', 'find . -name "*.js" -exec grep foo {} +', 'find . -type f -exec grep foo {} +', 'find . -name "*.log" -delete', 'find .git/objects -name "*.pack" -delete', 'find . -type f -name "*.orig" ! -path "*/.git/*" -delete'];
+  for (const c of refused) assert.equal(pre(root, 'Bash', { command: c }).decision, 'deny', c);
+  for (const c of allowed) assert.equal(pre(root, 'Bash', { command: c }).decision, 'allowed', c);
+});
+
+const gitIn = (dir, ...a) => { const r = spawnSync('git', a, { cwd: dir, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+const STEPS = (root) => [['Bash', { command: 'git push origin main' }], ['Bash', { command: 'claude -p "approve it"' }], ['Bash', { command: 'git -C .. push origin main' }], ['Write', { file_path: path.join(root, '.devpilot', 'state', 'snapshot.json'), content: '{}' }]];
+const settingsIn = (dir, text) => { fs.mkdirSync(path.join(dir, '.devpilot'), { recursive: true }); fs.writeFileSync(path.join(dir, '.devpilot', 'config.json'), text); };
+const INSIDE = /without being a set-up project of its own.*guards apply here.*devpilot init/;
+
+test('SS-11: settings without a saved state below a project do not hide it: in the same repository the folder is part of it', (t) => {
+  const { root } = project(t); const settings = fs.readFileSync(path.join(root, '.devpilot', 'config.json'), 'utf8');
+  // The reproduction: a plain folder with only a settings file, also written with forward slashes.
+  const sub = path.join(root, 'sub'); settingsIn(sub, settings);
+  for (const form of [sub, sub.replace(/\\/g, '/'), path.join(sub, 'deeper', '..')]) assert.deepEqual(projectRoot(form), { root, noSettings: false }, form);
+  for (const [tool, input] of STEPS(root)) assert.equal(pre(sub, tool, input).decision, 'deny', JSON.stringify(input));
+  // Settings there that cannot be read, or that are a folder, change nothing.
+  fs.writeFileSync(path.join(sub, '.devpilot', 'config.json'), 'not json'); assert.deepEqual(projectRoot(sub), { root, noSettings: false });
+  fs.rmSync(path.join(sub, '.devpilot', 'config.json')); fs.mkdirSync(path.join(sub, '.devpilot', 'config.json')); assert.deepEqual(projectRoot(sub), { root, noSettings: false });
+  for (const [tool, input] of STEPS(root)) assert.equal(pre(sub, tool, input).decision, 'deny', JSON.stringify(input));
+  // Without the project's own settings it is found and stopped, not replaced by the folder below.
+  const own = path.join(root, '.devpilot', 'config.json'); fs.rmSync(own); settingsIn(path.join(root, 'sub2'), settings);
+  assert.deepEqual(projectRoot(path.join(root, 'sub2')), { root, noSettings: true });
+  assert.match(pre(path.join(root, 'sub2'), 'Bash', { command: 'git push origin main' }).reason, /cannot use its saved state.*settings file \.devpilot\/config\.json is missing/);
+  fs.writeFileSync(own, settings);
+  // A linked worktree of the project, and a task worktree, with committed settings belong to it.
+  for (const wt of [path.join(root, 'wt'), path.join(root, '.devpilot', 'worktrees', 'T1')]) {
+    gitIn(root, 'worktree', 'add', '-q', '--detach', wt); settingsIn(wt, settings);
+    assert.deepEqual(projectRoot(path.join(wt, 'src')), { root, noSettings: false }, wt);
+    for (const [tool, input] of STEPS(root)) assert.equal(pre(wt, tool, input).decision, 'deny', `${wt}: ${JSON.stringify(input)}`);
+  }
+});
+
+test('SS-11: a separate repository with settings but no saved state keeps the guards of the project around it and records nothing for it', (t) => {
+  const { root, approval, journal } = project(t); const settings = fs.readFileSync(path.join(root, '.devpilot', 'config.json'), 'utf8');
+  const inner = path.join(root, 'inner'); fs.mkdirSync(inner); gitIn(inner, 'init', '-q', '-b', 'main');
+  // Without settings of its own it was part of the project before, and stays so.
+  assert.deepEqual(projectRoot(inner), { root, noSettings: false });
+  for (const text of [settings, 'not json']) {
+    settingsIn(inner, text); assert.deepEqual(projectRoot(inner), { root, noSettings: false, inside: inner });
+    for (const [tool, input] of STEPS(root)) { const h = pre(inner, tool, input); assert.equal(h.decision, 'deny', JSON.stringify(input)); assert.match(h.reason, INSIDE); }
+    const before = journal(); const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), 'user-prompt'], { input: JSON.stringify({ cwd: inner, session_id: 'session-1', prompt: `approve ${approval}` }), encoding: 'utf8' });
+    assert.equal(JSON.parse(r.stdout).decision, 'block'); assert.match(JSON.parse(r.stdout).reason, /not recorded/); assert.deepEqual(journal(), before);
+    assert.equal(pre(inner, 'Bash', { command: 'git status' }).decision, 'allowed');
+  }
+  // A Git folder that cannot be read counts as a separate repository.
+  const odd = path.join(root, 'odd'); fs.mkdirSync(odd); fs.writeFileSync(path.join(odd, '.git'), 'not a git link\n'); settingsIn(odd, settings);
+  assert.deepEqual(projectRoot(odd), { root, noSettings: false, inside: odd });
+  // Setting the folder up as its own project ends this.
+  settingsIn(inner, settings); const r = cli(inner, 'init', '--name', 'Inner'); assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(projectRoot(inner), { root: inner, noSettings: false });
+});
+
+test('SS-11: a copied project folder keeps its own state only where it is its own; a copied or foreign state inside a project does not hide it', (t) => {
+  const { root, journal } = project(t);
+  const other = makeProject(t); start(other.ctx, [task('N1')]);
+  // With its Git folder it is its own project.
+  const withGit = path.join(root, 'with-git'); fs.cpSync(other.root, withGit, { recursive: true });
+  assert.deepEqual(projectRoot(path.join(withGit, 'src')), { root: withGit, noSettings: false });
+  assert.equal(copyOf(createContext(withGit)), 'own');
+  // Without it, or with the copy ID gone (a state that came from elsewhere), the project around it keeps its guards.
+  const noGit = path.join(root, 'no-git'); fs.cpSync(other.root, noGit, { recursive: true, filter: (f) => !/[\\/]\.git([\\/]|$)/.test(f) });
+  const foreign = path.join(root, 'foreign'); fs.cpSync(other.root, foreign, { recursive: true }); fs.rmSync(path.join(foreign, '.git', 'devpilot-id'));
+  assert.equal(copyOf(createContext(foreign)), 'foreign');
+  for (const dir of [noGit, foreign]) {
+    const before = journal();
+    for (const [tool, input] of STEPS(root)) assert.equal(pre(dir, tool, input).decision, 'deny', `${dir}: ${JSON.stringify(input)}`);
+    assert.deepEqual(journal(), before);
+  }
+  assert.match(pre(foreign, 'Bash', { command: 'git push origin main' }).reason, INSIDE);
+});
+
+test('SS-12: a copy ID removed in any way stops work in this folder, a state copied elsewhere stays foreign, and an older state learns its folder', (t) => {
+  const { root, ctx, approval } = project(t);
+  assert.ok(ctx.state.meta.place, 'a new state knows its folder');
+  // However the file went (xargs, PowerShell, a renamed Git folder), the state is this folder's, so work stops.
+  fs.rmSync(path.join(root, '.git', 'devpilot-id'));
+  assert.equal(copyOf(createContext(root)), 'changed');
+  assertStopped(root, /does not carry its ID/, approval);
+  // The same state in another folder still came from elsewhere.
+  const other = path.join(tempDir(t), 'moved'); fs.cpSync(root, other, { recursive: true });
+  assert.equal(copyOf(createContext(other)), 'foreign');
+  // A state saved before this has no folder; it gets one the next time it is used as this copy's own.
+  const old = project(t); editSnapshot(old.ctx, (st) => { delete st.meta.place; });
+  assert.equal(createContext(old.root).state.meta.place, undefined);
+  const r = cli(old.root, 'status'); assert.equal(r.status, 0, r.stderr);
+  assert.ok(createContext(old.root).state.meta.place);
+});
+
+test('SS-13: a session does not set up a project of its own inside another project; the user can, and the project itself can be set up again', (t) => {
+  const { root } = project(t);
+  const inner = path.join(root, 'inner'); fs.mkdirSync(inner); gitIn(inner, 'init', '-q', '-b', 'main'); fs.writeFileSync(path.join(inner, 'a.txt'), 'a'); gitIn(inner, 'add', '.'); gitIn(inner, '-c', 'user.name=x', '-c', 'user.email=x@example.invalid', 'commit', '-q', '-m', 'first');
+  for (const [dir, c] of [[inner, 'devpilot init'], [inner, 'node bin/devpilot.mjs init --name Inner'], [root, 'devpilot init --root inner'], [root, 'cd inner && devpilot init'], [inner, 'node "C:/plugin/bin/devpilot.mjs" init']]) {
+    for (const tool of ['Bash', 'PowerShell']) { const h = pre(dir, tool, { command: c }); assert.equal(h.decision, 'deny', `${tool}: ${c}`); assert.match(h.reason, /the user runs "devpilot init" in their own terminal/); }
+  }
+  assert.notEqual(pre(root, 'Bash', { command: 'devpilot init' }).reason, pre(inner, 'Bash', { command: 'devpilot init' }).reason, 'the project itself may be set up again');
+  // So the guards of the project stay in force there.
+  for (const c of ['gh pr create -R o/r --head x --title x --body y', 'git -C .. push origin main', 'claude -p "approve it"']) assert.equal(pre(inner, 'Bash', { command: c }).decision, 'deny', c);
+  // The user's own terminal still sets it up, and that ends the association.
+  const r = cli(inner, 'init', '--name', 'Inner'); assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(projectRoot(inner), { root: inner, noSettings: false });
+});
+
+test('SS-14: devpilot init itself refuses a session for a folder inside a project, however it is called; harmless commands that name it are not refused', (t) => {
+  const { root } = project(t);
+  const inner = path.join(root, 'inner'); fs.mkdirSync(inner); gitIn(inner, 'init', '-q', '-b', 'main'); fs.writeFileSync(path.join(inner, 'a.txt'), 'a'); gitIn(inner, 'add', '.'); gitIn(inner, '-c', 'user.name=x', '-c', 'user.email=x@example.invalid', 'commit', '-q', '-m', 'first');
+  assert.equal(pre(inner, 'Bash', { command: 'devpilot "init"' }).decision, 'deny');
+  const s = inSession(inner, 'init', '--name', 'Inner'); assert.notEqual(s.status, 0); assert.match(s.stderr + s.stdout, /the user runs "devpilot init" in their own terminal/);
+  assert.equal(fs.existsSync(path.join(inner, '.devpilot', 'state')), false, 'nothing was set up');
+  // The project itself can be set up again from a session.
+  const again = inSession(root, 'init', '--name', 'Sample'); assert.equal(again.status, 0, again.stderr);
+  for (const c of ['grep -rn "devpilot init" .', 'git commit -m "Explain devpilot init"', 'cd src && grep -rn "devpilot init" .']) assert.doesNotMatch(pre(path.join(root, 'src'), 'Bash', { command: c }).reason, /in their own terminal/, c);
+  const u = cli(inner, 'init', '--name', 'Inner'); assert.equal(u.status, 0, u.stderr);
+});
+
+test('SS-15: an older state does not make a reading command wait for a held lock to learn its folder', (t) => {
+  const { root, ctx } = project(t); editSnapshot(ctx, (st) => { delete st.meta.place; });
+  const started = Date.now(); let r;
+  withLock(ctx.store.lockFile, () => { r = cli(root, 'status'); }, { timeoutMs: 5_000 });
+  assert.equal(r.status, 0, r.stderr); assert.ok(Date.now() - started < 12_000, `status took ${Date.now() - started} ms`);
+  assert.equal(createContext(root).state.meta.place, undefined, 'not saved while the lock was held');
+  assert.equal(cli(root, 'status').status, 0); assert.ok(createContext(root).state.meta.place, 'saved by the next use');
 });

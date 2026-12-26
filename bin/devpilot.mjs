@@ -6,7 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DevPilotError, clip, fail, hashOf, insideRoot, nowIso, readJson, redact, redactDeep, writeJson } from '../src/lib/util.mjs';
-import { CHANGED, FOREIGN, claimCoordinator, copyOf, createContext, findRoot, foreignState, projectRoot, releaseCoordinator, settingsMissing } from '../src/lib/context.mjs';
+import { CHANGED, FOREIGN, claimCoordinator, copyOf, createContext, findRoot, foreignState, markPlace, projectRoot, releaseCoordinator, settingsMissing } from '../src/lib/context.mjs';
 import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages, workflowStages } from '../src/lib/bootstrap.mjs';
 import { activate, deactivate, inspectPlugins, requestRestrictionRelease, restrict, unrestrict } from '../src/lib/activation.mjs';
 import { advance, reconcile, run, saveCheckpoint, setRun } from '../src/lib/engine.mjs';
@@ -66,7 +66,7 @@ const write = (s) => process.stdout.write(`${s}\n`);
 const print = (s) => write(redact(s));
 const json = (v) => write(JSON.stringify(redactDeep(v), null, 2));
 const show = (v, text) => (flags.json ? json(v) : print(text));
-const project = () => { const orphan = projectRoot(process.cwd()); if (orphan?.noSettings) fail('SETTINGS_MISSING', settingsMissing(orphan.root)); const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet. Run /devpilot:start or /devpilot:init.'); const ctx = createContext(root); if (!ctx.store.exists) fail('NOT_INITIALISED', 'This folder has settings but is not set up on this computer yet. Run /devpilot:start or /devpilot:init.'); const copy = copyOf(ctx); if (copy === 'changed') fail('COPY_CHANGED', CHANGED); if (copy !== 'own') fail('FOREIGN_STATE', FOREIGN); return ctx; };
+const project = () => { const orphan = projectRoot(process.cwd()); if (orphan?.noSettings) fail('SETTINGS_MISSING', settingsMissing(orphan.root)); const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet. Run /devpilot:start or /devpilot:init.'); const ctx = createContext(root); if (!ctx.store.exists) fail('NOT_INITIALISED', 'This folder has settings but is not set up on this computer yet. Run /devpilot:start or /devpilot:init.'); const copy = copyOf(ctx); if (copy === 'changed') fail('COPY_CHANGED', CHANGED); if (copy !== 'own') fail('FOREIGN_STATE', FOREIGN); markPlace(ctx); return ctx; };
 /** Active by itself only the first time. What the user turned off stays off until they turn it on. */
 const ensureActive = (ctx) => { const a = ctx.state.meta.activation; if (a?.status === 'INACTIVE') fail('INACTIVE', 'DevPilot was turned off for this project. The user can turn it on with /devpilot:activate.'); if (a?.status !== 'ACTIVE') activate(ctx); };
 const need = (v, what) => v || fail('USAGE', `${what} is missing. See: devpilot help`);
@@ -112,6 +112,8 @@ const commands = {
     if (!idea && flags['idea-stdin']) idea = fs.readFileSync(0, 'utf8');
     const workflow = str(flags.workflow); if (workflow === 'recovery') fail('USAGE', 'A new setup has nothing to recover. Choose another workflow, or use: devpilot mode set recovery');
     const settings = workflow ? (({ schema, ...x }) => x)(withWorkflow({ schema: 1 }, workflow).raw) : {};
+    // SS-13, SS-14: a session does not set up a project below another one, however the command is written; the user's own terminal can.
+    const above = process.env.CLAUDE_CODE_SESSION_ID ? projectRoot(path.dirname(root)) : null; if (above && createContext(above.root).store.exists && !createContext(root).store.exists) fail('NESTED_INIT', `This folder is inside the DevPilot project in ${above.root}. A project of its own is not set up here from a session, because it would stand outside that project's restrictions: the user runs "devpilot init" in their own terminal.`);
     const r = initProject(root, { name: str(flags.name), idea, type: str(flags.type) || null, requirements: many(flags.requirements), instructions: many(flags.instructions), mode: str(flags.mode) || null, compact: !!flags.compact, profile: flags.profile ? loadProfile(str(flags.profile)) : null, design: !flags['no-design'], settings });
     const ctx = createContext(root); const a = activate(ctx, { disable: many(flags.disable) });
     claimCoordinator(ctx, {});

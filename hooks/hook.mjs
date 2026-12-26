@@ -8,7 +8,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { clip, matchesAny, nowIso, redact, toPosix } from '../src/lib/util.mjs';
-import { continueSession, copyOf, createContext, isCoordinator, leaseHeld, projectRoot, releaseCoordinator } from '../src/lib/context.mjs';
+import { continueSession, copyOf, createContext, isCoordinator, leaseHeld, markPlace, projectRoot, releaseCoordinator } from '../src/lib/context.mjs';
 import { fullPath, reachesState, startsSession } from '../src/lib/guard.mjs';
 import { PR_PATH, WEB_PROGRAMS, webRequestChange } from '../src/lib/webrequest.mjs';
 import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
@@ -897,18 +897,21 @@ const GUARDED = ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShe
  * stay allowed. Until the state carries a check of its own (DP-027b), a state that only says it is off is believed.
  */
 const clearlyOff = (s) => { const a = s?.meta?.activation; return !!a && a.status !== 'ACTIVE' && ![a.restrictions].flat().some((r) => r?.owner === 'user') && !Object.values(s.approvals ?? {}).some((q) => q?.status === 'pending'); };
-const STOPPED_WAY = 'The user runs "devpilot doctor" in their own terminal to see what is wrong and how to go on.';
+const STOPPED = 'The user runs "devpilot doctor" in their own terminal to see what is wrong and how to go on.'; const STOPPED_WAY = STOPPED;
+/** SS-11: a separate repository with settings but no saved state, or a copied state, inside a project. Its guards apply; nothing is recorded. */
+const insideHead = (root, inside) => `The folder ${redact(inside)} is inside the DevPilot project in ${redact(root)} without being a set-up project of its own (a separate repository with settings but no saved state, or a saved state that came from elsewhere), so that project's guards apply here`;
+const INSIDE_WAY = 'Nothing here is recorded for that project. To make this folder a project of its own, the user runs "devpilot init" in it.';
 /** Why the state cannot be used, as a session is told it. The restore command is not named: only the user decides to go back. */
 const stoppedText = (s) => (s.code === 'JOURNAL_CORRUPT' ? (/unreadable entry after sequence \S+/.exec(s.message) ? `its journal has an ${/unreadable entry after sequence \S+/.exec(s.message)[0]}` : 'its journal is missing or shorter than it was') : s.code === 'SCHEMA_NEWER' ? s.message : `it cannot be read (${s.code})`);
-function unusable(ctx, e, l, why) {
+function unusable(ctx, e, l, why, head = null, way = STOPPED) {
   // "Off" is believed only when the unread part of the journal says nothing about activation, restrictions or requests (SS-1).
   if (clearlyOff(l.state) && !l.stopped?.unread) return;
-  const reason = `DevPilot cannot use its saved state (${clip(redact(why), 300)})`;
-  if (event === 'session-start') return out({ systemMessage: `${reason}. Until that is put right, pushes, commits, branch changes, other sessions started from a command and changes to .devpilot are refused in this project. ${STOPPED_WAY}` });
-  if (event === 'user-prompt') { if (parseAnswer(typed(e.prompt))) out({ decision: 'block', reason: `${reason}, so this answer was not recorded. Nothing was approved or rejected. ${STOPPED_WAY} Then type the answer again.` }); return; }
-  if (event === 'post-tool') { if (e.tool_name === 'AskUserQuestion' && Object.keys(e.tool_response?.answers ?? {}).some((q) => /\bA-\d{1,6}\b/.test(q))) context('PostToolUse', `Not recorded: ${reason}. Nothing was approved or rejected. ${STOPPED_WAY}`); return; }
+  const reason = head ?? `DevPilot cannot use its saved state (${clip(redact(why), 300)})`;
+  if (event === 'session-start') return out({ systemMessage: `${reason}. Until that is put right, pushes, commits, branch changes, other sessions started from a command and changes to .devpilot are refused in this project. ${way}` });
+  if (event === 'user-prompt') { if (parseAnswer(typed(e.prompt))) out({ decision: 'block', reason: `${reason}, so this answer was not recorded. Nothing was approved or rejected. ${way} Then type the answer again.` }); return; }
+  if (event === 'post-tool') { if (e.tool_name === 'AskUserQuestion' && Object.keys(e.tool_response?.answers ?? {}).some((q) => /\bA-\d{1,6}\b/.test(q))) context('PostToolUse', `Not recorded: ${reason}. Nothing was approved or rejected. ${way}`); return; }
   if (event !== 'pre-tool') return;
-  const tool = e.tool_name; const input = e.tool_input ?? {}; const no = (what) => deny(`${reason}, so ${what}. ${STOPPED_WAY}`);
+  const tool = e.tool_name; const input = e.tool_input ?? {}; const no = (what) => deny(`${reason}, so ${what}. ${way}`);
   if (/^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(tool)) return no('this agent changes nothing. Stop and say so in one sentence');
   if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
     const file = input.file_path ?? input.notebook_path; if (!file) return;
@@ -931,6 +934,20 @@ function unusable(ctx, e, l, why) {
   if (startsSession(c)) return no('no other Claude Code session is started from a command');
   if (forged(c) || reachesState(c, e.cwd, ctx.root, 0, !!e.agent_id)) return no('its saved state and hooks are not used from the command line');
 }
+/**
+ * SS-13: "devpilot init" run by a session for a folder below a project with a saved state would make a project of its own
+ * there, outside that project's restrictions. Only the user sets one up, in their own terminal. Setting up the project
+ * itself again stays allowed. A command that changes folder first cannot be told apart, so it counts. Only a command that
+ * starts with devpilot is read here; "devpilot init" itself refuses a session for such a folder, however it is called (SS-14).
+ */
+const INIT = /(?:^|[;&|(\n]\s*)(?:(?:sudo|env|npx|&)\s+)*(?:node(?:\.exe)?\s+)?["']?(?:[^\s"';&|]*[\\/])?devpilot(?:\.mjs|\.cmd|\.ps1)?["']?\s+(?:[^;&|\n]*\s)?["']?init\b/i;
+function initsBelow(c, cwd, root) {
+  if (!INIT.test(c)) return false;
+  if (/(?:^|[;&|(\s])(?:cd|pushd|popd|chdir|set-location|push-location|sl)(?:\s|$)/i.test(c)) return true;
+  const m = /--root(?:=|\s+)("[^"]*"|'[^']*'|\S+)/.exec(c); const target = path.resolve(cwd ?? root, m ? m[1].replace(/^["']|["']$/g, '') : '.');
+  return path.relative(fullPath(root), fullPath(target)) !== '';
+}
+const NESTED_INIT = 'A new DevPilot project is not set up from a session inside another project: it would stand outside that project\'s restrictions. If a separate project is wanted here, the user runs "devpilot init" in their own terminal.';
 // Shorter than the time limits in hooks.json, so that a hook can still say what went wrong.
 const WAIT = { 'user-prompt': 40_000, 'agent-stop': 40_000 };
 const event = process.argv[2]; let root = null; let e = {};
@@ -938,17 +955,26 @@ try {
   const raw = fs.readFileSync(0, 'utf8'); e = raw.trim() ? JSON.parse(raw) : {};
   // A project whose settings file is gone still has its saved state, and that state stops work as one that cannot be read (SS-4, SS-9).
   const found = projectRoot(e.cwd ?? process.cwd()) ?? (process.env.CLAUDE_PROJECT_DIR ? projectRoot(process.env.CLAUDE_PROJECT_DIR) : null);
-  root = found?.root ?? null; const noSettings = !!found?.noSettings;
-  if (root && handlers[event] && !watched(raw, e, root)) { const ctx = createContext(root, { session: e.session_id }); ctx.store.lockWaitMs = CHILD ? 5_000 : WAIT[event] ?? 8_000; /* a child gives up on the lock before the watchdog stops it */ if (ctx.store.exists) {
+  root = found?.root ?? null;
+  if (root && handlers[event] && !watched(raw, e, root)) hookIn(found, raw);
+} catch (err) {
+  failed(err);
+}
+/** Runs the hook in the project found. A saved state that came with a copied folder inside another project is ignored, and that project's guards apply there (SS-11). */
+function hookIn(found, raw) {
+  root = found.root; const noSettings = !!found.noSettings; const inside = found.inside ?? null;
+  { const ctx = createContext(root, { session: e.session_id }); ctx.store.lockWaitMs = CHILD ? 5_000 : WAIT[event] ?? 8_000; /* a child gives up on the lock before the watchdog stops it */ if (ctx.store.exists) {
     // State that cannot be loaded, or that is not this copy's own although this copy had one, stops work (PV-13).
     const l = ctx.store.loadAny(); const copy = copyOf(ctx, l.state);
     let settings = noSettings ? 'its settings file .devpilot/config.json is missing' : null; if (!settings) { try { void ctx.config; } catch (x) { settings = `its settings file .devpilot/config.json cannot be used: ${x.message}`; } }
-    if (copy !== 'foreign' && (l.stopped || copy === 'changed' || settings)) {
+    if (copy !== 'foreign' && event === 'pre-tool' && SHELL.includes(e.tool_name) && initsBelow(String(e.tool_input?.command ?? ''), e.cwd, root)) deny(NESTED_INIT);
+    else if (copy !== 'foreign' && (l.stopped || copy === 'changed' || settings || inside)) {
       const why = l.stopped ? stoppedText(l.stopped) : copy === 'changed' ? 'this copy of the project had a saved state of its own, and the saved state now in .devpilot does not carry its ID' : settings;
+      const head = why ? null : insideHead(root, inside);
       try {
-        unusable(ctx, e, l, why);
+        unusable(ctx, e, l, why, head, head ? INSIDE_WAY : STOPPED);
         // Where nothing was refused or said, the problem is still shown to the user, without blocking, as a failed hook is.
-        if (!said) { process.stderr.write(`DevPilot hook "${event}" failed: DevPilot cannot use its saved state (${redact(why)})\n`); process.exitCode = 1; }
+        if (!said) { process.stderr.write(`DevPilot hook "${event}" failed: ${head ? `${head}. ${INSIDE_WAY}` : `DevPilot cannot use its saved state (${redact(why)})`}\n`); process.exitCode = 1; }
       } catch (x) {
         // A check that fails here refuses what it guards, for every session; it never lets it through.
         const why = `DevPilot cannot use its saved state, and this step could not be checked (${clip(redact(x.message), 200)}). ${STOPPED_WAY}`;
@@ -957,13 +983,15 @@ try {
         else throw x;
       }
     }
-    else if (copy === 'own') handlers[event](ctx, e);
+    else if (copy === 'own') { if (event === 'session-start') markPlace(ctx, l.state); handlers[event](ctx, e); }
+    else if (projectRoot(path.dirname(root))) { const up = projectRoot(path.dirname(root)); return hookIn({ ...up, inside: up.inside ?? root }, raw); }
     // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
     // The copy ID of an active project is gone or changed: an agent of the plugin changes nothing until "devpilot doctor" has looked.
     else if (event === 'pre-tool' && l.state.meta?.copy && l.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(e.tool_name)) deny('The saved state of DevPilot does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
     else if (event === 'session-start') out({ systemMessage: 'DevPilot: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
   } }
-} catch (err) {
+}
+function failed(err) {
   try { if (root) { const f = path.join(root, '.devpilot', 'logs', 'hooks.log'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.appendFileSync(f, `${nowIso()} ${event}: ${redact(clip(err.stack ?? err.message, 1500)).replace(/\n\s*/g, ' | ')}\n`); } } catch { /* nothing else can be done here */ }
   process.stderr.write(`DevPilot hook "${event}" failed: ${redact(err.message)}\n`);
   // An agent of the plugin whose step could not be checked does not change anything, unless the last saved summary shows

@@ -308,6 +308,31 @@ export function startsSession(command, budget = { n: 0, t0: performance.now() },
 }
 
 /**
+ * find that deletes or writes (-delete, -fprint, -fls, or -exec and the like running anything but a program that only reads) from a folder that holds, or lies inside, the Git folder or .devpilot (SS-5). Its
+ * patterns (-name, -path and their case-free forms) are wildcards: a pattern that could match the copy ID or a file of the
+ * saved state counts, and so does no pattern at all; -regex counts always. Case is ignored, as on Windows.
+ */
+const FIND_WRITES = /^-(?:delete|fprint\w*|fls)$/i;
+const FIND_RUNS = /^-(?:exec|execdir|ok|okdir)$/i;
+const findWrites = (rest) => rest.some((x, i) => FIND_WRITES.test(x) || (FIND_RUNS.test(x) && !LOOKS.has(String(rest[i + 1] ?? '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase())));
+const KEPT = ['.git/devpilot-id', '.devpilot/state/journal.jsonl', '.devpilot/state/snapshot.json', '.devpilot/state/state.lock', '.devpilot/config.json', '.devpilot/inbox'];
+/** A find pattern as a regular expression; [!x] is a negated class. One that cannot be read matches everything. */
+const globRe = (g) => { try { return new RegExp(`^${g.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\[!/g, '[^').replace(/\*/g, '.*').replace(/\?/g, '.')}$`, 'i'); } catch { return /^/; } };
+function findReaches(command, cwd, root) {
+  const segs = [[]]; for (const w of words(command)) { if (w.sep) segs.push([]); else segs.at(-1).push(w.text); }
+  const home = low(path.resolve(root));
+  for (const ws of segs) {
+    const at = ws.findIndex((x) => /^find(?:\.exe)?$/i.test(x.replace(/^.*[\\/]/, ''))); if (at < 0 || !findWrites(ws.slice(at + 1))) continue;
+    const rest = ws.slice(at + 1); const first = rest.findIndex((x) => /^[-(!]/.test(x)); const starts = (first < 0 ? rest : rest.slice(0, first)); if (!starts.length) starts.push('.');
+    const near = starts.filter((p) => { const to = low(path.resolve(cwd ?? root, native(p))); const up = path.relative(to, home); const down = path.relative(home, to); return !up.startsWith('..') && !path.isAbsolute(up) || (!down.startsWith('..') && !path.isAbsolute(down) && /^(?:\.git|\.devpilot)(?:[\\/]|$)/i.test(down)); });
+    if (!near.length) continue;
+    const sides = [[]]; for (let i = 0; i < rest.length; i++) { const o = rest[i].toLowerCase(); if (/^-i?regex$/.test(o)) return true; if (o === '-o' || o === '-or') { sides.push([]); continue; } if (/^-(?:i?name|i?path|i?wholename)$/.test(o) && rest[i + 1] !== undefined) { const not = /^(?:!|-not)$/i.test(rest[i - 1] ?? ''); if (!not) sides.at(-1).push([o.replace(/^-i?/, ''), rest[i + 1]]); i++; } }
+    if (sides.some((s) => !s.length)) return true;
+    for (const [kind, g] of sides.flat()) { const re = globRe(g); for (const k of KEPT) { const name = k.split('/').at(-1); if (kind === 'name' ? re.test(name) || k.split('/').some((x) => re.test(x)) : near.some((p) => re.test(`${p.replace(/[\\/]+$/, '')}/${k}`))) return true; } }
+  }
+  return false;
+}
+/**
  * Paths in a command that lead into the saved state, worked out from the folder the command runs in, after each "cd"
  * and "-C". Patterns are not expanded: a command that may change something and names .devpilot itself, its working copy
  * folder or a pattern there, counts as reaching the state. So do the copy ID files in the Git folder.
@@ -319,6 +344,7 @@ export function reachesState(command, cwd, root, depth = 0, agent = false) {
   // In bash a backslash escapes the next letter (st\ate is state); on Windows it separates folders. Both readings count.
   if (depth === 0 && /\\/.test(String(command)) && reachesState(String(command).replace(/\\(.)/g, '$1'), cwd, root, 1, agent)) return true;
   if (depth === 0 && /\$/.test(String(command))) { const x = expand(command); if (x !== String(command) && reachesState(x, cwd, root, 1, agent)) return true; }
+  if (depth === 0 && findReaches(command, cwd, root)) return true;
   // "git clean -x" deletes ignored files, and the saved state is one of them.
   for (const m of String(command).matchAll(/\bgit(?:\.exe)?["']?\b[^;&|\n]*?\bclean\b([^;&|\n]*)/gi)) if (/(?:^|\s)-[a-wyz]*x/i.test(m[1])) return true;
   const home = low(path.resolve(root, '.devpilot')); const git = low(path.resolve(root, '.git'));
