@@ -11,7 +11,7 @@ const finding = (extra = {}) => ({ severity: 'high', category: 'correctness', ti
 const responsibilities = (ctx, id = 'T1') => reviewsOf(ctx.state, ctx.state.items[id]).map((r) => r.responsibility);
 
 test('each of five review cycles carries its own responsibility, R1 to R5, stated on the review record', async (t) => {
-  const { ctx } = makeProject(t); start(ctx, [task('T1')]);
+  const { ctx } = makeProject(t, { settings: { review: { minReviews: 5 } } }) /* the five standard cycles */; start(ctx, [task('T1')]);
   await drive(ctx);
   assert.deepEqual(responsibilities(ctx), ['R1', 'R2', 'R3', 'R4', 'R5']);
   for (const r of reviewsOf(ctx.state, ctx.state.items.T1)) assert.ok(r.focus.startsWith(`${r.responsibility} ${RESPONSIBILITIES[r.responsibility]}`), r.focus);
@@ -30,7 +30,7 @@ test('with three review cycles the sequence is R1, R3, R5: security is never dro
 });
 
 test('a review after a fix keeps its changed-file scope, states its responsibility, and each finding keeps the one that raised it', async (t) => {
-  const { ctx } = makeProject(t); start(ctx, [task('T1')]);
+  const { ctx } = makeProject(t, { settings: { review: { minReviews: 5 } } }) /* the five standard cycles */; start(ctx, [task('T1')]);
   let n = 0;
   await drive(ctx, {
     reviewer(a) { const r = defaults.reviewer(a); if (a.w.cycle === 1) { r.verdict = 'changes_requested'; r.findings = [finding()]; } return r; },
@@ -45,7 +45,7 @@ test('a review after a fix keeps its changed-file scope, states its responsibili
 });
 
 test('the security cycle of a high-risk task uses the security reviewer; a task about concurrency gets the performance reviewer', async (t) => {
-  const { ctx } = makeProject(t); start(ctx, [task('T1', { risk: 'high' }), task('T2', { title: 'Handle concurrent updates of an order' }), task('T3')]);
+  const { ctx } = makeProject(t, { settings: { review: { minReviews: 5 } } }) /* the five standard cycles */; start(ctx, [task('T1', { risk: 'high' }), task('T2', { title: 'Handle concurrent updates of an order' }), task('T3')]);
   const seen = {};
   await drive(ctx, { reviewer(a) { (seen[a.item.id] ??= {})[a.w.cycle] = a.w.agent; return defaults.reviewer(a); } });
   assert.equal(seen.T1[1], 'code-reviewer'); assert.equal(seen.T1[3], 'security-reviewer', JSON.stringify(seen.T1));

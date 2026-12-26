@@ -30,7 +30,7 @@ async function learned(t, more = {}) {
 
 test('work that repeats becomes a reviewed, tested and active skill, and the next task uses it', async (t) => {
   const { root, ctx, seen } = await learned(t); const c = cap(ctx); assert.equal(c.status, 'ACTIVE', JSON.stringify(c)); assert.equal(seen.made, 1); assert.deepEqual(c.origin.items.sort(), ['T1', 'T2']);
-  const made = ctx.state.items[c.versions[0].item]; assert.equal(made.cycle, 5, 'the same five reviews'); assert.ok(Object.values(ctx.state.evidence).some((e) => e.item === made.id && e.status === 'PASSED'), 'its tests ran');
+  const made = ctx.state.items[c.versions[0].item]; assert.equal(made.cycle, ctx.config.review.minReviews, 'the same reviews as a task'); assert.ok(Object.values(ctx.state.evidence).some((e) => e.item === made.id && e.status === 'PASSED'), 'its tests ran');
   assert.match(seen.T4, /Proven skills for this/); assert.match(seen.T4, /C-1/); assert.equal(c.uses, 1); assert.equal(c.worked, 1); assert.equal(Object.values(ctx.state.patterns).length, 1, 'two differently worded reports are one procedure');
   assert.equal(git(root, 'status', '--porcelain'), '', 'nothing shows up in the project'); assert.equal(git(root, 'log', '--format=%s').includes('Create skill'), false); assert.equal(progress(ctx).total, 5, 'tools do not count as project tasks'); assert.ok(fs.existsSync(path.join(root, '.claude/skills', `devpilot-${c.slug}`, 'SKILL.md')));
   const again = createContext(root, { session: 'later' }); assert.equal(cap(again).status, 'ACTIVE', 'it is there in the next session');

@@ -30,7 +30,7 @@ The policy does not duplicate the settings. Most fields say what the settings mu
 
 | Field | Stricter is | Requires |
 |---|---|---|
-| `review.minCycles` | higher | `review.cycles` at least this |
+| `review.minCycles` | higher | `review.minReviews` at least this |
 | `review.blocking` | more severities | `review.blocking` includes them |
 | `review.requireRuntimeEvidence`, `review.allowEarlyExit` | true, false | the setting of the same name |
 | `tests.required`, `tests.lint`, `tests.types` | true | a configured check (of kind `lint` or `types`) |

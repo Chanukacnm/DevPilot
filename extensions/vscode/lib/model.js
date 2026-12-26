@@ -74,9 +74,9 @@ function workNodes(o) {
   const order = ['active', 'ready', 'waiting', 'blocked', 'failed', 'verified', 'completed', 'deferred'];
   const tasks = [...list(o.tasks)].sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group)).map((t) => node(`task/${t.id}`, `${t.id} ${t.title}`, {
     description: t.status, icon: taskIcon(t.group), command: { id: 'devpilot.showDetails', args: [t.id] },
-    tooltip: [t.detail, t.testing ? `Checks: ${t.testing.run} run, ${t.testing.reused} reused` : '', t.cycle ? `Review ${t.cycle} of ${t.cycles}` : '', t.commit ? `Commit ${t.commit}` : '', ...list(t.gates).map((g) => `Gate ${clip(g.id, 30)} (${clip(g.kind, 30)}): ${clip(g.title, 120)}, ${clip(g.status, 20)}${g.approval ? `, ${clip(g.approval, 20)}` : ''}`)].filter(Boolean).join('\n'),
+    tooltip: [t.detail, t.testing ? `Checks: ${t.testing.run} run, ${t.testing.reused} reused` : '', t.cycle ? `Review ${t.cycle}${t.cycles > 1 ? ` (minimum ${t.cycles})` : ''}${t.rounds ? `, escalation after ${t.rounds}` : ''}` : '', t.commit ? `Commit ${t.commit}` : '', ...list(t.gates).map((g) => `Gate ${clip(g.id, 30)} (${clip(g.kind, 30)}): ${clip(g.title, 120)}, ${clip(g.status, 20)}${g.approval ? `, ${clip(g.approval, 20)}` : ''}`)].filter(Boolean).join('\n'),
   }));
-  const reviews = list(o.tasks).filter((t) => t.cycle && !['completed', 'verified'].includes(t.group)).map((t) => node(`review/${t.id}`, `${t.id} review ${t.cycle} of ${t.cycles}`, {
+  const reviews = list(o.tasks).filter((t) => t.cycle && !['completed', 'verified'].includes(t.group)).map((t) => node(`review/${t.id}`, `${t.id} review ${t.cycle}${t.cycles > 1 ? ` (minimum ${t.cycles})` : ''}${t.rounds ? `, escalation after ${t.rounds}` : ''}`, {
     description: `${t.findings?.open ?? 0} open · ${t.findings?.fixed ?? 0} fixed · ${t.findings?.verified ?? 0} checked`, icon: 'checklist', command: { id: 'devpilot.showDetails', args: [t.id] },
   }));
   const m = o.metrics ?? {}; const ts = o.tests ?? {};

@@ -7,7 +7,7 @@ When two tasks needed the same kind of multi-step work, DevPilot makes a skill f
 1. Agents report the procedures they carried out, as general steps. Different wording for the same work is recognized.
 2. At the second occurrence, or with a well-founded request, a capability task is planned. If something suitable exists, that is used instead.
 3. An agent builds it. A program checks it for forbidden content before anyone reads it.
-4. It goes through the same five reviews and tests as product code, and is committed in its own repository under `.devpilot/capabilities`.
+4. It goes through the same reviews and tests as product code, and is committed in its own repository under `.devpilot/capabilities`.
 5. Only then is it active. Matching tasks get it in their assignment, in this session and in later ones.
 
 The project never waits for this. If a capability cannot be finished, it is dropped.

@@ -3,7 +3,7 @@
 import { approvalCheck } from './approvals.mjs';
 import { ancestors, leaves } from './plan.mjs';
 import { heldBy, phases, rows } from './lifecycle.mjs';
-import { UNCHECKED, findingsOf, isBlocking } from './review.mjs';
+import { UNCHECKED, findingsOf, isBlocking, reviewsNeeded } from './review.mjs';
 import { ACTIVE, capacity } from './workers.mjs';
 import { blockerView, decisionViews, gateView, openBlockers } from './blockers.mjs';
 import { coverage } from './registry.mjs';
@@ -236,7 +236,7 @@ export function overview(ctx, d = ctx.state) {
   });
   const tasks = p.rows.map(({ item, e }) => {
     const f = findingsOf(d, item);
-    return { id: item.id, title: item.title, status: e.label, key: e.key, group: e.group, detail: e.detail ?? '', workstream: item.workstream, cycle: item.cycle, cycles: ctx.config.review.cycles, worker: workers.find((w) => w.item === item.id)?.id ?? null, commit: item.commit?.slice(0, 10) ?? null, updated: item.history.at(-1)?.at ?? item.createdAt,
+    return { id: item.id, title: item.title, status: e.label, key: e.key, group: e.group, detail: e.detail ?? '', workstream: item.workstream, cycle: item.cycle, cycles: reviewsNeeded(ctx, d, item), rounds: ctx.config.review.maxRounds, worker: workers.find((w) => w.item === item.id)?.id ?? null, commit: item.commit?.slice(0, 10) ?? null, updated: item.history.at(-1)?.at ?? item.createdAt,
       findings: { open: f.filter((x) => ['OPEN', 'REOPENED'].includes(x.status) && isBlocking(ctx, x)).length, fixed: f.filter((x) => UNCHECKED.has(x.status)).length, verified: f.filter((x) => x.status === 'VERIFIED').length }, testing: item.testing ? { run: item.testing.executed, reused: item.testing.reused, avoided: item.testing.avoided } : null, gates: (item.gates ?? []).map((g) => gateView(d, g)) };
   });
   const prs = Object.values(d.prs).map((x) => ({ key: x.key, route: x.route, id: x.id, url: x.url, title: x.title, source: x.branch, target: x.target, state: x.state, review: x.review, checks: x.checks, items: x.items, at: x.createdAt }));

@@ -61,7 +61,7 @@ export function requestScopeApproval(ctx, d, emit) {
     ...(Object.keys(documents).length ? [`Documents: ${Object.keys(documents).join(', ')}`] : []),
     `Mode: ${c.mode}${c.mode === 'strict' ? ' (each task also needs its own approval)' : ''}`,
     `Workers: at most ${c.concurrency.maxWorkers} at once, in ${taskStrategy(ctx, d) === 'worktree' ? 'separate working copies' : 'the project folder; tasks whose files overlap run one after the other'}`,
-    `Reviews: ${c.review.cycles} independent cycles${c.review.earlyExit ? '. Asks to stop after the first clean review' : ''}`,
+    `Reviews: at least ${c.review.minReviews} independent review${c.review.minReviews === 1 ? '' : 's'} of each task; more only for findings, corrections or relevant changes, up to ${c.review.maxRounds} rounds before an escalation${c.review.earlyExit && c.review.minReviews > 1 ? '. Asks to stop after the first clean review' : ''}`,
     `Testing: affected checks for each task, ${c.tests.deliveryScope === 'all' ? 'every check' : 'affected checks'} before delivery`,
     `Commits: ${c.commits.auto ? 'created automatically after verification' : 'not created automatically'}`,
     `Protected branches (commits and pushes there need their own typed approval): ${protectedBranches(c).filter((b) => !targetsOf(c).includes(b)).join(', ') || 'none besides the targets'}${targetsOf(c).length ? `. Pull request targets (commits there need their own typed approval, and DevPilot never pushes them): ${targetsOf(c).join(', ')}` : ''}`,

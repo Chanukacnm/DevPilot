@@ -24,7 +24,7 @@ function withCopies(t, opts = {}) {
 }
 
 test('a task goes from plan to verified commit through five reviews', async (t) => {
-  const { root, ctx } = makeProject(t);
+  const { root, ctx } = makeProject(t, FIVE);
   start(ctx, [task('T1')]);
   await drive(ctx);
   const d = ctx.state; const i = d.items.T1;
@@ -39,11 +39,13 @@ test('a task goes from plan to verified commit through five reviews', async (t) 
   assert.equal(new Set(reviewsOf(d, i).map((r) => r.agentId)).size, 5);
 });
 
+/** These tests follow the five standard reviews a project could set before the adaptive default of one (review.minReviews). */
+const FIVE = { settings: { review: { minReviews: 5 } } };
 const finding = (extra = {}) => ({ severity: 'high', title: 'Wrong value', file: 'src/t1.mjs', line: 1, requirement: 'AC-1', expected: 'good', actual: 'bad', evidence: 'src/t1.mjs:1', ...extra });
 const bug = { name: 'finds one bug in review 1', reviewer(a) { const r = defaults.reviewer(a); if (a.item.id === 'T1' && a.w.cycle === 1) { r.verdict = 'changes_requested'; r.acceptance[0].result = 'PARTIAL'; r.findings = [finding()]; } return r; } };
 
 test('a finding is fixed, tested again and checked in a review of the change only', async (t) => {
-  const { ctx } = makeProject(t); const packets = {};
+  const { ctx } = makeProject(t, FIVE); const packets = {};
   start(ctx, [task('T1')]);
   await drive(ctx, {
     reviewer(a) { packets[a.w.cycle] = read(ctx.root, a.w.packet); return bug.reviewer(a); },
@@ -69,7 +71,7 @@ test('a "fix" that changes nothing does not count, and the user is asked after t
 });
 
 test('findings that stay open after the extra cycles never lead to a verified task', async (t) => {
-  const { ctx } = makeProject(t, { settings: { review: { extraCycles: 1, attemptsPerFinding: 10 }, capabilities: { enabled: false } } }); start(ctx, [task('T1')]); let n = 0;
+  const { ctx } = makeProject(t, { settings: { review: { minReviews: 5, extraCycles: 1, attemptsPerFinding: 10 }, capabilities: { enabled: false } } }); start(ctx, [task('T1')]); let n = 0;
   await drive(ctx, {
     reviewer(a) { const r = defaults.reviewer(a); r.verdict = 'changes_requested'; r.findings = [finding({ title: `Problem ${a.w.cycle}` })]; return r; },
     fixer(a) { write(a.dir, 'src/t1.mjs', `export const t1 = () => 't1'; // ${n++}\n`); return defaults.fixer(a); },
@@ -136,7 +138,7 @@ test('reviews by the author, by hand or with gaps are refused', async (t) => {
 });
 
 test('content that changes after the last review is tested and reviewed again', async (t) => {
-  const { ctx } = makeProject(t); start(ctx, [task('T1')]); let touched = false;
+  const { ctx } = makeProject(t, FIVE); start(ctx, [task('T1')]); let touched = false;
   await drive(ctx, { reviewer(a) { const r = defaults.reviewer(a); if (a.w.cycle === 5) { touched = true; setImmediate(() => {}); fs.appendFileSync(path.join(a.dir, 'src/t1.mjs'), '// late change\n'); } return r; } });
   const i = ctx.state.items.T1; assert.ok(touched); assert.equal(i.cycle, 6); assert.equal(i.delivery, 'committed'); assert.equal(reviewsOf(ctx.state, i).at(-1).mode, 'delta'); assert.match(read(ctx.root, 'src/t1.mjs'), /late change/);
   const runs = Object.values(ctx.state.evidence).filter((e) => e.item === 'T1').sort((a, b) => a.n - b.n); assert.equal(runs[0].state, 'INVALIDATED', 'the result for the older content no longer counts'); assert.equal(runs.at(-1).state, 'PASSED');
@@ -176,20 +178,20 @@ test('gates and decisions hold only the tasks that need them', async (t) => {
 });
 
 test('a focused review that leaves a criterion out does not create work, and the final one must answer', async (t) => {
-  const { ctx } = makeProject(t); start(ctx, [task('T1', { acceptance: ['works', 'is described'] })]); let refused = 0;
+  const { ctx } = makeProject(t, FIVE); start(ctx, [task('T1', { acceptance: ['works', 'is described'] })]); let refused = 0;
   await drive(ctx, { reviewer(a) { const r = defaults.reviewer(a); if (a.w.cycle > 1) r.acceptance[1] = { id: 'AC-2', result: 'NOT_VERIFIED', evidence: 'outside the focus' }; if (a.w.cycle === 5) { refused++; r.acceptance[1].result = 'MET'; } return r; }, fixer() { throw new Error('nothing to fix'); } });
   const d = ctx.state; assert.equal(Object.keys(d.findings).length, 0); assert.equal(refused, 1); assert.equal(d.items.T1.delivery, 'committed'); assert.equal(d.items.T1.acceptance[1].cycle, 5);
-  const other = makeProject(t); start(other.ctx, [task('T1')]); await drive(other.ctx, { reviewer(a) { const r = defaults.reviewer(a); if (a.w.cycle === 5) r.acceptance[0] = { id: 'AC-1', result: 'NOT_VERIFIED', evidence: 'could not check' }; return r; }, fixer: () => null }, { rounds: 8 }); assert.equal(other.ctx.state.findings['F-1'].requirement, 'AC-1'); assert.notEqual(other.ctx.state.items.T1.verification, 'verified');
+  const other = makeProject(t, FIVE); start(other.ctx, [task('T1')]); await drive(other.ctx, { reviewer(a) { const r = defaults.reviewer(a); if (a.w.cycle === 5) r.acceptance[0] = { id: 'AC-1', result: 'NOT_VERIFIED', evidence: 'could not check' }; return r; }, fixer: () => null }, { rounds: 8 }); assert.equal(other.ctx.state.findings['F-1'].requirement, 'AC-1'); assert.notEqual(other.ctx.state.items.T1.verification, 'verified');
 });
 
 test('an independent reviewer settles a finding that the fixer calls wrong, once', async (t) => {
   const claim = (a) => { const r = defaults.reviewer(a); if (a.w.cycle === 1) { r.verdict = 'changes_requested'; r.findings = [{ severity: 'high', title: 'It returns the wrong name', expected: 't1', actual: 'T1', evidence: 'reading the code' }]; } return r; };
   const dispute = ({ d, item }) => ({ status: 'completed', summary: 'Nothing is wrong', fixes: findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED'].includes(f.status)).map((f) => ({ finding: f.id, result: 'not_fixed', explanation: 'The test shows it returns t1' })) });
   const answer = (result) => (a) => { const r = claim(a); r.verified = findingsOf(a.d, a.item).filter((f) => f.status === 'DISPUTED').map((f) => ({ finding: f.id, result, evidence: 'ran it' })); return r; };
-  const one = makeProject(t); start(one.ctx, [task('T1')]); let packet = ''; let fixers = 0; await drive(one.ctx, { reviewer(a) { if (a.w.cycle === 2) packet = read(one.root, a.w.packet); return answer('withdrawn')(a); }, fixer: (a) => { fixers++; return dispute(a); } });
+  const one = makeProject(t, FIVE); start(one.ctx, [task('T1')]); let packet = ''; let fixers = 0; await drive(one.ctx, { reviewer(a) { if (a.w.cycle === 2) packet = read(one.root, a.w.packet); return answer('withdrawn')(a); }, fixer: (a) => { fixers++; return dispute(a); } });
   const d = one.ctx.state; assert.equal(fixers, 1); assert.match(packet, /Disputed findings[\s\S]*The test shows it returns t1/); assert.equal(d.findings['F-1'].status, 'WITHDRAWN'); assert.equal(d.items.T1.delivery, 'committed'); assert.equal(d.items.T1.cycle, 5);
-  const two = makeProject(t); start(two.ctx, [task('T1')]); await drive(two.ctx, { reviewer: answer('reopened'), fixer: dispute }); const f = two.ctx.state.findings['F-1']; assert.equal(f.status, 'REOPENED'); assert.equal(f.attempts, 3); assert.equal(two.ctx.state.items.T1.hold.kind, 'blocked', 'after that the user is asked');
-  const three = makeProject(t); start(three.ctx, [task('T1')]); await assert.rejects(drive(three.ctx, { reviewer(a) { const r = claim(a); if (a.w.cycle === 2) r.verified = [{ finding: 'F-1', result: 'withdrawn', evidence: 'x' }]; return r; }, fixer: (a) => { write(a.dir, 'src/t1.mjs', "export const t1 = () => 't1'; // checked\n"); return defaults.fixer(a); } }), /Only a disputed finding can be withdrawn/);
+  const two = makeProject(t, FIVE); start(two.ctx, [task('T1')]); await drive(two.ctx, { reviewer: answer('reopened'), fixer: dispute }); const f = two.ctx.state.findings['F-1']; assert.equal(f.status, 'REOPENED'); assert.equal(f.attempts, 3); assert.equal(two.ctx.state.items.T1.hold.kind, 'blocked', 'after that the user is asked');
+  const three = makeProject(t, FIVE); start(three.ctx, [task('T1')]); await assert.rejects(drive(three.ctx, { reviewer(a) { const r = claim(a); if (a.w.cycle === 2) r.verified = [{ finding: 'F-1', result: 'withdrawn', evidence: 'x' }]; return r; }, fixer: (a) => { write(a.dir, 'src/t1.mjs', "export const t1 = () => 't1'; // checked\n"); return defaults.fixer(a); } }), /Only a disputed finding can be withdrawn/);
 });
 
 test('in the shared folder a file joins the task only when its agent names it', async (t) => {
@@ -292,7 +294,7 @@ test('sensitive areas include common spellings of authentication and schema file
 });
 
 test('a task about speed gets the performance reviewer in its concurrency cycle, other tasks the focused reviewer', async (t) => {
-  const { ctx } = makeProject(t); start(ctx, [task('T1', { title: 'Keep the search response time under 200 ms' }), task('T2')]); const seen = {};
+  const { ctx } = makeProject(t, FIVE); start(ctx, [task('T1', { title: 'Keep the search response time under 200 ms' }), task('T2')]); const seen = {};
   await drive(ctx, { reviewer(a) { (seen[a.item.id] ??= []).push(a.w.agent); return defaults.reviewer(a); } });
   assert.ok(seen.T1.includes('performance-reviewer'), seen.T1.join(', ')); assert.ok(!seen.T2.includes('performance-reviewer'), seen.T2.join(', '));
 });
@@ -388,7 +390,7 @@ test('a later review can replace a finding: it is superseded, names its replacem
 test('a high finding of a security review is told at once, even when its title does not say security', async (t) => {
   let n = 0; const fixer = (a) => { write(a.dir, 'src/t1.mjs', `export const t1 = () => 't1'; // fix ${++n}\n`); return defaults.fixer(a); };
   const told = {}; let packet = '', root = ''; const reviewer = (a) => { if (a.w.cycle === 1) packet = read(root, a.w.packet); const r = defaults.reviewer(a); if (a.w.cycle === 1 || a.w.cycle === 3) { r.verdict = 'changes_requested'; r.findings = [finding({ title: `Wrong value in cycle ${a.w.cycle}`, requirement: '' })]; } return r; };
-  const p = makeProject(t); const { ctx } = p; root = p.root; start(ctx, [task('T1')]);
+  const p = makeProject(t, FIVE); const { ctx } = p; root = p.root; start(ctx, [task('T1')]);
   await drive(ctx, { reviewer, fixer }, { onRound: () => { for (const x of notices(ctx)) told[x.key] = x.text; } });
   const all = findingsOf(ctx.state, ctx.state.items.T1); const first = all.find((f) => f.cycle === 1); const sec = all.find((f) => f.cycle === 3);
   assert.ok(first && sec, JSON.stringify(all.map((f) => [f.id, f.cycle])));

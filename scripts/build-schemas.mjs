@@ -78,7 +78,7 @@ const policyDef = obj({
   version: { type: 'integer', const: 1, description: 'Version of the policy format. Required' },
   revision: { type: 'string', minLength: 1, maxLength: 80, description: 'Your own label for this version of the policy, shown with every check' },
   review: obj({
-    minCycles: policyCount(1, 10, 'review.cycles must be at least this'),
+    minCycles: policyCount(1, 10, 'review.minReviews must be at least this'),
     blocking: policySet(['critical', 'high', 'medium', 'low'], 'Severities that review.blocking must include'),
     requireRuntimeEvidence: policyFlag('true: review.requireRuntimeEvidence must be on'),
     allowEarlyExit: policyFlag('false: review.earlyExit must be off'),
@@ -143,7 +143,7 @@ const schemas = {
   config: {
     title: 'DevPilot project configuration',
     ...obj({
-      schema: { type: 'integer', const: 2, default: 2, description: 'Version of the configuration format. Older versions are migrated when read; "devpilot config migrate --write" saves the result' },
+      schema: { type: 'integer', const: 3, default: 3, description: 'Version of the configuration format. Older versions are migrated when read; "devpilot config migrate --write" saves the result' },
       project: obj({ name: str('', undefined, { maxLength: 120 }), type: oneOf('existing', ['new', 'existing', 'hybrid']), description: str('') }),
       mode: oneOf('autonomous', ['advisory', 'autonomous', 'strict'], 'advisory: analysis and planning only. autonomous: implement the approved scope. strict: every task needs its own approval'),
       workflow: oneOf('auto', ['auto', 'quick-fix', 'feature', 'full', 'enterprise', 'team', 'audit', 'recovery'], 'How the work is run, mapped onto the settings below. auto: as before. Change it with "devpilot mode set <name>"'),
@@ -169,10 +169,12 @@ const schemas = {
         timeoutMinutes: int(120, 1, 2880, 'After this, a silent worker is treated as interrupted'),
       }),
       review: obj({
-        cycles: int(5, 1, 10),
+        minReviews: int(1, 1, 10, 'Independent reviews every task needs at least. More happen only for findings, corrections or relevant changes'),
+        maxRounds: int(8, 1, 30, 'Review rounds after which a task that still has findings is escalated: a limit, not a target'),
+        cycles: int(5, 1, 10, 'Read as minReviews when minReviews is not set (files written before minReviews)'),
         earlyExit: bool(false, 'Stop after a clean review. Takes effect only with a recorded user approval'),
         blocking: list(['critical', 'high', 'medium'], { type: 'string', enum: ['critical', 'high', 'medium', 'low'] }),
-        extraCycles: int(3, 0, 20, 'Cycles allowed beyond the standard number before the task is escalated'),
+        extraCycles: int(3, 0, 20, 'Read as maxRounds minus minReviews when maxRounds is not set (files written before maxRounds)'),
         attemptsPerFinding: int(3, 1, 10),
         // No defaults for these two: a default would change the approved policy of existing projects. The engine uses
         // medium and 3 when they are not set (stage-findings.mjs).

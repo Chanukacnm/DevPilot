@@ -23,7 +23,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 10,
-          "description": "review.cycles must be at least this"
+          "description": "review.minReviews must be at least this"
         },
         "blocking": {
           "type": "array",

@@ -48,7 +48,7 @@ const visualFindings = (ctx) => Object.values(ctx.state.findings).filter((f) => 
 const visualRuns = (ctx) => Object.values(ctx.state.evidence).filter((e) => e.item === 'T1' && e.visual);
 
 test('a must-fix visual difference goes to a fixer and closes when the screen matches; the review cycles get their specialists', async (t) => {
-  const { root, ctx } = screenProject(t); const cycles = []; const packets = {}; let fixerPacket = '';
+  const { root, ctx } = screenProject(t, { review: { minReviews: 5 } }) /* the five standard cycles */; const cycles = []; const packets = {}; let fixerPacket = '';
   await drive(ctx, {
     builder: builderWith('diff=0.1\n'),
     reviewer(a) { cycles.push([a.w.cycle, a.w.agent]); packets[a.w.agent] = read(root, a.w.packet); return defaults.reviewer(a); },
@@ -126,4 +126,10 @@ test('the visual settings of a check have no defaults, so an existing configurat
   const visual = { tests: { units: [{ id: 'visual', kind: 'visual', command: ['node', 'shot.mjs'], threshold: 0.05, viewports: [1280, 390], screens: 'auto' }] } };
   assert.deepEqual(validate(loadSchema('config'), visual), []); assert.deepEqual(normaliseConfig(visual).tests.units[0].viewports, [1280, 390]);
   for (const bad of [{ threshold: 2 }, { viewports: [100] }, { screens: 'all' }]) assert.ok(validate(loadSchema('config'), { tests: { units: [{ ...visual.tests.units[0], ...bad }] } }).length, JSON.stringify(bad));
+});
+
+test('AR-3: with the default of one review, a clean task that builds approved screens still gets the visual review', async (t) => {
+  const { ctx } = screenProject(t); const agents = [];
+  await drive(ctx, { builder: builderWith('diff=0\n'), reviewer(a) { agents.push(a.w.agent); return defaults.reviewer(a); } });
+  assert.ok(agents.includes('visual-qa'), agents.join(', ')); assert.equal(ctx.state.items.T1.delivery, 'committed');
 });

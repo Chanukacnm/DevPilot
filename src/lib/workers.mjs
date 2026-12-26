@@ -12,7 +12,7 @@ import { loadSchema, validate } from './schema.mjs';
 import { PRIORITY, criticalPath, effectiveDeps, filesConflict, leaves } from './plan.mjs';
 import { isVerified, move, readiness, satisfiesDependents } from './lifecycle.mjs';
 import { approvalCheck } from './approvals.mjs';
-import { UNCHECKED, addFinding, findingsOf, isBlocking, readyToVerify, recordReview, reviewScope, setFinding } from './review.mjs';
+import { UNCHECKED, aboutPerformance, addFinding, findingsOf, isBlocking, readyToVerify, recordReview, reviewScope, setFinding } from './review.mjs';
 import { draftsDir, leftBehind, openWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { gitLock } from './commit.mjs';
 import { writePacket } from './packets.mjs';
@@ -109,9 +109,6 @@ function agentFor(item, role, scope, screens = []) {
   if ((covers.includes('R2') || covers.includes('R4')) && item.role === 'frontend') return 'accessibility-reviewer';
   return 'focused-reviewer';
 }
-/** A task whose own words are about speed, load, resources or concurrency gets a performance reviewer for its performance and edge-case cycle. */
-const aboutPerformance = (item) => /\b(?:performance|latency|throughput|scalab\w*|scal(?:e|ing) to|memory|cpu|slow\w*|faster|response times?|load times?|under load|caching|cache[ds]?|n\+1|pagination|indexe?s?|timeouts?|concurren\w*|race conditions?|deadlocks?|parallel\w*)\b/i
-  .test([item.title, item.objective, item.description, ...(item.acceptance ?? []).map((a) => a.text)].filter(Boolean).join(' '));
 
 /** What the model policy looks at for one piece of work. Only recorded facts: risk, role, files, attempts, review scope. */
 function workFacts(ctx, d, { role, agent, item, stage, scope }) {

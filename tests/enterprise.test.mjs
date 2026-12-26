@@ -152,10 +152,10 @@ test('an older configuration is migrated step by step, and the input is not chan
 test('config migrate is a dry run until --write, which saves the result and records it in the journal', (t) => {
   const { root } = makeProject(t); const file = configFile(root);
   const v1 = { ...readJson(file), schema: 1 }; fs.writeFileSync(file, JSON.stringify(v1));
-  const dry = cli(root, ['config', 'migrate']); assert.equal(dry.status, 0, dry.stderr); assert.match(dry.stdout, /Format 1 → 2/); assert.match(dry.stdout, /Dry run/); assert.equal(readJson(file).schema, 1);
-  const done = cli(root, ['config', 'migrate', '--write']); assert.equal(done.status, 0, done.stderr); assert.equal(readJson(file).schema, 2);
+  const dry = cli(root, ['config', 'migrate']); assert.equal(dry.status, 0, dry.stderr); assert.match(dry.stdout, /Format 1 → 3/); assert.match(dry.stdout, /Dry run/); assert.equal(readJson(file).schema, 1);
+  const done = cli(root, ['config', 'migrate', '--write']); assert.equal(done.status, 0, done.stderr); assert.equal(readJson(file).schema, 3);
   assert.ok(createContext(root).store.recent(5).some((e) => e.type === 'config.migrated'));
-  assert.match(cli(root, ['config', 'migrate']).stdout, /already format 2/);
+  assert.match(cli(root, ['config', 'migrate']).stdout, /already format 3/);
 });
 
 test('an invalid configuration is refused before it is used or saved, with the setting named', (t) => {

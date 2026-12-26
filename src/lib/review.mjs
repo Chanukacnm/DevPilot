@@ -22,6 +22,7 @@ import { currentTree } from './workspace.mjs';
 import { latestResult, taskSelection } from './testing.mjs';
 import { VISUAL_CATEGORY } from './visual.mjs';
 import { relatedWork } from './graph.mjs';
+import { refsOf } from './artifacts.mjs';
 
 /** The five review responsibilities. Cycle n carries Rn when five or more cycles are configured. */
 export const RESPONSIBILITIES = {
@@ -44,11 +45,17 @@ const KEEP = ['R1', 'R5', 'R3', 'R4', 'R2'];
  * answerable for (its own and the merged ones), lens is their text. Cycles after the configured number (extra cycles before
  * an escalation) repeat the final responsibility. More than five cycles repeat R1 to R4 before the final R5.
  */
-export function responsibilityOf(cycle, cycles) {
+export function responsibilityOf(cycle, cycles, { performance = false, special = null } = {}) {
   const n = Math.max(1, cycles | 0); const c = Math.max(1, cycle | 0);
   let own; let covers;
   if (n === 1 && c === 1) { own = 'R1'; covers = [...IDS]; }
-  else if (c >= n) { own = 'R5'; covers = ['R5']; }
+  // After the one review of the default, a review follows a correction or is a specialist's: it looks at the change, the
+  // findings it addresses and the security of the correction. `special` names the specialist this review is for (each one
+  // in turn, specialistsOf), and the responsibilities it covers pick that reviewer (workers.mjs agentFor).
+  // With two reviews the same applies to each specialist still needed (AR-6).
+  else if (n === 1 || special) { own = 'R5'; covers = special === 'performance' ? ['R1', 'R4', 'R5'] : special === 'visual' ? ['R1', 'R5'] : ['R1', 'R3', 'R5']; }
+  // With two reviews the second, last one also covers security, and performance for a task about speed (AR-1).
+  else if (c >= n) { own = 'R5'; covers = n === 2 ? ['R3', ...(performance ? ['R4'] : []), 'R5'] : ['R5']; }
   else if (n >= 5) { own = IDS[(c - 1) % 4]; covers = [own]; }
   else {
     const kept = IDS.filter((r) => KEEP.slice(0, n).includes(r)); own = kept[c - 1];
@@ -76,6 +83,59 @@ export const openBlocking = (ctx, d, item) => findingsOf(d, item).filter((f) => 
 export const reviewsOf = (d, item) => Object.values(d.reviews).filter((r) => r.item === item.id && r.round === (item.round ?? 0)).sort((a, b) => a.cycle - b.cycle);
 
 /** Changed files in a sensitive area. Tests and documents about such an area are not the area itself. */
+/** A task whose own words are about speed, load, resources or concurrency gets a performance reviewer for its performance and edge-case cycle. */
+export const aboutPerformance = (item) => /\b(?:performance|latency|throughput|scalab\w*|scal(?:e|ing) to|memory|cpu|slow\w*|faster|response times?|load times?|under load|caching|cache[ds]?|n\+1|pagination|indexe?s?|timeouts?|concurren\w*|race conditions?|deadlocks?|parallel\w*)\b/i
+  .test([item.title, item.objective, item.description, ...(item.acceptance ?? []).map((a) => a.text)].filter(Boolean).join(' '));
+/**
+ * The specialist reviews the standard cycles gave a task, which the default of one review keeps (AR-3): security for a
+ * high-risk task or a change to a sensitive area, performance for a task about speed, the visual review for a task that
+ * builds approved screens. Accessibility reviews come only with three or more reviews (review.minReviews), as configuration.md says.
+ */
+export function specialistsOf(ctx, d, item) {
+  return [
+    ...(item.risk === 'high' || sensitiveFiles(ctx, d.snapshots?.[item.snapshot]?.files ?? []).length > 0 ? ['security'] : []),
+    ...(aboutPerformance(item) ? ['performance'] : []),
+    ...(refsOf(d.items, item).screens?.length ? ['visual'] : []),
+  ];
+}
+const SPECIALIST_AGENT = { 'security-reviewer': 'security', 'performance-reviewer': 'performance', 'visual-qa': 'visual' };
+const VISUAL_FILES = /\.(?:html?|css|scss|sass|less|jsx|tsx|vue|svelte)$/i;
+/**
+ * The specialists that still have to review the task, in the order security, performance, visual (AR-5). Worked out from
+ * the recorded reviews, never from the review number: a specialist is needed until its last review of the task passed,
+ * and again when a finding it reported was corrected after that, or when a later change touches its area (sensitive files
+ * for security, interface files for the visual review). A correction outside its area does not call it again.
+ */
+export function specialistsLeft(ctx, d, item) {
+  const wanted = specialistsOf(ctx, d, item); if (!wanted.length) return [];
+  const done = reviewsOf(d, item); const snap = d.snapshots?.[item.snapshot];
+  const by = (r) => SPECIALIST_AGENT[r.agent ?? d.workers?.[r.worker]?.agent] ?? null;
+  return wanted.filter((who) => {
+    const mine = done.filter((r) => by(r) === who); const last = mine.at(-1);
+    if (!last || last.verdict !== 'pass') return true;
+    // A finding that does not block stays open by design, so it does not call the specialist again (AR-7).
+    const workers = new Set(mine.map((r) => r.worker));
+    if (findingsOf(d, item).some((f) => workers.has(f.worker) && ((OPEN.has(f.status) && isBlocking(ctx, f)) || UNCHECKED.has(f.status) || (f.verification?.cycle ?? 0) > last.cycle))) return true;
+    const then = d.snapshots?.[last.snapshot];
+    if (!snap || !then || then.tree === snap.tree) return false;
+    if (who === 'performance') return false;
+    const files = then.base === snap.base ? ctx.git.changedBetween(then.commit, snap.commit) : (snap.files ?? []);
+    return who === 'security' ? sensitiveFiles(ctx, files).length > 0 : files.some((x) => VISUAL_FILES.test(x));
+  });
+}
+/**
+ * The independent reviews a task needs before it is verified. With three or more (review.minReviews) that number. Below
+ * three, the minimum and every specialist still needed: the reviews done, then one for each specialist left, or one for a
+ * correction not reviewed yet.
+ */
+export function reviewsNeeded(ctx, d, item) {
+  const min = ctx.config.review.minReviews; if (min >= 3) return min;
+  const left = specialistsLeft(ctx, d, item).length; const done = item.cycle ?? 0;
+  if (!done) return Math.max(min, 1 + left);
+  const last = reviewsOf(d, item).at(-1); const fresh = !!last && last.snapshot === item.snapshot && last.verdict === 'pass';
+  return Math.max(min, done + (left || (fresh ? 0 : 1)));
+}
+const reviewsText = (n) => (n > 1 ? ` (at least ${n})` : '');
 export const sensitiveFiles = (ctx, files) => files.filter((f) => matchesAny(f, ctx.config.review.expandOn, { nocase: true }) && !/\.(?:md|mdx|rst|txt|adoc)$/i.test(f) && !/(^|\/)(?:tests?|__tests__)\/|[._-](?:test|spec)\.[\w]+$|(^|\/)test_[^/]*\.py$/i.test(f));
 
 export function addFinding(ctx, d, emit, item, f) {
@@ -151,10 +211,11 @@ function replacements(ctx, d, item, findings) {
  */
 export function reviewScope(ctx, d, item) {
   const snap = d.snapshots[item.snapshot];
-  const cycle = item.cycle + 1; const cycles = ctx.config.review.cycles;
+  const cycle = item.cycle + 1; const cycles = ctx.config.review.minReviews; const needed = reviewsNeeded(ctx, d, item);
   const done = reviewsOf(d, item); const last = done.at(-1);
   const pending = findingsOf(d, item).filter((f) => UNCHECKED.has(f.status));
-  const r = responsibilityOf(cycle, cycles); const final = cycle >= cycles ? r.lens : null;
+  const special = cycles < 3 && cycle > 1 ? (specialistsLeft(ctx, d, item)[0] ?? null) : null;
+  const r = responsibilityOf(cycle, cycles, { performance: aboutPerformance(item), special }); const final = cycle >= needed ? r.lens : null;
   const securitySensitive = item.risk === 'high' || sensitiveFiles(ctx, snap.files ?? []).length > 0;
   const lens = { ...r, securitySensitive };
   if (!last) return { cycle, mode: 'full', from: item.base, to: snap.commit, files: snap.files, pending, focus: null, ...lens };
@@ -185,7 +246,7 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
   if (double.length) fail('BAD_RESULT', `Give one answer for each ID. Answered more than once: ${[...new Set(double)].join(', ')}.`);
   const known = new Set(item.acceptance.map((a) => a.id));
   const answered = new Map(result.acceptance.filter((a) => known.has(a.id)).map((a) => [a.id, a]));
-  const final = scope.cycle >= ctx.config.review.cycles || earlyExitApproved(ctx, d);
+  const final = scope.cycle >= reviewsNeeded(ctx, d, item) || earlyExitApproved(ctx, d);
   if (scope.mode === 'full' || final) {
     const missing = [...known].filter((k) => !answered.has(k));
     if (missing.length) fail('INCOMPLETE_REVIEW', `This cycle must report on every acceptance criterion. Missing: ${missing.join(', ')}.`);
@@ -234,20 +295,22 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
   const id = `${item.id}-R${item.round ? `${item.round}.` : ''}${scope.cycle}`;
   const open = openBlocking(ctx, d, item);
   d.reviews[id] = {
-    id, item: item.id, round: item.round ?? 0, cycle: scope.cycle, mode: scope.mode, responsibility: scope.responsibility, covers: scope.covers, focus: scope.lens, snapshot: item.snapshot, from: scope.from, to: scope.to, files: scope.files, worker: worker.id, agentId: agentId ?? null, runtime: !!runtime,
+    id, item: item.id, round: item.round ?? 0, cycle: scope.cycle, mode: scope.mode, agent: worker.agent ?? null, responsibility: scope.responsibility, covers: scope.covers, focus: scope.lens, snapshot: item.snapshot, from: scope.from, to: scope.to, files: scope.files, worker: worker.id, agentId: agentId ?? null, runtime: !!runtime,
     verdict: open.length ? 'changes_requested' : 'pass', stated: result.verdict, summary: result.summary, findings: created.map((f) => f.id), verified: pending.filter((f) => f.status === 'VERIFIED').map((f) => f.id), reopened: reopened.map((f) => f.id), superseded: [...replaced.keys()],
     packetBytes: worker.packetBytes ?? null, startedAt: worker.startedAt ?? worker.createdAt, at,
   };
-  emit('review.finished', { item: item.id, summary: `Review ${scope.cycle}/${ctx.config.review.cycles} (${scope.mode}, ${scope.responsibility}): ${open.length ? `${open.length} finding(s) to fix` : 'clean'}` });
+  emit('review.finished', { item: item.id, summary: `Review ${scope.cycle}${reviewsText(reviewsNeeded(ctx, d, item))} (${scope.mode}, ${scope.responsibility}): ${open.length ? `${open.length} finding(s) to fix` : 'clean'}` });
 
   if (open.length) {
-    const limit = ctx.config.review.cycles + ctx.config.review.extraCycles;
+    const limit = ctx.config.review.maxRounds;
     if (scope.cycle >= limit) return { next: 'escalate', reason: `${open.length} finding(s) are still open after ${scope.cycle} review cycles`, findings: open.map((f) => f.id) };
     const stuck = open.filter((f) => f.attempts >= ctx.config.review.attemptsPerFinding);
     if (stuck.length) return { next: 'escalate', reason: `${stuck.map((f) => f.id).join(', ')} could not be fixed in ${ctx.config.review.attemptsPerFinding} attempts`, findings: stuck.map((f) => f.id) };
     move(item, 'verification', 'fixing', `review ${scope.cycle}`, ctx.now());
     return { next: 'fix', findings: open.map((f) => f.id) };
   }
+  // Clean reviews that still do not finish the task are bounded by the same limit, so a task never reviews without end (AR-7).
+  if (!final && scope.cycle >= ctx.config.review.maxRounds) return { next: 'escalate', reason: `${scope.cycle} review cycles ran and the task still needs another review`, findings: [] };
   return { next: final ? 'verify' : 'review' };
 }
 
@@ -255,7 +318,7 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
 export function readyToVerify(ctx, d, item) {
   if (item.verification !== 'review') return false;
   const last = reviewsOf(d, item).at(-1);
-  return !!last && last.snapshot === item.snapshot && last.verdict === 'pass' && (item.cycle >= ctx.config.review.cycles || earlyExitApproved(ctx, d)) && !findingsOf(d, item).some((f) => UNCHECKED.has(f.status) || (OPEN.has(f.status) && isBlocking(ctx, f)));
+  return !!last && last.snapshot === item.snapshot && last.verdict === 'pass' && (item.cycle >= reviewsNeeded(ctx, d, item) || earlyExitApproved(ctx, d)) && !findingsOf(d, item).some((f) => UNCHECKED.has(f.status) || (OPEN.has(f.status) && isBlocking(ctx, f)));
 }
 
 /** Everything that must be true before a task counts as verified. Returns the reasons it is not, as { code, text }. */
@@ -263,7 +326,7 @@ export function verificationProblems(ctx, d, item) {
   const out = []; const add = (code, text) => out.push({ code, text }); const snap = d.snapshots[item.snapshot];
   if (!snap) return [{ code: 'NO_SNAPSHOT', text: 'There is no snapshot of the work' }];
   const done = reviewsOf(d, item);
-  if (item.cycle < ctx.config.review.cycles && !earlyExitApproved(ctx, d)) add('CYCLES', `Only ${item.cycle} of ${ctx.config.review.cycles} review cycles are complete`);
+  const needed = reviewsNeeded(ctx, d, item); if (item.cycle < needed && !earlyExitApproved(ctx, d)) add('CYCLES', `Only ${item.cycle} of the ${needed} required independent reviews are complete`);
   if (done.at(-1)?.snapshot !== item.snapshot) add('UNREVIEWED', 'The latest content has not been reviewed');
   if (ctx.config.review.requireRuntimeEvidence && done.some((r) => !r.runtime)) add('NO_RUNTIME_EVIDENCE', 'A review has no runtime evidence');
   const open = openBlocking(ctx, d, item);

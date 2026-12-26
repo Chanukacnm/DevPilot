@@ -1,6 +1,6 @@
 # Known limits
 
-- **Cost.** Each task uses a builder, five reviews and fixers as needed. Small goals get a short preparation, but the reviews stay. You can lower `review.cycles` or turn on `review.earlyExit`. Both need your approval.
+- **Cost.** Each task uses a builder, at least one independent review, and fixers and targeted re-reviews as its findings need. Small goals get a short preparation. A project set up before `review.minReviews` keeps its earlier number of reviews until you lower it, which needs your typed approval of the changed scope.
 - **Tokens are not counted.** Claude Code does not tell plugins how many tokens were used. The reports show sizes, counts and times instead.
 - **The session must be open.** Work continues between turns, not after you close Claude Code or the computer sleeps. It continues when you open the project again.
 - **No hidden sessions.** When the context is full, Claude Code compacts it and work goes on. DevPilot cannot open a new session by itself.
