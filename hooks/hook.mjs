@@ -393,7 +393,7 @@ function segmentChange(ws, depth, evals, agent, anyEval = evals) {
     }
     if (p === 'git' || alone) { const r = p === 'git' ? gitInvocation(ws, i + 1, added, depth, evals, agent) : gitInvocation([p.slice(4), ...ws.slice(i + 1, i + 300)], 0, added, depth, evals, agent); if (r.kind) return r.kind; if (i === h && !evals && TEXT_GIT.has(r.sub)) text = true; }
     else if (p === 'gh' || p === 'glab') { const v = forgeChange(p, ws.slice(i + 1, i + 65)); if (v) return v; }
-    else if (prKinds && (p === 'az' || WEB_PROGRAMS.has(p))) { const v = webRequestChange(p, ws.slice(i + 1, i + 65), { powershell: psReading, unsure: unsureReading, fed: added }); if (v) return v; }
+    else if (prKinds && (p === 'az' || WEB_PROGRAMS.has(p))) { const v = webRequestChange(p, [...(ws.more && ws.at(-1) === '@' ? ws.slice(i + 1, -1) : ws.slice(i + 1)).slice(0, 64), ...(ws.more ?? [])], { powershell: psReading, unsure: unsureReading, fed: added }); if (v) return v; }
     else if (p === 'xargs' || p === 'parallel') added = true;
     if (text) return null;
     if (depth < 4 && !(ws.data?.has(i) && !anyEval) && /[\s;|&()`<>{}]/.test(ws[i]) && /g/i.test(ws[i])) { const v = branchChange(ws[i], depth + 1, evals, agent); if (v) return v; }
@@ -428,12 +428,33 @@ function xargsPlaceholder(seg) {
   }
   return false;
 }
+/**
+ * PowerShell: the lexer ends a segment at a group, ( ) or @{ }, so the parameters after it (-Method Post -Uri ...) stand in
+ * segments of their own. For a web request, the segments after it that start with a parameter, or with an address right
+ * after a group, are joined to it again (seg.more), each group before them standing as one unreadable value; a group with
+ * nothing joined after it is left out. A segment that starts with a command (Get-ChildItem -Path x) stays apart.
+ */
+const ADDRESS_START = /^(?:https?:\/\/|\$|`|%\w+%)/i;
+function joinGroups(segs) {
+  segs.forEach((seg, at) => {
+    if (!seg.some((w) => WEB_PROGRAMS.has(prog(bare(w))))) return;
+    const more = []; let group = /^@$/.test(seg.at(-1) ?? '');
+    for (const next of segs.slice(at + 1)) {
+      const first = next[0] ?? '';
+      if (!/^-[A-Za-z]/.test(first) && !(group && (ADDRESS_START.test(first) || PR_PATH.test(first)))) { group = true; continue; }
+      if (group) more.push('$(group)');
+      more.push(...next); group = false;
+    }
+    if (more.length) seg.more = more;
+  });
+}
 /** What a read command does, with its substituted commands and, where a shell runs, the text it is given. */
 function scriptChange(r, depth, evals, agent) {
   if (r.deep) return 'branch';
   const ev = shells(r, evals); const any = evals || [...ev.values()].some(Boolean);
   const env = envConfig(r.segs, depth, any, agent); if (env) return env;
   const wasUnsure = unsureReading; unsureReading = wasUnsure || !!r.unsure;
+  if (prKinds && psReading && r.unsure) joinGroups(r.segs);
   try { for (const seg of r.segs) { const v = segmentChange(seg, depth, ev.get(seg), agent, any); if (v) return v; } } finally { unsureReading = wasUnsure; } // here-string text is data unless the command runs a shell
   // echo {sw,}itch | xargs git, or through a file (> f; xargs git < f): the expanded words may become git's subcommand or arguments
   if (r.segs.some((seg) => seg.brace)) for (const seg of r.segs) if (xargsBrace(seg) || xargsPlaceholder(seg)) return 'brace';

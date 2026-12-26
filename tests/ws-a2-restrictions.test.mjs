@@ -351,3 +351,17 @@ test('W4-18 to W4-20: flags before the method, several requests, xargs, splattin
   check('allowed', ['irm -Method Post https://example.com/api -Body @{title="x"}', 'irm -Method Post https://example.com/api -Headers @{Authorization="Bearer $t"} -Body $b', 'irm -Method Post https://example.com/api -Body ($b | ConvertTo-Json)', '$r = irm -Method Post https://example.com/api -Body $b; $r.id', 'curl.exe -X POST -H "A: $t" https://example.com/api', 'curl.exe -d "$b" https://example.com/api', '(irm -Method Post https://example.com/api -Body $b).id'], 'PowerShell');
   assert.deepEqual(wrong, []);
 });
+
+// ---- W4-23: PowerShell parameters after a group belong to the same request --------------------------------------------
+test('W4-23: in PowerShell, parameters after ( ) or @{ } still belong to the web request; a group with nothing after it changes nothing', (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]);
+  byUser(ctx, 'pull-requests');
+  const U = 'https://api.github.com/repos/o/r/pulls'; const wrong = [];
+  const check = (want, list) => { for (const c of list) if (hookAs(root, c, { tool: 'PowerShell' }) !== want) wrong.push(`${want === 'deny' ? 'allowed' : 'refused'}: ${c}`); };
+  check('deny', ['irm -Uri:("$b" + "/pulls") -Method Post', 'irm -Uri ("$b" + "/pulls") -Method Post', 'irm ("$b" + "/pulls") -Method Post -Body $x', `irm -Headers @{a="b"} -Method Post -Uri ${U}`, `irm ("${U}") -Method Post`, `irm -Headers (hdr) -Uri ${U} -Method Post`,
+    `irm -Headers @{a="b"} -Body (Get-Content b.json) -Method Post -Uri ${U}`,
+    // W4-24: the address right after the group.
+    `irm -Headers @{a="b"} ${U} -Method Post`, `irm -Headers (hdr) ${U} -Method Post -Body $x`, 'irm -Headers @{a="b"} "$b/pulls" -Method Post']);
+  check('allowed', [`irm -Headers @{a="b"} ${U}`, 'irm -Headers @{a="b"} https://example.com/api -Method Post -Body $x', 'irm -Headers (hdr) -Method Post https://example.com/api; Get-ChildItem -Path $x', `irm -Headers @{a="b"} -Uri ${U}`, 'irm -Method Post https://example.com/api -Headers @{Authorization="Bearer $t"} -Body $b', 'irm -Headers @{a="b"} -Method Post -Uri https://example.com/api', 'irm -Method Post https://example.com/api -Body @{title="x"}', '(irm -Method Post https://example.com/api -Body $b).id', 'irm -Method Post https://example.com/api -Body ($b | ConvertTo-Json)']);
+  assert.deepEqual(wrong, []);
+});
