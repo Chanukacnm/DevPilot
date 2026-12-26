@@ -74,7 +74,7 @@ function workNodes(o) {
   const order = ['active', 'ready', 'waiting', 'blocked', 'failed', 'verified', 'completed', 'deferred'];
   const tasks = [...list(o.tasks)].sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group)).map((t) => node(`task/${t.id}`, `${t.id} ${t.title}`, {
     description: t.status, icon: taskIcon(t.group), command: { id: 'devpilot.showDetails', args: [t.id] },
-    tooltip: [t.detail, t.testing ? `Checks: ${t.testing.run} run, ${t.testing.reused} reused` : '', t.cycle ? `Review ${t.cycle} of ${t.cycles}` : '', t.commit ? `Commit ${t.commit}` : ''].filter(Boolean).join('\n'),
+    tooltip: [t.detail, t.testing ? `Checks: ${t.testing.run} run, ${t.testing.reused} reused` : '', t.cycle ? `Review ${t.cycle} of ${t.cycles}` : '', t.commit ? `Commit ${t.commit}` : '', ...list(t.gates).map((g) => `Gate ${clip(g.id, 30)} (${clip(g.kind, 30)}): ${clip(g.title, 120)}, ${clip(g.status, 20)}${g.approval ? `, ${clip(g.approval, 20)}` : ''}`)].filter(Boolean).join('\n'),
   }));
   const reviews = list(o.tasks).filter((t) => t.cycle && !['completed', 'verified'].includes(t.group)).map((t) => node(`review/${t.id}`, `${t.id} review ${t.cycle} of ${t.cycles}`, {
     description: `${t.findings?.open ?? 0} open · ${t.findings?.fixed ?? 0} fixed · ${t.findings?.verified ?? 0} checked`, icon: 'checklist', command: { id: 'devpilot.showDetails', args: [t.id] },
@@ -253,9 +253,9 @@ function changeText(v) {
 // send in Claude Code, and every other command only shows or asks.
 
 /** The approval kinds that count only when the user types the answer. The service's own list wins when it gives one. */
-const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension', 'accept-stage-findings', 'isolation', 'protected-branch'];
+const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension', 'accept-stage-findings', 'isolation', 'protected-branch', 'gate-removal'];
 /** How the help text names each typed-only kind. A kind it does not know is shown by its name. */
-const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations, migration history changes and runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions', 'accept-stage-findings': 'accepted review findings of planning stages', isolation: 'task worktrees for parallel agents', 'protected-branch': 'commits and pushes on a protected branch' };
+const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations, migration history changes and runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions', 'accept-stage-findings': 'accepted review findings of planning stages', isolation: 'task worktrees for parallel agents', 'protected-branch': 'commits and pushes on a protected branch', 'gate-removal': 'removals of gates' };
 const kindWords = (k) => (Object.hasOwn(KIND_WORDS, k) ? KIND_WORDS[k] : words(k).replaceAll('-', ' '));
 /** "a, b and c" */
 const joinWords = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);

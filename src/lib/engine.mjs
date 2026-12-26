@@ -10,7 +10,7 @@ import { UNCHECKED, acceptRisk, addFinding, findingsOf, openBlocking, readyToVer
 import { runChecks, taskSelection } from './testing.mjs';
 import { commitTask, findUnexpectedCommits, gitLock, rebaseOntoHead } from './commit.mjs';
 import { closeWorkspace, dropDrafts, restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
-import { addBlocker, applyDecision, askAboutGates, blockedBy, checkDecisions, clearGate, openBlockers, openDecidedGates, pruneBlockers, resolveBlocker } from './blockers.mjs';
+import { addBlocker, applyDecision, askAboutGates, blockedBy, checkDecisions, clearGate, openBlockers, openDecidedGates, pruneBlockers, removeGate, repairGates, resolveBlocker } from './blockers.mjs';
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator, hostId, processStart } from './context.mjs';
@@ -40,6 +40,7 @@ function applyAnswers(ctx, d, emit) {
     a.applied = nowIso(ctx.now());
     if (a.kind === 'decision') applyDecision(ctx, d, emit, a.decision);
     if (a.kind === 'gate' && a.status === 'approved') { try { clearGate(ctx, d, emit, a.gate, { approval: a.id, evidence: `Approved by the user in ${a.id}` }); } catch (e) { a.problem = e.message; } }
+    if (a.kind === 'gate-removal' && a.status === 'approved') { try { removeGate(ctx, d, emit, a); } catch (e) { a.problem = e.message; } }
     if (a.kind === 'scope' && a.status === 'rejected') applyRejected(ctx, d, emit, a);
     if (a.kind === 'design') applyRejected(ctx, d, emit, a); // an approval is recorded on the design versions, a rejection starts a revision
     if (a.kind === 'commit-task' && d.items[a.item]) d.items[a.item].commitAnswer = { status: a.status, snapshot: a.binding };
@@ -132,7 +133,7 @@ export function reconcile(ctx) {
     ctx.assertCoordinator(d);
     d.meta.branch ??= { name: ctx.git.branch(), baseline: ctx.git.head(), lastSeen: ctx.git.head(), hold: null };
     d.meta.branch.name ??= ctx.git.branch();
-    reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); applyAnswers(ctx, d, emit); designGates(ctx, d, emit); openDecidedGates(ctx, d); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
+    reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); applyAnswers(ctx, d, emit); designGates(ctx, d, emit); repairGates(ctx, d, emit); openDecidedGates(ctx, d, emit); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
     importConfigured(ctx, d, emit);
     checkDecisions(ctx, d, emit); // decision conflicts that arise during execution get their blocker now, not at the next planning
     findUnexpectedCommits(ctx, d, emit); askAboutCommits(ctx, d, emit); askToCommit(ctx, d, emit);

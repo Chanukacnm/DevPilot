@@ -10,7 +10,7 @@ import { FOREIGN, claimCoordinator, createContext, findRoot, foreignState, relea
 import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages, workflowStages } from '../src/lib/bootstrap.mjs';
 import { activate, deactivate, inspectPlugins, restrict, unrestrict } from '../src/lib/activation.mjs';
 import { advance, reconcile, run, saveCheckpoint, setRun } from '../src/lib/engine.mjs';
-import { addBlocker, addDecision, analyseBlocker, blockedBy, blockerView, decisionViews, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
+import { addBlocker, addDecision, analyseBlocker, blockedBy, blockerView, decisionViews, openBlockers, requestGate, requestGateRemoval, resolveBlocker } from '../src/lib/blockers.mjs';
 import { briefing, waitingFor } from '../src/lib/continuation.mjs';
 import { finalReport, metrics, overview, progress, statusText } from '../src/lib/report.mjs';
 import { WORKFLOWS, WORKFLOW_NAMES, configFile, normaliseConfig, recommendWorkflow, requestedModel, saveConfig, withWorkflow } from '../src/lib/config.mjs';
@@ -186,7 +186,11 @@ const commands = {
     return print(a ? `Waiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer counts` : `${action === 'push' ? 'Pushing' : 'Committing on'} "${branch}" is allowed already.`);
   },
   approvals() { const ctx = project(); const l = Object.values(ctx.state.approvals).filter((a) => flags.all || a.status === 'pending'); show(l, l.map((a) => `${a.id} [${a.status}] ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}`).join('\n') || 'Nothing is waiting for an answer'); },
-  gate() { const ctx = project(); need(words[0] === 'request', '"request <gate ID>"'); const a = ctx.store.transact((d, emit) => requestGate(ctx, d, emit, need(words[1], 'A gate ID'))); print(`Waiting for the user: ${a.id}`); },
+  gate() {
+    const ctx = project(); need(['request', 'remove'].includes(words[0]), '"request <gate ID>" or "remove <gate ID> --reason <why>"');
+    if (words[0] === 'remove') { const a = ctx.store.transact((d, emit) => requestGateRemoval(ctx, d, emit, need(words[1], 'A gate ID'), { reason: typeof flags.reason === 'string' ? flags.reason : '' })); return print(`Waiting for the user: ${a.id}. Only a typed "approve ${a.id}" removes the gate`); }
+    const a = ctx.store.transact((d, emit) => requestGate(ctx, d, emit, need(words[1], 'A gate ID'))); return print(`Waiting for the user: ${a.id}`);
+  },
   hold() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); if (flags.release) { if (i.hold?.kind !== 'on_hold') fail('NOT_HELD', i.hold?.kind === 'blocked' ? `${i.id} is blocked by ${i.hold.blocker}. Resolve that instead.` : `${i.id} is not on hold.`); i.hold = blockedBy(d, i); } else i.hold = { kind: 'on_hold', reason: words.slice(1).join(' ') || 'On hold', at: nowIso() }; emit('task.hold', { item: i.id, summary: `${i.id} ${i.hold ? 'is on hold' : 'continues'}` }); }); print('Done'); },
   urgent() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); for (const x of below(d, i)) x.priority = 'urgent'; emit('task.priority', { item: i.id, summary: `${i.id} is urgent and starts next` }); }); print('Done. Run: devpilot next'); },
   guide() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); const text = need(words.slice(1).join(' '), 'The guidance'); for (const x of below(d, i)) x.guidance = [...(x.guidance ?? []), { at: nowIso(), text, blocker: 'note' }].slice(-10); emit('task.guidance', { item: i.id, summary: `Guidance added to ${i.id}` }); }); print('The next agent on this task gets it'); },
@@ -387,7 +391,7 @@ Planning    plan [apply <file> | again], registry, stage retry|accept (accept as
             findings [list | carry [SF-n ...] [--to <stage>] | resolve <SF-n> --evidence "..." | accept <SF-n ...> --reason "..."]: review findings of the planning stages
 Workflow    mode [show], mode recommend [--goal "..."], mode set auto|quick-fix|feature|full|enterprise|team|audit|recovery
 Control     pause, stop, resume [--takeover], activate [disable <plugin>], deactivate, plugins, restrict, checkpoint
-Questions   approvals, decisions, decision add, gate request <ID>, blockers, blocker add|analyse|resolve
+Questions   approvals, decisions, decision add, gate request|remove <ID>, blockers, blocker add|analyse|resolve
 Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
 Delivery    delivery [check | retry | amend | accept]
 Branch      branch [status], branch allow-protected [commit|push], branch allow-worktrees (each asks for your typed approval; DevPilot never creates or switches branches)

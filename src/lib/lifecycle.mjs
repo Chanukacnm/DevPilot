@@ -28,7 +28,7 @@ const MOVES = {
     pr_open: ['merged', 'queued', 'held'],
     merged: ['none'],
   },
-  activation: { not_applicable: ['gated'], gated: ['approved'], approved: ['active', 'gated'], active: ['gated'] },
+  activation: { not_applicable: ['gated'], gated: ['approved', 'not_applicable'], approved: ['active', 'gated', 'not_applicable'], active: ['gated'] }, // gated → not_applicable: the user removed the last production gate
 };
 
 export function move(item, dimension, to, reason = '', now = Date.now()) {

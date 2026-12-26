@@ -2,7 +2,7 @@
 // The decision model (shown IDs, states, provenance and the conflict check) is in decisions.mjs; asking, answering through
 // approvals and opening what waited for an answer are here.
 import { clip, fail, hashOf, nowIso, similar, uniq } from './util.mjs';
-import { ancestors, dependencyMap, effectiveDeps, leaves } from './plan.mjs';
+import { ancestors, decisionOfGate, dependencyMap, effectiveDeps, leaves, MANDATORY_GATES, scopeHash } from './plan.mjs';
 import { heldBy, move, isVerified, openGates, readiness, satisfiesDependents } from './lifecycle.mjs';
 import { approvalCheck, requestApproval } from './approvals.mjs';
 import { addFinding, findingsOf, isBlocking } from './review.mjs';
@@ -277,16 +277,66 @@ export function applyDecision(ctx, d, emit, id) {
   for (const it of Object.values(d.items)) {
     if (q.items.includes(it.id)) advise(ctx, it, q);
   }
-  openDecidedGates(ctx, d);
+  openDecidedGates(ctx, d, emit);
   for (const b of openBlockers(d)) if (b.decision && findDecision(d, b.decision)?.id === q.id) resolveBlocker(ctx, d, emit, b.id, { resolution: `${decisionRef(d, q)}: ${q.answer}`, by: 'user' });
 }
 
 /**
  * A gate that waits for a decision opens when the decision was made, also when the gate was added later. The gate may name
  * the decision by its A-n or its D-n; a decision that was replaced counts with the answer of the one that replaced it.
+ * The gate remembers which decision and answer cleared it. When the question is asked again and answered differently, the
+ * gate reopens once: its earlier state goes to the gate history, and the new answer clears it (DP-026, DP-031). The same
+ * answer given again changes nothing, and nothing is ever asked as a separate gate approval.
  */
-export function openDecidedGates(ctx, d) {
-  for (const it of Object.values(d.items)) for (const g of it.gates ?? []) { if (g.kind !== 'decision' || g.status === 'cleared') continue; const q = currentDecision(d, g.decision); if (q && decisionState(d, q) === 'active') Object.assign(g, { status: 'cleared', evidence: `${decisionRef(d, q)}: ${q.answer ?? 'approved'}`, at: nowIso(ctx.now()) }); }
+export function openDecidedGates(ctx, d, emit = () => {}) {
+  for (const it of Object.values(d.items)) for (const g of it.gates ?? []) {
+    if (g.kind !== 'decision') continue;
+    const q = currentDecision(d, g.decision); if (!q) continue; // repairGates holds a gate whose decision cannot be found
+    const live = decisionState(d, q) === 'active'; const answer = q.answer ?? null;
+    if (g.status === 'cleared') {
+      if (g.clearedBy === undefined) {
+        // Cleared by an earlier version: the decision it was cleared with is the one it names, or the one its evidence names
+        // ("A-1: Redis"). If that one was replaced since, the gate reopens once with history and is cleared with the answer in
+        // force. If neither names a decision, nothing is guessed: the gate counts as cleared by the decision in force when it
+        // was first read, which only an answer changed after that reopens.
+        const named = findDecision(d, /^\s*([AD]-[\w-]+):/.exec(String(g.evidence ?? ''))?.[1]) ?? findDecision(d, g.decision);
+        if (!live) continue;
+        if (!named || named.id === q.id) { Object.assign(g, { clearedBy: q.id, answer }); continue; }
+        g.clearedBy = named.id; g.answer = named.answer ?? null;
+      }
+      if (!live || g.clearedBy === q.id) continue;
+      if ((g.answer ?? null) === answer) { g.clearedBy = q.id; continue; }
+      const at = nowIso(ctx.now());
+      it.gateHistory = [...(it.gateHistory ?? []), { ...g, status: 'superseded', reason: `${decisionRef(d, q)} changed the answer to: ${clip(answer ?? 'approved', 200)}`, source: 'decision', at }].slice(-100);
+      emit('gate.reopened', { item: it.id, summary: `${g.id} reopened: ${decisionRef(d, q)} changed the answer` });
+      Object.assign(g, { status: 'open', evidence: '' });
+    }
+    if (live) Object.assign(g, { status: 'cleared', evidence: `${decisionRef(d, q)}: ${answer ?? 'approved'}`, at: nowIso(ctx.now()), clearedBy: q.id, answer });
+  }
+}
+
+/**
+ * Decision gates saved by an earlier version may name their decision only in the title, or not at all (DP-031). Each is
+ * repaired once, with a journal event, when its title names exactly one answered decision. Otherwise one blocker holds it
+ * and says how to fix the plan; it is never asked as a separate gate approval. The blocker closes when the gate is fixed.
+ */
+export function repairGates(ctx, d, emit) {
+  const found = new Map();
+  for (const it of Object.values(d.items)) for (const g of it.gates ?? []) {
+    if (g.kind !== 'decision' || g.status === 'cleared') continue;
+    const key = `${it.id}:${g.id}`;
+    if (g.decision && findDecision(d, g.decision)) continue;
+    // A reference to a question not asked yet keeps the task waiting; it is named in one blocker until the question exists.
+    const r = g.decision ? { error: (id) => `${id} waits for ${clip(String(g.decision), 40)}, which has not been asked. The task waits until a decision with that ID is asked and answered. If the ID is wrong, only the user removes the gate: devpilot gate remove ${id} --reason "<why>"` } : decisionOfGate(d, { title: g.title });
+    if (r.decision) { for (const a of Object.values(d.approvals)) if (a.status === 'pending' && a.kind === 'gate' && a.gate === g.id) Object.assign(a, { status: 'superseded', closedAt: nowIso(ctx.now()), note: `${g.id} is cleared by the answer of ${r.decision}` }); g.decision = r.decision; emit('gate.repaired', { item: it.id, summary: `${g.id}: waits for ${r.decision}, which its title names` }); continue; }
+    found.set(key, true);
+    // A gate request an earlier version made for this gate would only confuse: the gate is answered by its decision.
+    for (const a of Object.values(d.approvals)) if (a.status === 'pending' && a.kind === 'gate' && a.gate === g.id) Object.assign(a, { status: 'superseded', closedAt: nowIso(ctx.now()), note: `${g.id} is a decision gate: it is cleared by the answer of its decision` });
+    if (Object.values(d.blockers).some((b) => b.gateRef === key && b.status === 'open')) continue;
+    const b = addBlocker(ctx, d, emit, { item: it.id, kind: 'decision', class: 'requirement', source: 'gate', owner: 'user', title: g.decision ? `${g.id} waits for ${clip(String(g.decision), 40)}, which has not been asked` : `${g.id} waits for a decision it does not name: ${clip(g.title ?? '', 200)}`, evidence: r.error(g.id), rootCause: 'A plan of an earlier version named the decision only in words', options: g.decision ? [`Ask the decision ${clip(String(g.decision), 40)} and answer it`, `If the ID is wrong: devpilot gate remove ${g.id} --reason "<why>" (only the user approves it)`] : [`Revise the plan so that ${g.id} keeps its title and has "decision": the D-n it waits for`, 'Ask the question with devpilot decision add, then revise the plan'] });
+    b.gateRef = key;
+  }
+  for (const b of openBlockers(d)) if (b.gateRef && !found.has(b.gateRef)) resolveBlocker(ctx, d, emit, b.id, { resolution: 'The gate names its decision now, or it is no longer in the plan', by: 'engine' });
 }
 
 /**
@@ -313,7 +363,8 @@ export function askAboutGates(ctx, d, emit) {
   for (const it of all) {
     if (isVerified(it) || heldBy(d, it) || !approved(it) || effectiveDeps(d.items, it, all).some((x) => !d.items[x] || !satisfiesDependents(d.items[x]))) continue;
     for (const g of openGates(d, it)) {
-      const q = g.kind === 'decision' ? currentDecision(d, g.decision) : null; if (q?.status === 'pending') continue;
+      // A decision gate waits for its decision and is never asked as a gate of its own (DP-026).
+      const q = g.kind === 'decision' ? currentDecision(d, g.decision) : null; if (g.kind === 'decision' && (!q || q.status === 'pending')) continue;
       const before = q ? d.approvals[q.approval] : Object.values(d.approvals).filter((a) => a.kind === 'gate' && a.gate === g.id && a.binding === gateBinding(d.items[g.item], g)).at(-1);
       if (before?.status === 'rejected') { if (!before.reported) { before.reported = true; addBlocker(ctx, d, emit, { item: it.id, kind: 'external', title: `The user said no to: ${g.title}`, evidence: before.note || `Rejected in ${before.id}`, options: ['Change the plan so that this is not needed', 'Leave the task out'], source: 'gate' }); } } else if (before?.status !== 'pending') requestGate(ctx, d, emit, g.id);
     }
@@ -330,14 +381,15 @@ export function clearGate(ctx, d, emit, gateId, { evidence, approval = null }) {
     const g = it.gates?.find((x) => x.id === gateId);
     if (!g) continue;
     if (g.status === 'cleared') return g;
-    if (approval !== null) {
+    if (approval !== null && approval !== undefined && approval !== '') {
+      if (g.kind === 'decision') fail('DECISION_GATE', `${gateId} is cleared by the answer of its decision, not by a gate approval.`);
       const a = Object.hasOwn(d.approvals, approval) ? d.approvals[approval] : null;
       const why = !a ? `there is no approval ${clip(String(approval), 40)}` : a.status !== 'approved' ? `${a.id} is ${a.status}, not approved` : a.kind !== 'gate' || a.gate !== gateId ? `${a.id} was not asked for ${gateId}` : a.binding !== gateBinding(it, g) ? `${a.id} was asked for ${gateId} as it was before ("${clip(a.title ?? '', 120)}"); the gate is now "${clip(g.title ?? '', 120)}"` : '';
       if (why) fail('STALE_APPROVAL', `${gateId} stays open: ${why}. Ask again with: devpilot gate request ${gateId}`);
     } else if (BY_USER.has(g.kind)) fail('NEEDS_USER', `${gateId} can only be cleared by the user. Ask with: devpilot gate request ${gateId}`);
     else if (!evidence) fail('NO_EVIDENCE', `Give the evidence that ${gateId} is met.`);
+    if (g.kind === 'production' && it.activation === 'gated' && !it.gates.some((x) => x.id !== g.id && x.kind === 'production' && x.status !== 'cleared')) move(it, 'activation', 'approved', gateId, ctx.now());
     Object.assign(g, { status: 'cleared', evidence: clip(evidence ?? `Approved in ${approval}`, 1000), at: nowIso(ctx.now()) });
-    if (g.kind === 'production' && it.activation === 'gated' && !it.gates.some((x) => x.kind === 'production' && x.status !== 'cleared')) move(it, 'activation', 'approved', gateId, ctx.now());
     emit('gate.cleared', { item: it.id, summary: `${gateId}: ${g.title}` });
     return g;
   }
@@ -349,9 +401,51 @@ export function requestGate(ctx, d, emit, gateId) {
   const it = Object.values(d.items).find((x) => x.gates?.some((g) => g.id === gateId));
   if (!it) fail('UNKNOWN_GATE', `There is no gate ${gateId}.`);
   const g = it.gates.find((x) => x.id === gateId);
+  if (g.kind === 'decision') { const q = currentDecision(d, g.decision); fail('DECISION_GATE', `${gateId} waits for ${q ? decisionRef(d, q) : 'a decision'} and clears when it is answered${q?.status === 'pending' ? `: approve ${q.approval} <your answer>` : ''}.`); }
   const a = requestApproval(ctx, d, emit, { kind: 'gate', title: g.title, details: [`${it.id}: ${it.title}`, `Type: ${g.kind}`], binding: gateBinding(it, g), item: it.id });
   a.gate = gateId;
   return a;
+}
+
+/**
+ * Ask the user to remove a gate (DP-032). Only the user's typed approval of this request removes it: a plan approval never
+ * removes a gate that only the user clears. The request names the gate as it is now and the reason, so a gate that changes
+ * afterwards is not removed by it.
+ */
+export function requestGateRemoval(ctx, d, emit, gateId, { reason = '' } = {}) {
+  const it = Object.values(d.items).find((x) => x.gates?.some((g) => g.id === gateId));
+  if (!it) fail('UNKNOWN_GATE', `There is no gate ${gateId}.`);
+  const g = it.gates.find((x) => x.id === gateId); const why = clip(String(reason ?? '').trim(), 500);
+  if (!why) fail('USAGE', `Say why ${gateId} is removed: devpilot gate remove ${gateId} --reason "<why>"`);
+  const a = requestApproval(ctx, d, emit, { kind: 'gate-removal', title: `Remove gate ${gateId} of ${it.id}: ${g.title}`, binding: removalBinding(it, g, why), item: it.id, details: [`${it.id}: ${it.title}`, `Type: ${g.kind}`, `${MANDATORY_GATES.has(g.kind) ? 'Only you clear this gate. ' : ''}It is ${g.status} now`, `Reason: ${why}`, 'Approving removes the gate. It stays in the gate history. The task changes, so its scope is approved again, and any other removal for this task that was asked before this one is answered must be asked again'] });
+  Object.assign(a, { gate: gateId, reason: why });
+  return a;
+}
+const removalBinding = (it, g, why) => hashOf(['gate-removal', g.id, gateBinding(it, g), why]);
+/** Carry out an approved gate removal. A request for the gate as it was before clears nothing and says why. */
+export function removeGate(ctx, d, emit, a) {
+  const it = Object.values(d.items).find((x) => x.gates?.some((g) => g.id === a.gate)); const g = it?.gates.find((x) => x.id === a.gate);
+  if (!g) fail('UNKNOWN_GATE', `${a.gate} is no longer in the plan, so ${a.id} removed nothing.`);
+  if (a.status !== 'approved' || a.binding !== removalBinding(it, g, a.reason ?? '')) fail('STALE_APPROVAL', `${a.gate} changed after ${a.id} was asked, so it was not removed. Ask again with: devpilot gate remove ${a.gate} --reason "<why>"`);
+  const at = nowIso(ctx.now());
+  // Activation follows the production gates that remain: none, all cleared, or one still open. A task already active stays
+  // so. Changed first: nothing is half done if it is refused.
+  if (g.kind === 'production' && it.activation !== 'active') {
+    const left = it.gates.filter((x) => x.kind === 'production' && x.id !== g.id);
+    const to = !left.length ? 'not_applicable' : left.every((x) => x.status === 'cleared') ? 'approved' : 'gated';
+    if (it.activation !== to && !(it.activation === 'not_applicable' && to === 'approved')) move(it, 'activation', to, `${g.id} removed in ${a.id}`, ctx.now());
+  }
+  it.gates = it.gates.filter((x) => x.id !== g.id);
+  it.gateHistory = [...(it.gateHistory ?? []), { ...g, status: 'obsolete', reason: a.reason, source: `Removed by the user in ${a.id}`, at }].slice(-100);
+  it.scope = scopeHash(it); it.history = [...(it.history ?? []), { at, event: 'gate removed', note: `${g.id} in ${a.id}` }];
+  emit('gate.removed', { item: it.id, summary: `${g.id} removed in ${a.id}: ${clip(a.reason ?? '', 200)}` });
+  return g;
+}
+/** A gate as every view shows it: its state, and the decision or approval that answers it. */
+export function gateView(d, g) {
+  if (g.kind === 'decision') { const q = currentDecision(d, g.decision); return { id: g.id, kind: g.kind, title: g.title, status: g.status, decision: q ? decisionRef(d, q) : null, approval: q?.approval ?? null }; }
+  const asked = Object.values(d.approvals).filter((a) => a.kind === 'gate' && a.gate === g.id).at(-1);
+  return { id: g.id, kind: g.kind, title: g.title, status: g.status, decision: null, approval: asked?.id ?? null };
 }
 
 /** A blocker is worth attention only while something still waits for it. */

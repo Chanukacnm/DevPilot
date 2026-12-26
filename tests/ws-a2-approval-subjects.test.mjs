@@ -22,18 +22,32 @@ test('T2-a: the stale request of a renamed infrastructure gate clears nothing an
   const d = ctx.state; const g = d.items.T1.gates[0];
   assert.equal(g.title, 'Provision Upstash Redis');
   assert.equal(g.status, 'open', 'an approval of "Provision Vercel Blob cache" does not clear "Provision Upstash Redis"');
-  assert.match(d.approvals[stale.id].problem ?? '', /T1-G1/, 'the stale approval records why it cleared nothing');
+  assert.match(d.approvals[stale.id].problem ?? '', /T1-G1 stays open: .*as it was before/, 'the stale approval records why it cleared nothing');
 });
 
-test('T2-a: an approval clears only the gate it was asked for, and only once it is approved', async (t) => {
-  const { ctx } = makeProject(t);
-  start(ctx, [task('T1', { gates: [{ kind: 'infrastructure', title: 'A queue exists' }, { kind: 'external', title: 'The partner enables the API' }] })]);
+// Each claim has a test of its own, so that each is shown to fail on the code before the fix.
+const twoGates = (t) => { const p = makeProject(t); start(p.ctx, [task('T1', { gates: [{ kind: 'infrastructure', title: 'A queue exists' }, { kind: 'external', title: 'The partner enables the API' }] })]); return p; };
+test('T2-a: a pending approval clears no gate', async (t) => {
+  const { ctx } = twoGates(t);
   const a = ctx.store.transact((d, emit) => requestGate(ctx, d, emit, 'T1-G1'));
-  assert.throws(() => ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G1', { approval: a.id, evidence: 'pending' })), /T1-G1/, 'a pending approval clears nothing');
-  typed(ctx, a.id);
-  assert.throws(() => ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G2', { approval: a.id, evidence: `Approved by the user in ${a.id}` })), /T1-G2/, 'the approval of T1-G1 does not clear T1-G2');
-  assert.throws(() => ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G2', { approval: 'A-999', evidence: 'made up' })), /T1-G2/, 'an approval that does not exist clears nothing');
+  assert.throws(() => ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G1', { approval: a.id, evidence: 'pending' })), /T1-G1 stays open: .* is pending, not approved/);
+  assert.equal(ctx.state.items.T1.gates[0].status, 'open');
+});
+test('T2-a: the approval of one gate does not clear another gate', async (t) => {
+  const { ctx } = twoGates(t);
+  const a = ctx.store.transact((d, emit) => requestGate(ctx, d, emit, 'T1-G1')); typed(ctx, a.id);
+  assert.throws(() => ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G2', { approval: a.id, evidence: `Approved by the user in ${a.id}` })), /T1-G2 stays open: .* was not asked for T1-G2/);
   assert.equal(ctx.state.items.T1.gates[1].status, 'open');
+});
+test('T2-a: an approval that does not exist clears no gate', async (t) => {
+  const { ctx } = twoGates(t);
+  assert.throws(() => ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G2', { approval: 'A-999', evidence: 'made up' })), /T1-G2 stays open: there is no approval A-999/);
+  assert.equal(ctx.state.items.T1.gates[1].status, 'open');
+});
+test('T2-a: an empty approval ID counts as none, so evidence still clears a gate that is not user-only', async (t) => {
+  const { ctx } = twoGates(t);
+  ctx.store.transact((d, emit) => clearGate(ctx, d, emit, 'T1-G2', { approval: '', evidence: 'The partner confirmed by e-mail on 26 Dec' }));
+  assert.equal(ctx.state.items.T1.gates[1].status, 'cleared');
 });
 
 test('T2-a: a matching approval still clears an infrastructure gate, and evidence alone still clears it without one', async (t) => {

@@ -13,11 +13,11 @@ const ID = 'A-\\d{1,6}';
  * What only the user's own typed "approve A-n" answers, never a choice in a dialog. An agent puts a dialog together, so it
  * cannot show which plan, design, deployment, weaker policy or accepted risk is meant. The hook and the policy use this too.
  */
-export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance', migration: 'a destructive migration, a change to migration history or a migration run outside development', 'breaking-api-change': 'a breaking API change', extension: 'an extension', 'accept-stage-findings': 'an acceptance of planning-stage review findings', isolation: 'task worktrees for parallel agents', 'protected-branch': 'a commit or push on a protected branch' });
+export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance', migration: 'a destructive migration, a change to migration history or a migration run outside development', 'breaking-api-change': 'a breaking API change', extension: 'an extension', 'accept-stage-findings': 'an acceptance of planning-stage review findings', isolation: 'task worktrees for parallel agents', 'protected-branch': 'a commit or push on a protected branch', 'gate-removal': 'the removal of a gate' });
 export const typedOnly = (kind) => Object.hasOwn(TYPED_ONLY, kind);
 
 export function requestApproval(ctx, d, emit, { kind, title, details = [], binding, items = null, decision = null, item = null, authors = null }) {
-  const same = Object.values(d.approvals).find((a) => a.status === 'pending' && a.kind === kind && a.item === item && a.decision === decision && (!['gate', 'plugin'].includes(kind) || a.title === title) && (kind !== 'design' || a.items?.gate === items?.gate));
+  const same = Object.values(d.approvals).find((a) => a.status === 'pending' && a.kind === kind && a.item === item && a.decision === decision && (!['gate', 'plugin', 'gate-removal'].includes(kind) || a.title === title) && (kind !== 'design' || a.items?.gate === items?.gate));
   if (same && same.binding === binding) return same;
   if (same) { same.status = 'superseded'; same.closedAt = nowIso(ctx.now()); }
   const n = (d.meta.approvalSeq ?? 0) + 1;
