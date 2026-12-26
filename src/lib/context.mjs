@@ -204,10 +204,13 @@ export function continueSession(ctx) {
   return ctx.store.transact((d, emit) => {
     const c = d.meta.coordinator; if (!same(c)) return false;
     c.earlier = [...(c.earlier ?? []), c.session].slice(-20); for (const w of Object.values(d.workers)) if (w.session === c.session) w.session = ctx.session;
+    d.meta.coordinatedSince = keepSince({ ...d.meta.coordinatedSince, [ctx.session]: d.meta.coordinatedSince?.[c.session] ?? c.since });
     c.session = ctx.session; emit('coordinator.continued', { summary: 'The conversation was cleared. The same session goes on coordinating' }); return true;
   });
 }
 
+/** When each session first coordinated the project (W4-14), the latest 50. */
+const keepSince = (m) => Object.fromEntries(Object.entries(m).filter(([, v]) => v).slice(-50));
 /** Become the coordinator, or renew. Taking over a live lease needs the user's explicit choice. */
 export function claimCoordinator(ctx, { takeover = false } = {}) {
   continueSession(ctx);
@@ -218,6 +221,7 @@ export function claimCoordinator(ctx, { takeover = false } = {}) {
     if (leaseHeld(ctx, d) && !takeover) fail('COORDINATED_ELSEWHERE', `Another Claude Code session is coordinating this project (last active ${c.renewedAt}). Use that session, or take over with /devpilot:resume takeover.`);
     const next = { ...me, session: ctx.session, fence: (c?.fence ?? 0) + 1, since: nowIso(ctx.now()), renewedAt: nowIso(ctx.now()), expires: nowIso(ctx.now() + ctx.config.continuation.leaseMinutes * 60_000), previous: c?.session ?? null };
     d.meta.coordinator = next; ctx.fence = next.fence;
+    d.meta.coordinatedSince = keepSince({ ...d.meta.coordinatedSince, [ctx.session]: d.meta.coordinatedSince?.[ctx.session] ?? next.since });
     interruptSession(ctx, d, emit, { keep: ctx.session });
     // Tickets of this session that were not started yet carry the old number, so they are handed out again.
     for (const w of Object.values(d.workers)) if (w.status === 'reserved') w.fence = next.fence;

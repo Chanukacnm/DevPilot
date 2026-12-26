@@ -42,6 +42,27 @@ const releaseNow = (ctx, d, emit, q) => { q.applied = nowIso(ctx.now()); try { r
 // shows as \n or \t, so the JSON text alone would hide such an answer. A break written out as \n in the text counts as one.
 const texts = (v, all = [], depth = 0) => { if (typeof v === 'string') all.push(v); else if (v && typeof v === 'object' && depth < 32) for (const [k, x] of Object.entries(v)) { all.push(k); texts(x, all, depth + 1); } return all; };
 const sendsAnswer = (input) => looksLikeAnswer(JSON.stringify(input)) || texts(input).some((s) => looksLikeAnswer(s) || looksLikeAnswer(s.replace(/\\[nrt]/g, ' ').replace(/\s+/g, ' ')));
+/** Typed-only answers recorded by another session, each named once to this coordinating session (W4-14). */
+function answeredElsewhere(ctx) {
+  const c = ctx.state.meta.coordinator; const mine = new Set([ctx.session, ...(c?.earlier ?? [])]);
+  // Only what was answered since this session first coordinated: a new session is not told about the user's older answers (PS-2).
+  const since = ctx.state.meta.coordinatedSince?.[ctx.session] ?? c?.since ?? '';
+  const list = Object.values(ctx.state.approvals ?? {}).filter((q) => typedOnly(q.kind) && ['approved', 'rejected'].includes(q.status) && q.evidence?.session && !mine.has(q.evidence.session) && String(q.closedAt ?? '') > since && !ctx.state.meta.keys?.[`elsewhere:${q.id}:${ctx.session}`]);
+  if (!list.length) return [];
+  return ctx.store.transact((d, emit) => list.filter((q) => emit('approval.answered-elsewhere', { key: `elsewhere:${q.id}:${ctx.session}`, summary: `${q.id} was ${q.status} in another session` })).map((q) => `${q.id} (${q.title}) ${q.status} at ${q.closedAt}`));
+}
+/**
+ * Why an answer given in this session is not taken, or null; the same for a typed answer and a question dialog (PS-1).
+ * While a session coordinates the project, answers are taken only there: a session started from a command inside it is
+ * another session. With no session holding the lock (after stop, or a lease that ran out), an answer of any kind counts
+ * only in the session that coordinated last, also after it stepped back, or in one that resumed the project, as W4-11
+ * does while DevPilot is off (PV-18). A session started from a command has another session ID.
+ */
+function notHere(ctx, ids, again) {
+  if (leaseHeld(ctx, ctx.state) && !isCoordinator(ctx) && !continueSession(ctx)) return { text: `Not recorded: another session coordinates this project, so ${ids.join(', ')} can only be answered there.` };
+  if (active(ctx) && !leaseHeld(ctx, ctx.state) && ctx.state.meta.coordinator?.session !== ctx.session && !continueSession(ctx)) return { block: true, text: `Not recorded: no session coordinates this project now, and this session has not resumed it. Nothing was approved or rejected. Resume the project in this session first (/devpilot:resume), then ${again}` };
+  return null;
+}
 const bump = (ctx, key) => ctx.store.transact((d) => { d.meta.metrics = { ...d.meta.metrics, [key]: (d.meta.metrics?.[key] ?? 0) + 1 }; });
 
 const STATE = /(^|\/)\.devpilot\/(?!docs\/)/i;
@@ -719,14 +740,18 @@ const handlers = {
     const text = typed(e.prompt); const a = parseAnswer(text);
     // While a session coordinates the project, answers are taken only there. A session started from a command inside it
     // (claude -p "approve ...") is another session and cannot answer for the user.
-    if (a && leaseHeld(ctx, ctx.state) && !isCoordinator(ctx) && !continueSession(ctx)) return context('UserPromptSubmit', `Not recorded: another session coordinates this project, so ${a.ids.join(', ')} can only be answered there.`);
+    const away = a ? notHere(ctx, a.ids, `type the answer again: ${a.answer === 'approved' ? 'approve' : 'reject'} ${a.ids.join(' ')}`) : null;
+    if (away) return away.block ? out({ decision: 'block', reason: away.text }) : context('UserPromptSubmit', away.text);
+    // W4-14: typed answers recorded in another session since this one last looked are named once, with the way back.
+    const elsewhere = a || !isCoordinator(ctx) ? [] : answeredElsewhere(ctx);
+    const notice = elsewhere.length ? `Answered in another session: ${elsewhere.join('; ')}. If you did not give these answers, run "devpilot stop" now; what they allowed may have happened already. ` : '';
     if (a) {
       const done = []; const bad = [];
       ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const off = offRelease(ctx, d, id); if (off) { bad.push(off); continue; } const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note, d.decisions?.[d.approvals[id].decision]?.options) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); if (r.changed && r.approval.kind === 'release-restriction' && r.approval.status === 'approved') releaseNow(ctx, d, emit, r.approval); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})${r.waiting ? `, which still needs ${r.waiting} before it counts` : ''}` : closedText(r.approval)); } catch (x) { bad.push(x.message); } } });
       if (a.answer === 'approved' && a.ids.some((id) => ctx.state.approvals[id]?.kind === 'plugin' && ctx.state.approvals[id].status === 'approved')) activate(ctx);
       return context('UserPromptSubmit', `${done.length ? `The user ${a.answer} ${done.join(', ')}. This is recorded. Now run "devpilot next" and continue.` : ''}${bad.length ? ` Not recorded: ${bad.join('; ')}` : ''}`.trim());
     }
-    if (active(ctx) && isCoordinator(ctx) && isContinuePrompt(text)) { bump(ctx, 'manualContinues'); context('UserPromptSubmit', 'Run "devpilot next" to continue from the saved state.'); }
+    if (active(ctx) && isCoordinator(ctx) && isContinuePrompt(text)) { bump(ctx, 'manualContinues'); context('UserPromptSubmit', `${notice}Run "devpilot next" to continue from the saved state.`); } else if (notice) context('UserPromptSubmit', notice.trim());
   },
 
   'pre-tool'(ctx, e) {
@@ -823,6 +848,8 @@ const handlers = {
     if (['Agent', 'Task'].includes(e.tool_name)) { if (active(ctx)) agentLaunched(ctx, { toolUseId: e.tool_use_id, agentId: e.tool_response?.agentId ?? null }); return; }
     if (e.tool_name !== 'AskUserQuestion') return;
     const answers = e.tool_response?.answers ?? {}; const told = [];
+    const asked = Object.keys(answers).map((q) => /\b(A-\d{1,6})\b/.exec(q)?.[1]).filter((id) => ctx.state.approvals[id]);
+    const away = asked.length ? notHere(ctx, asked, 'answer the question again') : null; if (away) return context('PostToolUse', away.text);
     for (const [q, v] of Object.entries(answers)) {
       // The question has to show what is approved: the ID and the title. Other dialogs never count as an approval.
       const id = /\b(A-\d{1,6})\b/.exec(q)?.[1]; const ap = ctx.state.approvals[id]; if (!ap || !plain(q).includes(plain(ap.title))) continue;
