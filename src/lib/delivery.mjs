@@ -12,7 +12,7 @@ import { gitLock } from './commit.mjs';
 import { dependencyMap } from './plan.mjs';
 import { move } from './lifecycle.mjs';
 import { scopeApproval } from './approvals.mjs';
-import { restricted } from './activation.mjs';
+import { deliveryRestriction, restrictionText } from './activation.mjs';
 import { addBlocker, openBlockers } from './blockers.mjs';
 import { runChecks, selectChecks } from './testing.mjs';
 import { findSecrets } from './util.mjs';
@@ -44,7 +44,7 @@ function queueOf(ctx, d, r) {
 export function deliveryDue(ctx, d, { ignoreTime = false } = {}) {
   const removed = following(ctx) && removedOpen(ctx, d).find((p) => ignoreTime || !p.checkedAt || Date.parse(p.checkedAt) + ctx.config.delivery.pollSeconds * 1000 <= ctx.now());
   if (removed) return { route: removed.route, why: 'pull request of a removed route' };
-  if (!deliveryEnabled(ctx, d) || d.meta.branch?.hold || restricted(d, 'pull-requests')) return null;
+  if (!deliveryEnabled(ctx, d) || d.meta.branch?.hold || deliveryRestriction(d)) return null;
   for (const r of ctx.config.delivery.routes) {
     const s = d.routes[r.id]; if (s?.hold) continue;
     const ready = ignoreTime || !s?.nextTry || Date.parse(s.nextTry) <= ctx.now();
@@ -205,6 +205,7 @@ const first = (ctx, routeId) => ctx.config.delivery.routes.find((r) => !upstream
 
 /** Find or create the pull request for a branch that was already pushed. Never creates a second one. */
 async function ensurePr(ctx, provider, rec) {
+  const limit = deliveryRestriction(ctx.state); if (limit) fail('RESTRICTED', `No pull request is made while ${restrictionText(limit)} is in force.`);
   const mine = async () => (await provider.findPullRequests({ source: rec.branch, target: rec.target, state: 'all' })).filter((p) => p.state !== 'closed' && (!p.headSha || !rec.head || p.headSha === rec.head || p.state === 'open')).sort((a, b) => Number(b.id) - Number(a.id))[0] ?? null;
   const found = await mine(); if (found) return found;
   try { return await provider.createPullRequest({ source: rec.branch, target: rec.target, title: rec.title, body: rec.body, draft: ctx.config.delivery.draft }); } catch (e) {
@@ -215,7 +216,7 @@ async function ensurePr(ctx, provider, rec) {
 }
 
 function push(ctx, sha, branch) {
-  if (restricted(ctx.state, 'push')) fail('RESTRICTED', 'Pushing is not possible at the moment.');
+  const limit = deliveryRestriction(ctx.state); if (limit) fail('RESTRICTED', `Nothing is pushed while ${restrictionText(limit)} is in force.`);
   // The last guard before anything leaves: never a route's target, and a protected branch only with the typed approval.
   if (ctx.config.delivery.routes.some((r) => r.target === branch)) fail('BRANCH_POLICY', `DevPilot does not push to "${branch}": it is the target of pull requests.`);
   if (guardOf(ctx.config, branch) && !branchAllowed(ctx.state, 'push', branch, ctx.config.delivery.remote)) fail('BRANCH_POLICY', `Pushing "${branch}" needs your typed approval. To ask for it: devpilot branch allow-protected push`);
@@ -238,6 +239,8 @@ function safeToPush(ctx, from, plan) {
 
 async function open(ctx, provider, route) {
   const d = ctx.state; const s = d.routes[route.id] ?? {};
+  // Pushing, or making a pull request, waits while either is restricted: also an interrupted delivery whose branch is pushed already (DP-028).
+  const limit = deliveryRestriction(d); if (limit) return { changed: false, what: `waiting: ${restrictionText(limit)} is in force` };
   // An earlier run may have stopped between saving its intention and creating the pull request.
   const unfinished = Object.values(d.prs).find((p) => p.route === route.id && p.state === 'creating');
   if (unfinished) {
@@ -436,7 +439,9 @@ async function follow(ctx, provider, route, key) {
     const ci = await followChecks(ctx, provider, route, key, pr);
     if (pr.checks === 'failed' && !ci.read) notes.push(['checks', 'A required check of the pull request fails. Read its log, then add a task to correct it']);
     if (notes.length) ctx.store.transact((d, emit) => { const r = d.prs[key]; for (const [k, text] of notes) if (!r.notified?.[k]) { (r.notified ??= {})[k] = nowIso(ctx.now()); const b = addBlocker(ctx, d, emit, { kind: 'external', title: `${rec.title}: ${text}`, source: 'delivery', evidence: pr.url, recommended: text }); b.route = route.id; b.pr = key; } });
-    const amend = ctx.state.prs[key].amend; if (amend?.length) { await amendNow(ctx, key, amend); return { changed: true, what: 'the pull request was extended as approved' }; }
+    const amend = ctx.state.prs[key].amend; const limit = deliveryRestriction(ctx.state);
+    if (amend?.length && limit) return { changed, what: `waiting to extend the pull request: ${restrictionText(limit)} is in force` };
+    if (amend?.length) { await amendNow(ctx, key, amend); return { changed: true, what: 'the pull request was extended as approved' }; }
     return { changed, what: `review ${pr.review}, checks ${pr.checks}` };
   }
   if (pr.state === 'closed') {
@@ -488,6 +493,7 @@ export async function amendNow(ctx, key, items) {
   const d = ctx.state; const rec = d.prs[key];
   // An earlier attempt may have pushed and stopped before it was recorded. Its commits are on the server, so they are used.
   if (rec.amending && (ctx.git.remoteHead(ctx.config.delivery.remote, rec.branch).sha === rec.amending.tip)) return finishAmend(ctx, key, rec.amending);
+  const limit = deliveryRestriction(d); if (limit) fail('RESTRICTED', `The pull request is not extended while ${restrictionText(limit)} is in force.`);
   const add = addable(d, rec, items);
   // Problems are for the user to look at. Asking again with every check of the pull request would not change them.
   const stop = (code, text) => { ctx.store.transact((x) => { x.prs[key].amend = null; }); fail(code, text); };

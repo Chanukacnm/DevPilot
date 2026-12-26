@@ -161,7 +161,7 @@ function otherObstacle(ctx, d, item) {
     const claim = d.meta.team?.claims?.[item.id]; const live = claim && Date.parse(claim.expires) > ctx.now();
     if (d.meta.team?.doneElsewhere?.[item.id]) return `${d.meta.team.doneElsewhere[item.id]} has finished it. Pull the newest commits`;
     if (live && claim.developer !== ctx.config.team.developer) return `${claim.developer} is working on it`;
-    if (!live) return 'not claimed yet';
+    if (!live) return d.meta.team?.notShared ? 'team claims are not shared while pushing is restricted' : 'not claimed yet';
   }
   if (restricted(d, 'edits')) return 'editing is not possible at the moment';
   const limit = ctx.config.concurrency.workstreams[item.workstream];

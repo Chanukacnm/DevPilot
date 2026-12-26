@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { asArray, fail, hashOf, insideRoot, nowIso, readJson, uniq, writeJson } from './util.mjs';
+import { asArray, clip, fail, hashOf, insideRoot, nowIso, readJson, uniq, writeJson } from './util.mjs';
 import { requestApproval } from './approvals.mjs';
 import { unpublishAll } from './capabilities.mjs';
 import { managedPlaces } from './registry.mjs';
@@ -133,23 +133,109 @@ export function activate(ctx, { env = process.env, disable = [], sessionStarted 
   });
 }
 
-/** Record that something outside DevPilot was seen to stop an operation. Only that operation waits. */
-export function restrict(ctx, { operation, evidence, source = '' }) {
+// Restrictions (DP-028). One per operation. An observed one records that something outside DevPilot was seen to stop the
+// operation; it is cleared with evidence that the operation works again. One the user sets ("owner": "user") is released
+// only by the user's typed approval (release-restriction), bound to its ID, operation, owner, version and the reason
+// given; neither an agent nor the coordinator can release it, and an observation never replaces it. A replan or a change
+// of mode keeps every restriction. Released and cleared ones stay in restrictionHistory.
+const DELIVERY_OPERATIONS = ['pull-requests', 'push'];
+const restrictionNo = (id) => Number(/^R-(\d+)$/.exec(String(id ?? ''))?.[1] ?? 0);
+/** The restrictions with IDs. A record saved by 0.2.3 ({ operation, evidence, source, at }) was an observation. */
+function restrictionsIn(a) {
+  let seq = Math.max(a.restrictionSeq ?? 0, ...(a.restrictions ?? []).map((r) => restrictionNo(r.id)), ...(a.restrictionHistory ?? []).map((r) => restrictionNo(r.id)));
+  a.restrictions = (a.restrictions ?? []).map((r) => (r.id ? r : { id: `R-${++seq}`, operation: r.operation, owner: 'observed', reason: '', evidence: r.evidence ?? '', source: r.source ?? '', createdAt: r.at ?? null, createdBy: r.source || 'an earlier version', at: r.at ?? null, release: 'evidence', version: 1, history: [{ at: r.at ?? null, action: 'created', note: 'recorded by an earlier version' }] }));
+  a.restrictionSeq = seq; return a.restrictions;
+}
+const findRestriction = (a, ref) => restrictionsIn(a).find((r) => r.id === ref || r.operation === ref) ?? null;
+/** The mode once the restrictions changed, from what the last activation saw. */
+function modeOf(a) {
+  if (a.status !== 'ACTIVE') return a.mode ?? null;
+  if (a.restrictions?.length) return 'CONFLICT_RESTRICTED';
+  const waiting = (a.changes ?? []).some((c) => !c.restored && !c.confirmedAt);
+  return (a.competitors ?? []).some((p) => p.enabled) || waiting ? 'INDEPENDENT_COEXISTENCE' : (a.competitors ?? []).length ? 'EXCLUSIVE' : 'STANDALONE';
+}
+const describeRestriction = (r) => `${r.id} (${r.operation}${r.owner === 'user' ? `, set by the user: ${r.reason}` : r.evidence ? `: ${r.evidence}` : ''})`;
+
+/**
+ * Record a restriction. Observed (the default): something outside DevPilot was seen to stop the operation, with evidence.
+ * Set by the user (owner "user"): with the reason. Only that operation waits; other work continues.
+ */
+export function restrict(ctx, { operation, evidence = '', reason = '', owner = 'observed', source = '' }) {
   if (!OPERATIONS.includes(operation)) fail('BAD_OPERATION', `Name one of: ${OPERATIONS.join(', ')}.`);
-  if (!evidence) fail('NO_EVIDENCE', 'Give the message that shows what was refused.');
+  if (!['observed', 'user'].includes(owner)) fail('USAGE', 'A restriction is observed or set by the user.');
+  const ev = String(evidence ?? '').trim().slice(0, 500); const why = String(reason ?? '').trim().slice(0, 500);
+  if (owner === 'observed' && !ev) fail('NO_EVIDENCE', 'Give the message that shows what was refused.');
+  if (owner === 'user' && !why) fail('USAGE', `Say why ${operation} is restricted: devpilot restrict ${operation} --by-user --reason "<why>"`);
   return ctx.store.transact((d, emit) => {
-    const a = d.meta.activation ?? { status: 'ACTIVE' };
-    a.restrictions = [...(a.restrictions ?? []).filter((r) => r.operation !== operation), { operation, evidence: String(evidence).slice(0, 500), source, at: nowIso(ctx.now()) }];
-    a.mode = 'CONFLICT_RESTRICTED'; d.meta.activation = a;
-    emit('activation.restricted', { summary: `${operation} cannot be used at the moment. Other work continues` });
+    const a = d.meta.activation ?? { status: 'ACTIVE' }; const list = restrictionsIn(a); const at = nowIso(ctx.now()); const by = `session ${ctx.session}`;
+    const old = list.find((r) => r.operation === operation);
+    if (old?.owner === 'user' && owner !== 'user') {
+      // An observation never replaces what the user set, nor its release rule.
+      old.history = [...(old.history ?? []), { at, action: 'observed', by, note: ev }].slice(-50);
+      emit('activation.restricted', { summary: `${operation} was also seen refused; ${old.id} of the user stays` });
+      d.meta.activation = a; return a;
+    }
+    if (old?.owner === 'user' && owner === 'user') {
+      // The command line cannot tell who typed it, so a second --by-user never replaces the reason the user's request shows.
+      old.history = [...(old.history ?? []), { at, action: 'repeated', by, note: why }].slice(-50);
+      emit('activation.restricted', { summary: `${operation} is already restricted by ${old.id}; its reason stays as it was set` });
+      d.meta.activation = a; return a;
+    }
+    if (old) Object.assign(old, { ...(owner === 'user' ? { setBy: by } : {}), owner, reason: why || old.reason, evidence: ev || old.evidence, source: source || old.source, release: owner === 'user' ? 'typed approval of the user' : 'evidence', version: (old.version ?? 1) + 1, history: [...(old.history ?? []), { at, action: 'changed', by, note: why || ev }].slice(-50) });
+    else list.push({ id: `R-${++a.restrictionSeq}`, operation, owner, ...(owner === 'user' ? { setBy: by } : {}), reason: why, evidence: ev, source, createdAt: at, createdBy: by, at, release: owner === 'user' ? 'typed approval of the user' : 'evidence', version: 1, history: [{ at, action: 'created', by, note: why || ev }] });
+    a.mode = modeOf(a); d.meta.activation = a;
+    const r = list.find((x) => x.operation === operation);
+    emit('activation.restricted', { summary: `${operation} cannot be used at the moment: ${describeRestriction(r)}. Other work continues` });
     return a;
   });
 }
-export function unrestrict(ctx, operation) {
-  ctx.store.transact((d, emit) => { const a = d.meta.activation; if (!a) return; a.restrictions = (a.restrictions ?? []).filter((r) => r.operation !== operation); emit('activation.restored', { summary: `${operation} can be used again` }); });
+
+/** Clear an observed restriction, with evidence that the operation works again. One the user set is refused. */
+export function unrestrict(ctx, ref, { evidence = '' } = {}) {
+  const ev = String(evidence ?? '').trim().slice(0, 500);
+  ctx.store.transact((d, emit) => {
+    const a = d.meta.activation; if (!a) return; const r = findRestriction(a, ref); if (!r) return;
+    if (r.owner === 'user') fail('OWNER_RESTRICTION', `${describeRestriction(r)} was set by the user. Only the user releases it, with a typed approval. To ask for it: devpilot restrict release ${r.id} --reason "<why>"`);
+    if (!ev) fail('NO_EVIDENCE', `Give what shows that ${r.operation} works again: devpilot restrict clear ${r.id} --evidence "<what shows it>"`);
+    const at = nowIso(ctx.now());
+    a.restrictions = a.restrictions.filter((x) => x !== r);
+    a.restrictionHistory = [...(a.restrictionHistory ?? []), { ...r, status: 'cleared', clearedAt: at, clearedBy: `session ${ctx.session}`, clearEvidence: ev, history: [...(r.history ?? []), { at, action: 'cleared', note: ev }] }].slice(-100);
+    emit('activation.restored', { summary: `${r.operation} can be used again: ${r.id} cleared (${clip(ev, 200)})` });
+  });
   return activate(ctx);
 }
+
+const releaseBinding = (r, why) => hashOf(['release-restriction', r.id, r.operation, r.owner, r.version, why]);
+/** Ask the user to release a restriction they set. Only their typed "approve A-n" answers it. */
+export function requestRestrictionRelease(ctx, d, emit, ref, { reason = '' } = {}) {
+  const a = d.meta.activation ?? {}; const r = findRestriction(a, String(ref ?? ''));
+  if (!r) fail('UNKNOWN_RESTRICTION', `There is no restriction ${clip(String(ref ?? ''), 40)}.`);
+  if (r.owner !== 'user') fail('NOT_NEEDED', `${r.id} records what was seen refused. Clear it with evidence: devpilot restrict clear ${r.id} --evidence "<what shows it works again>"`);
+  const why = clip(String(reason ?? '').trim(), 500); if (!why) fail('USAGE', `Say why ${r.id} is released: devpilot restrict release ${r.id} --reason "<why>"`);
+  const q = requestApproval(ctx, d, emit, { kind: 'release-restriction', title: `Release restriction ${r.id}: ${r.operation}`, binding: releaseBinding(r, why), details: [`Operation: ${r.operation}`, `Set with devpilot restrict --by-user in ${r.setBy ?? r.createdBy ?? 'an earlier session'}: ${r.reason}`, `Version ${r.version}, since ${r.createdAt ?? 'unknown'}`, `Reason to release: ${why}`, `Approving lets DevPilot use ${r.operation} again. DevPilot cannot stop what is done outside it, such as commands run in your own terminal.`] });
+  Object.assign(q, { restriction: r.id, reason: why });
+  return q;
+}
+/** Carry out an approved release. An approval for an earlier version of the restriction releases nothing and says why. */
+export function releaseRestriction(ctx, d, emit, q) {
+  const a = d.meta.activation ?? {}; const r = restrictionsIn(a).find((x) => x.id === q.restriction);
+  if (!r) fail('UNKNOWN_RESTRICTION', `${q.restriction} is no longer in force, so ${q.id} released nothing.`);
+  if (q.status !== 'approved' || q.evidence?.source !== 'user-prompt') fail('NOT_TYPED', `${r.id} is released only by your typed "approve ${q.id}".`);
+  if (q.binding !== releaseBinding(r, q.reason ?? '')) fail('STALE_APPROVAL', `${r.id} changed after ${q.id} was asked, so it was not released. Ask again with: devpilot restrict release ${r.id} --reason "<why>"`);
+  const at = nowIso(ctx.now());
+  a.restrictions = a.restrictions.filter((x) => x !== r);
+  a.restrictionHistory = [...(a.restrictionHistory ?? []), { ...r, status: 'released', releasedAt: at, releasedBy: `the user in ${q.id}`, releaseReason: q.reason, history: [...(r.history ?? []), { at, action: 'released', by: q.id, note: q.reason }] }].slice(-100);
+  a.mode = modeOf(a); d.meta.activation = a;
+  emit('activation.restored', { summary: `${r.operation} can be used again: ${r.id} released by the user in ${q.id}` });
+  return r;
+}
 export const restricted = (d, operation) => d.meta.activation?.restrictions?.find((r) => r.operation === operation) ?? null;
+/** The restriction that stops delivery (pushing, or making, extending or merging a pull request), if any. */
+export const deliveryRestriction = (d) => DELIVERY_OPERATIONS.map((o) => restricted(d, o)).find(Boolean) ?? null;
+/** A delivery restriction the user set. The hook enforces it also while DevPilot is off, so stepping back does not release it. */
+export const userDeliveryRestriction = (d) => DELIVERY_OPERATIONS.map((o) => restricted(d, o)).find((r) => r?.owner === 'user') ?? null;
+/** How a restriction is named in a refusal: its ID, operation and who set it. */
+export const restrictionText = (r) => (r ? describeRestriction({ id: r.operation, ...r }) : '');
 
 /** Step back. Puts back only the values DevPilot changed, and only when nobody has changed them since. */
 export function deactivate(ctx, { restore = true } = {}) {
@@ -167,7 +253,9 @@ export function deactivate(ctx, { restore = true } = {}) {
       }
     }
     unpublishAll(ctx, d);
-    d.meta.activation = { ...a, status: 'INACTIVE', mode: null, checkedAt: nowIso(ctx.now()) };
+    // Which session stepped back: while DevPilot is off, only it releases a restriction of the user (see hooks/hook.mjs). It is
+    // recorded when DevPilot was on, and a second deactivate while off never changes it.
+    d.meta.activation = { ...a, status: 'INACTIVE', mode: null, checkedAt: nowIso(ctx.now()), offBy: a.status === 'INACTIVE' ? a.offBy ?? null : ctx.session };
     if (d.meta.coordinator?.session === ctx.session) d.meta.coordinator.released = true;
     emit('activation.changed', { summary: 'DevPilot is not active in this project' });
     return { restored, kept };

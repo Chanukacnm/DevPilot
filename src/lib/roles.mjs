@@ -70,6 +70,7 @@ export function decisionsOf(a, d = null, { paths = [] } = {}) {
       return files.some((f) => isMigration(f, paths)) ? ['commit', 'migration'] : ['commit'];
     }
     // Removing a gate weakens a rule of the plan; removing a security, acceptance, release or production gate is also that decision.
+    case 'release-restriction': return ['policy-change'];
     case 'gate-removal': { const kind = d?.items?.[a.item]?.gates?.find((g) => g.id === a.gate)?.kind ?? /^Type: (\S+)$/m.exec((a.details ?? []).join('\n'))?.[1]; return GATE_DECISIONS[kind] ? ['policy-change', GATE_DECISIONS[kind]] : ['policy-change']; }
     case 'gate': { const kind = d?.items?.[a.item]?.gates?.find((g) => g.id === a.gate)?.kind ?? /^Type: (\S+)$/m.exec((a.details ?? []).join('\n'))?.[1]; return GATE_DECISIONS[kind] ? [GATE_DECISIONS[kind]] : []; }
     default: return [];

@@ -62,9 +62,33 @@ const sessionArgs = (args) => {
   const sub = list[k]?.toLowerCase(); if (list.length === 0 || !NOT_SESSION.has(sub)) return true;
   return (sub === 'plugin' || sub === 'plugins') && list[k + 1]?.toLowerCase() === 'eval'; // plugin eval runs sessions
 };
+// Programs that only list, read, copy, move or delete the files named in their arguments, and never run them.
+const FILES = new Set(['ls', 'dir', 'du', 'tree', 'stat', 'wc', 'cat', 'type', 'head', 'tail', 'cp', 'mv', 'rm', 'rmdir', 'mkdir', 'touch', 'chmod', 'chown', 'ln', 'copy', 'move', 'del', 'erase',
+  'get-childitem', 'gci', 'get-item', 'gi', 'get-content', 'gc', 'test-path', 'resolve-path', 'remove-item', 'ri', 'copy-item', 'cpi', 'move-item', 'mi', 'new-item', 'ni', 'rename-item', 'rni']);
+/**
+ * A part such as ls /tmp/claude -r or Copy-Item C:\x\claude D:\bak -r: a program from FILES by its bare name, followed only
+ * by plain words, none of them quoted with a space inside, and no substitution, grouping, redirection or comment.
+ */
+const filesOnly = (part, list = FILES) => {
+  const s = part.trim(); if (!s || /[$`(){}<>#]/.test(s) || /["']/.test(s.replace(/"[^"\s]*"|'[^'\s]*'/g, 'x'))) return false;
+  return list.has(s.split(/[ \t]+/)[0].toLowerCase());
+};
+// Of FILES, the programs that only read or list. A program that writes (cp, mv, ln, New-Item and the like) could put a
+// program called ls earlier on the PATH, so a command of several parts keeps the exemption only with these.
+const READS = new Set(['ls', 'dir', 'du', 'tree', 'stat', 'wc', 'cat', 'type', 'head', 'tail', 'get-childitem', 'gci', 'get-item', 'gi', 'get-content', 'gc', 'test-path', 'resolve-path']);
+/**
+ * A command whose every part is filesOnly names files and folders: Claude Code's name there is a path, and the flag after it
+ * belongs to that program. No part can then redefine a program name (alias, Set-Alias, hash, function, PATH=, a copied or
+ * linked program, a script by path), and a command with any other control character (a carriage return ends a line in
+ * PowerShell) or a character outside ASCII is read as before. A mention in quotes ("claude -p") is still one, and the
+ * second check still follows every command. With several parts, each must only read or list. Aliases from the user's
+ * profile, or a program put earlier on the PATH by an earlier, separate command, are not seen.
+ */
+const onlyFiles = (text) => { if (/[^\t\n\x20-\x7e]/.test(text)) return false; const parts = text.split(/[;&|\n]+/).filter((p) => p.trim()); return parts.length === 1 ? filesOnly(parts[0]) : parts.every((p) => filesOnly(p, READS)); };
 /** The first session flag after Claude Code's name, in one part of a command (between ; & | and new lines). */
 function textSession(text) {
   if (PIPED.test(text)) return true;
+  if (onlyFiles(text)) return false;
   for (const part of text.split(/[;&|\n]+/)) {
     let rest = part;
     for (;;) { // after -- the words belong to another program, which may be Claude Code again

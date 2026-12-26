@@ -12,6 +12,7 @@ import { isVerified } from './lifecycle.mjs';
 import { activeWorkers, candidates } from './workers.mjs';
 import { projectWork, isCapability } from './spaces.mjs';
 import { gitLock } from './commit.mjs';
+import { restricted } from './activation.mjs';
 
 const ID = { GIT_AUTHOR_NAME: 'DevPilot', GIT_AUTHOR_EMAIL: 'team@devpilot.invalid', GIT_COMMITTER_NAME: 'DevPilot', GIT_COMMITTER_EMAIL: 'team@devpilot.invalid' };
 const NAME = /^[A-Za-z0-9][\w.-]{0,39}$/;
@@ -68,6 +69,10 @@ function publish(ctx, tip, mine) {
 /** Read what others hold, claim what this session wants next, and publish it. Tasks are started only after this succeeds. */
 export async function syncTeam(ctx, { release = false } = {}) {
   const me = ctx.config.team.developer; const lease = ctx.config.team.leaseMinutes * 60_000;
+  // While pushing is restricted the team branch is read, never written. Claims are then not shared, so no new task is
+  // claimed (another developer could start it too); tasks already running continue (DP-028).
+  const held = restricted(ctx.state, 'push');
+  const notShared = held ? `Team claims are not shared while ${held.id ?? 'push'} (push${held.owner === 'user' ? `, set by the user: ${held.reason}` : held.evidence ? `: ${held.evidence}` : ''}) is in force, so no new task is started here. Tasks already running continue, and claims published earlier end after their lease` : null;
   for (let i = 0; i < 6; i++) {
     const { tip, people } = readBoard(ctx); const d = ctx.state; const now = ctx.now();
     const others = people.filter((p) => p.developer !== me && Date.parse(p.expires) > now); const claims = {};
@@ -81,7 +86,7 @@ export async function syncTeam(ctx, { release = false } = {}) {
     const mineToGive = d.meta.team?.handoffs ?? {};
     const leftToOthers = (it) => { const h = handed[it.id] ?? (mineToGive[it.id] ? { to: mineToGive[it.id] } : null); if (h) return h.to !== me; const ws = it.workstream ?? 'default'; return !skills.includes(ws) && others.some((p) => p.skills.includes(ws)); };
     const rank = (it) => (handed[it.id]?.to === me ? 0 : skills.includes(it.workstream ?? 'default') ? 1 : 2);
-    const want = release ? [] : candidates(ctx, d).filter((c) => c.role === 'builder' && !isCapability(c.item) && !claims[c.item.id] && !elsewhere.has(c.item.id) && !leftToOthers(c.item)).sort((x, y) => rank(x.item) - rank(y.item)).map((c) => c.item.id).slice(0, room);
+    const want = release || held ? [] : candidates(ctx, d).filter((c) => c.role === 'builder' && !isCapability(c.item) && !claims[c.item.id] && !elsewhere.has(c.item.id) && !leftToOthers(c.item)).sort((x, y) => rank(x.item) - rank(y.item)).map((c) => c.item.id).slice(0, room);
     const lost = busy.filter((id) => claims[id]);
     const expires = nowIso(release ? now : now + lease); const items = Object.fromEntries((release ? [] : [...busy.filter((id) => !claims[id]), ...want]).map((id) => [id, nowIso(now)]));
     const done = Object.fromEntries(projectWork(leaves(d.items)).filter((x) => isVerified(x) && x.commit).map((x) => [x.id, x.commit]));
@@ -90,14 +95,14 @@ export async function syncTeam(ctx, { release = false } = {}) {
     const extra = sharedOf(ctx, d); const share = ctx.config.team.share ?? [];
     const mine = { developer: me, at: nowIso(now), expires, workers: activeWorkers(d).length, items, done, skills, handoffs, ...Object.fromEntries(Object.entries(extra).filter(([k]) => share.includes(k))) }; const old = people.find((p) => p.developer === me);
     const same = old && JSON.stringify(readShared(mine)) === JSON.stringify({ blockers: old.blockers, approvals: old.approvals, delivery: old.delivery }) && old.workers === mine.workers && JSON.stringify(old.items) === JSON.stringify(Object.keys(items)) && JSON.stringify(old.done) === JSON.stringify(done) && JSON.stringify(old.skills) === JSON.stringify(skills) && JSON.stringify(old.handoffs) === JSON.stringify(handoffs) && Date.parse(old.expires) - now > lease / 2;
-    if (!same && !publish(ctx, tip, mine)) { await new Promise((r) => setTimeout(r, 50 + Math.random() * 250)); continue; }
+    if (!same && !held && !publish(ctx, tip, mine)) { await new Promise((r) => setTimeout(r, 50 + Math.random() * 250)); continue; }
     for (const id of Object.keys(items)) claims[id] = { developer: me, expires };
     return ctx.store.transact((x, emit) => {
       // What the others share. Approvals they gave for the same decision count here only as described in roles.mjs.
       const from = people.filter((p) => p.developer !== me);
       const fromOthers = { blockers: from.flatMap((p) => p.blockers.map((b) => ({ developer: p.developer, ...b }))).slice(0, 200), approvals: from.flatMap((p) => p.approvals.map((a) => ({ developer: p.developer, ...a }))).slice(0, 200), delivery: from.flatMap((p) => p.delivery.map((r) => ({ developer: p.developer, ...r }))).slice(0, 200) };
       if (share.includes('approvals')) adoptSignatures(ctx, x, emit, fromOthers.approvals.flatMap((a) => a.signatures.map((sg) => ({ kind: a.kind, binding: a.binding, by: sg.by, at: sg.at, developer: a.developer }))));
-      x.meta.team = { at: nowIso(now), developer: me, shared: fromOthers, claims, handoffs, handedToMe: Object.keys(handed).filter((id) => handed[id].to === me), others: used, sharedRemaining: shared ? Math.max(0, shared - used - activeWorkers(x).length) : null, members: people.map((p) => ({ developer: p.developer, workers: p.workers, items: p.items, skills: p.skills, active: Date.parse(p.expires) > now })), doneElsewhere: Object.assign({}, ...people.filter((p) => p.developer !== me).map((p) => Object.fromEntries(Object.keys(p.done).map((k) => [k, p.developer])))), conflicts: lost, error: null };
+      x.meta.team = { at: nowIso(now), developer: me, notShared, shared: fromOthers, claims, handoffs, handedToMe: Object.keys(handed).filter((id) => handed[id].to === me), others: used, sharedRemaining: shared ? Math.max(0, shared - used - activeWorkers(x).length) : null, members: people.map((p) => ({ developer: p.developer, workers: p.workers, items: p.items, skills: p.skills, active: Date.parse(p.expires) > now })), doneElsewhere: Object.assign({}, ...people.filter((p) => p.developer !== me).map((p) => Object.fromEntries(Object.keys(p.done).map((k) => [k, p.developer])))), conflicts: lost, error: null };
       return x.meta.team;
     });
   }

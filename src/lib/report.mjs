@@ -246,7 +246,7 @@ export function overview(ctx, d = ctx.state) {
   return {
     project: ctx.config.project.name, objective: d.meta.objective || clip(String(d.meta.idea ?? '').split('\n')[0], 300) || null,
     checkpoint: cp ? { at: cp.at, what: cp.what ?? 'saved', head: cp.head ?? null } : null, waits: openWakeups(d).map(({ id, what, since, endsWhen }) => ({ id, what, since, endsWhen })),
-    tests, release: releaseReadiness(ctx, d, p, tests), mode: ctx.config.mode, workflow: ctx.config.workflow, modelPolicy: ctx.config.models.policy, run: d.meta.run?.state ?? 'running', reason: d.meta.run?.reason ?? '', activation: d.meta.activation ? { status: d.meta.activation.status, phase: d.meta.activation.phase ?? null, mode: d.meta.activation.mode, notes: d.meta.activation.notes ?? [], restrictions: d.meta.activation.restrictions ?? [] } : { status: 'INACTIVE', mode: null, notes: [], restrictions: [] },
+    tests, release: releaseReadiness(ctx, d, p, tests), mode: ctx.config.mode, workflow: ctx.config.workflow, modelPolicy: ctx.config.models.policy, run: d.meta.run?.state ?? 'running', reason: d.meta.run?.reason ?? '', team: d.meta.team?.notShared ? { notShared: d.meta.team.notShared } : null, activation: d.meta.activation ? { status: d.meta.activation.status, phase: d.meta.activation.phase ?? null, mode: d.meta.activation.mode, notes: d.meta.activation.notes ?? [], restrictions: d.meta.activation.restrictions ?? [] } : { status: 'INACTIVE', mode: null, notes: [], restrictions: [] },
     coordinator: !c ? 'none' : c.released ? 'ended' : Date.parse(c.expires) > now ? 'active' : 'expired', coordinatorSeen: c?.renewedAt ?? null, runner: runnerAlive(ctx, d),
     progress: { ...p, rows: undefined }, capacity: cap, workers, tasks,
     stages: Object.values(d.stages).sort((a, b) => a.order - b.order).map((s) => ({ id: s.id, title: s.title, status: s.status, attempts: s.attempts, ...(s.reviews ? { review: reviewStatus(ctx, d, s) } : {}) })),
@@ -300,7 +300,10 @@ export function statusText(ctx, { p = null, plain = false } = {}) {
   out.push(`Last checkpoint: ${o.checkpoint ? `${when(o.checkpoint.at)}, ${o.checkpoint.what}` : 'none yet'}`);
   const PHASES = { RELOADING_RUNTIME: 'Activation: a plugin was turned off and stops after /reload-plugins or a new session', DISABLE_FAILED: 'Activation: a plugin could not be turned off, see the note', ADMINISTRATIVE_BLOCKER: 'Activation: a plugin is kept on by your organization. Ask your administrator if it should be off here' };
   if (!plain && o.activation?.phase && PHASES[o.activation.phase]) out.push(PHASES[o.activation.phase]);
-  if (!plain && o.activation.mode && !['STANDALONE', 'EXCLUSIVE'].includes(o.activation.mode)) out.push([...o.activation.restrictions.map((r) => `Not available: ${r.operation} (${r.evidence})`), ...o.activation.notes.map((n) => n.text)].join('\n'));
+  // A restriction the user set is shown with its reason, also while DevPilot is off (it still holds then).
+  const limits = o.activation.restrictions.map((r) => `Not available: ${r.operation} (${r.id ? `${r.id}, ` : ''}${r.owner === 'user' ? `set by the user: ${r.reason}` : r.evidence})`);
+  if (!plain && ((o.activation.mode && !['STANDALONE', 'EXCLUSIVE'].includes(o.activation.mode)) || limits.length)) out.push([...limits, ...o.activation.notes.map((n) => n.text)].join('\n'));
+  if (!plain && o.team?.notShared) out.push(o.team.notShared);
   return out.filter(Boolean).join('\n');
 }
 

@@ -253,9 +253,9 @@ function changeText(v) {
 // send in Claude Code, and every other command only shows or asks.
 
 /** The approval kinds that count only when the user types the answer. The service's own list wins when it gives one. */
-const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension', 'accept-stage-findings', 'isolation', 'protected-branch', 'gate-removal'];
+const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension', 'accept-stage-findings', 'isolation', 'protected-branch', 'gate-removal', 'release-restriction'];
 /** How the help text names each typed-only kind. A kind it does not know is shown by its name. */
-const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations, migration history changes and runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions', 'accept-stage-findings': 'accepted review findings of planning stages', isolation: 'task worktrees for parallel agents', 'protected-branch': 'commits and pushes on a protected branch', 'gate-removal': 'removals of gates' };
+const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations, migration history changes and runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions', 'accept-stage-findings': 'accepted review findings of planning stages', isolation: 'task worktrees for parallel agents', 'protected-branch': 'commits and pushes on a protected branch', 'gate-removal': 'removals of gates', 'release-restriction': 'releases of restrictions you set' };
 const kindWords = (k) => (Object.hasOwn(KIND_WORDS, k) ? KIND_WORDS[k] : words(k).replaceAll('-', ' '));
 /** "a, b and c" */
 const joinWords = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { DevPilotError, clip, fail, hashOf, insideRoot, nowIso, readJson, redact, redactDeep, writeJson } from '../src/lib/util.mjs';
 import { FOREIGN, claimCoordinator, createContext, findRoot, foreignState, releaseCoordinator } from '../src/lib/context.mjs';
 import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages, workflowStages } from '../src/lib/bootstrap.mjs';
-import { activate, deactivate, inspectPlugins, restrict, unrestrict } from '../src/lib/activation.mjs';
+import { activate, deactivate, inspectPlugins, requestRestrictionRelease, restrict, unrestrict } from '../src/lib/activation.mjs';
 import { advance, reconcile, run, saveCheckpoint, setRun } from '../src/lib/engine.mjs';
 import { addBlocker, addDecision, analyseBlocker, blockedBy, blockerView, decisionViews, openBlockers, requestGate, requestGateRemoval, resolveBlocker } from '../src/lib/blockers.mjs';
 import { briefing, waitingFor } from '../src/lib/continuation.mjs';
@@ -149,7 +149,14 @@ const commands = {
   activate() { const ctx = project(); const a = activate(ctx, { disable: [...many(flags.disable), ...(words[0] === 'disable' ? words.slice(1) : [])] }); show(a, `Active. Mode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}`); },
   deactivate() { const ctx = project(); const r = deactivate(ctx, { restore: !flags['keep-settings'] }); print(`DevPilot is off for this project. All data is kept.${r.restored.length ? ` Restored: ${r.restored.join(', ')}. They load again in the next session.` : ''}${r.kept.length ? ` Left as they are, because someone changed them since: ${r.kept.join(', ')}.` : ''}`); },
   plugins() { const ctx = project(); const r = inspectPlugins(ctx); show(r, r.plugins.map((p) => `${p.id}: ${p.enabled ? 'on' : 'off'} (${p.managed ? 'set by your organization' : p.scope}), ${p.relation}: ${p.basis}`).join('\n') || 'No other plugins are configured'); },
-  restrict() { const ctx = project(); if (words[0] === 'clear') { unrestrict(ctx, need(words[1], 'An operation')); return print('Available again'); } restrict(ctx, { operation: words[0], evidence: str(flags.evidence) || words.slice(1).join(' ') }); return print('Recorded. Other work continues'); },
+  restrict() {
+    const ctx = project(); const list = () => ctx.state.meta.activation?.restrictions ?? [];
+    if (!words[0] || words[0] === 'list') { const l = list(); return show(l, l.map((r) => `${r.id ?? r.operation} ${r.operation} ${r.owner === 'user' ? `set by the user: ${r.reason}` : `observed: ${r.evidence}`}${r.version ? ` (version ${r.version})` : ''}`).join('\n') || 'No restriction'); }
+    if (words[0] === 'clear') { unrestrict(ctx, need(words[1], 'A restriction ID or operation'), { evidence: str(flags.evidence) || words.slice(2).join(' ') }); return print('Available again'); }
+    if (words[0] === 'release') { const a = ctx.store.transact((d, emit) => requestRestrictionRelease(ctx, d, emit, need(words[1], 'A restriction ID or operation'), { reason: str(flags.reason) || words.slice(2).join(' ') })); return print(`Asked as ${a.id}. Only the user releases it, by typing "approve ${a.id}" in Claude Code.`); }
+    const byUser = !!flags['by-user']; restrict(ctx, { operation: words[0], owner: byUser ? 'user' : 'observed', reason: str(flags.reason), evidence: str(flags.evidence) || (byUser ? '' : words.slice(1).join(' ')) });
+    const r = list().find((x) => x.operation === words[0]); return print(`Recorded as ${r?.id ?? words[0]}${r?.owner === 'user' ? ', set by the user' : ''}. Other work continues`);
+  },
   blockers() { const ctx = project(); const l = openBlockers(ctx.state).map((b) => blockerView(ctx, b)); show(l, l.map((b) => `${b.id} ${b.item ?? ''} [${b.kind}]${b.stale ? ' STALE' : ''} ${b.title}${b.evidence ? `\n  Evidence: ${clip(b.evidence, 300)}` : ''}${b.options?.length ? `\n  Options: ${b.options.join(' | ')}` : ''}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}${b.risks.length ? `\n  Risks: ${b.risks.join('; ')}` : ''}\n  Who has to act: ${b.owner}${b.stale ? `\n  Nothing happened since ${b.touchedAt.slice(0, 16).replace('T', ' ')}. Look at it again` : ''}${b.affects?.length ? `\n  Also waiting: ${b.affects.join(', ')}` : ''}`).join('\n') || 'No blockers'); },
   blocker() {
     const ctx = project(); const [sub, id] = words;
@@ -390,7 +397,9 @@ Setup       init [--idea "..."] [--requirements file] [--profile name] [--no-des
 Planning    plan [apply <file> | again], registry, stage retry|accept (accept asks for your typed approval)
             findings [list | carry [SF-n ...] [--to <stage>] | resolve <SF-n> --evidence "..." | accept <SF-n ...> --reason "..."]: review findings of the planning stages
 Workflow    mode [show], mode recommend [--goal "..."], mode set auto|quick-fix|feature|full|enterprise|team|audit|recovery
-Control     pause, stop, resume [--takeover], activate [disable <plugin>], deactivate, plugins, restrict, checkpoint
+Control     pause, stop, resume [--takeover], activate [disable <plugin>], deactivate, plugins, checkpoint
+            restrict [list] | <operation> --evidence "<seen>" | <operation> --by-user --reason "<why>"
+            restrict clear <R-n> --evidence "<seen>" | restrict release <R-n> --reason "<why>" (the user types the approval)
 Questions   approvals, decisions, decision add, gate request|remove <ID>, blockers, blocker add|analyse|resolve
 Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
 Delivery    delivery [check | retry | amend | accept]

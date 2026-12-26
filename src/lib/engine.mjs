@@ -15,7 +15,7 @@ import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator, hostId, processStart } from './context.mjs';
 import { PLANNING_STAGES, afterPlanning, applyRejected, applyStage, designGates, dispatchStages, importConfigured, prepareAnalysis, readyStages, useAnalysis } from './bootstrap.mjs';
-import { restricted } from './activation.mjs';
+import { releaseRestriction, restricted } from './activation.mjs';
 import { isCapability, scoped } from './spaces.mjs';
 import { checkCombined, deliveryDue, deliveryEnabled, deliverOnce } from './delivery.mjs';
 import { adoptFinished, syncTeam } from './team.mjs';
@@ -41,6 +41,7 @@ function applyAnswers(ctx, d, emit) {
     if (a.kind === 'decision') applyDecision(ctx, d, emit, a.decision);
     if (a.kind === 'gate' && a.status === 'approved') { try { clearGate(ctx, d, emit, a.gate, { approval: a.id, evidence: `Approved by the user in ${a.id}` }); } catch (e) { a.problem = e.message; } }
     if (a.kind === 'gate-removal' && a.status === 'approved') { try { removeGate(ctx, d, emit, a); } catch (e) { a.problem = e.message; } }
+    if (a.kind === 'release-restriction' && a.status === 'approved') { try { releaseRestriction(ctx, d, emit, a); } catch (e) { a.problem = e.message; } }
     if (a.kind === 'scope' && a.status === 'rejected') applyRejected(ctx, d, emit, a);
     if (a.kind === 'design') applyRejected(ctx, d, emit, a); // an approval is recorded on the design versions, a rejection starts a revision
     if (a.kind === 'commit-task' && d.items[a.item]) d.items[a.item].commitAnswer = { status: a.status, snapshot: a.binding };

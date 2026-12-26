@@ -11,7 +11,7 @@ import { clip, matchesAny, nowIso, redact, toPosix } from '../src/lib/util.mjs';
 import { continueSession, createContext, findRoot, foreignState, isCoordinator, leaseHeld, releaseCoordinator } from '../src/lib/context.mjs';
 import { fullPath, reachesState, startsSession } from '../src/lib/guard.mjs';
 import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
-import { activate } from '../src/lib/activation.mjs';
+import { activate, deliveryRestriction, releaseRestriction, restricted, restrictionText, userDeliveryRestriction } from '../src/lib/activation.mjs';
 import { TYPED_ONLY, looksLikeAnswer, parseAnswer, resolveApproval, typed, typedOnly, unclear } from '../src/lib/approvals.mjs';
 import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
 import { applyStage } from '../src/lib/bootstrap.mjs';
@@ -26,6 +26,17 @@ const deny = (reason) => out({ hookSpecificOutput: { hookEventName: 'PreToolUse'
 
 const plain = (s) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const active = (ctx) => ctx.state.meta.activation?.status === 'ACTIVE';
+/** While DevPilot is turned off, an answer is taken only as offRelease says, so a session started from a command cannot give one. */
+const offRelease = (ctx, d, id) => {
+  const q = d.approvals[id]; const a = d.meta.activation; if (a?.status !== 'INACTIVE' || q?.status !== 'pending' || q.kind === 'plugin') return null;
+  // A session started from a command while DevPilot is off holds no lock that keeps it out (W4-11). Only the release of a
+  // restriction is taken then, and only in the session that turned DevPilot off; a terminal does not count, because any
+  // command can make itself look like one.
+  if (q.kind === 'release-restriction' && a.offBy && a.offBy !== 'terminal' && a.offBy === ctx.session) return null;
+  return `${id} was not recorded: DevPilot is off for this project. While it is off, only the release of a restriction is taken, in the session that turned DevPilot off. Turn DevPilot on (devpilot activate), then answer ${id} in the coordinating session`;
+};
+/** A release the user typed takes effect at once, also while DevPilot is off and no engine runs; the engine skips it then. */
+const releaseNow = (ctx, d, emit, q) => { q.applied = nowIso(ctx.now()); try { releaseRestriction(ctx, d, emit, q); } catch (x) { q.problem = x.message; } };
 // Every text in a tool's input, keys too, however deeply nested. In JSON a line break or tab between "approve" and the ID
 // shows as \n or \t, so the JSON text alone would hide such an answer. A break written out as \n in the text counts as one.
 const texts = (v, all = [], depth = 0) => { if (typeof v === 'string') all.push(v); else if (v && typeof v === 'object' && depth < 32) for (const [k, x] of Object.entries(v)) { all.push(k); texts(x, all, depth + 1); } return all; };
@@ -212,7 +223,7 @@ const CMD_KEY = /^(?:core\.(?:pager|editor|fsmonitor|askpass)|pager\..+|sequence
 function configChange(key, value, depth, evals, agent) {
   const k = key.trim();
   if (RUN_ANY.test(k) || (/^credential(?:\..+)?\.helper$/i.test(k) && value.trim().startsWith('!'))) return 'command';
-  if (/^rebase\.updaterefs$/i.test(k)) return /^(?:false|no|off|0)$/i.test(value.trim()) ? null : 'branch';
+  if (/^rebase\.updaterefs$/i.test(k)) return /^(?:false|no|off|0)$/i.test(value.trim()) ? null : local('branch');
   return CMD_KEY.test(k) ? (depth < 4 ? branchChange(value, depth + 1, evals, agent) : 'branch') : null;
 }
 // Environment variables whose value is a command that git runs.
@@ -271,12 +282,12 @@ function gitInvocation(ws, i, added, depth, evals, agent) {
     const [key = '', value = ''] = p[0] === 'set' ? p.slice(1) : p; return { kind: configChange(key, value, depth, evals, agent) ?? null, sub };
   }
   if (!BRANCH_SUBS.has(sub)) return { kind: null, sub };
-  if (sub === 'push' || sub === 'send-pack' || sub === 'http-push') return { kind: 'push', sub };
+  if (sub === 'push' || sub === 'send-pack' || sub === 'http-push') return { kind: pushed(), sub };
   if (ws.paren) return { kind: 'unclear', sub }; // PowerShell: git fetch origin (Get-Content spec.txt)
   if (ws.length - j > 257) return { kind: 'branch', sub }; // more than 256 words after such a subcommand are not read one by one
   const args = ws.slice(j + 1); if (added) args.push('\0');
   const first = positional(args, [])[0];
-  if ((sub === 'subtree' || sub === 'lfs') && first === 'push') return { kind: 'push', sub };
+  if ((sub === 'subtree' || sub === 'lfs') && first === 'push') return { kind: pushed(), sub };
   let change = false;
   if (['switch', 'checkout', 'filter-branch'].includes(sub)) change = true;
   else if (sub === 'branch') change = !branchReads(args);
@@ -291,7 +302,7 @@ function gitInvocation(ws, i, added, depth, evals, agent) {
   else if (sub === 'symbolic-ref') { const p = positional(args, ['-m']); change = /^(?:head$|refs\/heads\/)/i.test(p[0] ?? '') && (p.length >= 2 || args.some((a) => a === '-d' || a === '--delete')); }
   // Words that xargs adds are not known, so they may name what the command changes.
   if (added && (['subtree', 'update-ref', 'symbolic-ref', 'fetch', 'pull', 'bisect', 'flow', 'lfs'].includes(sub) || (['worktree', 'stash'].includes(sub) && first === '\0'))) change = true;
-  return { kind: change ? 'branch' : null, sub };
+  return { kind: change ? local('branch') : null, sub };
 }
 const GH_VALUE = ['-X', '--method', '-f', '-F', '--field', '--raw-field', '--input', '-H', '--header', '-q', '--jq', '-t', '--template', '-p', '--preview', '--hostname', '--cache', '-R', '--repo'];
 /**
@@ -300,16 +311,66 @@ const GH_VALUE = ['-X', '--method', '-f', '-F', '--field', '--raw-field', '--inp
  * gh pr create pushes the branch when it is not pushed yet, unless --head names it (gh's manual: "Use --head to explicitly
  * skip any forking or pushing behavior"; --dry-run "may still push"). glab mr create --fill pushes unless --push=false.
  */
+// Set only for the second reading the hook makes while pushing or pull requests are restricted (DP-028): then making,
+// merging or reopening a pull request is 'pr'. The first reading never returns it, so a 'pr' word cannot hide a push after it.
+let prKinds = false;
+// In that reading, whether a push ends it (pushing is restricted) or is read past (only pull requests are). A branch change
+// made here never ends it, so a command after it is read too (git switch f && git push). Changes to a branch on the remote
+// count as pushes. What is too long or deep to read stays 'branch', and is refused while DevPilot is off.
+let pushStops = true;
+const local = (k) => (prKinds ? null : k);
+const remote = () => (prKinds ? (pushStops ? 'push' : null) : 'branch');
+const pushed = () => (prKinds && !pushStops ? null : 'push');
+const PR_WRITES = { gh: ['create', 'new', 'merge', 'ready', 'reopen', 'edit'], glab: ['create', 'new', 'merge', 'accept', 'update', 'for', 'reopen'] };
+// Pull request paths of the hosting services' web interfaces (GitHub, GitLab, Azure DevOps).
+const PR_PATH = /\/pulls(?:$|[/?])|\/merge_requests(?:$|[/?])|\/pullrequests(?:$|[/?])/i;
+const HTTP = new Set(['curl', 'wget', 'http', 'https', 'invoke-restmethod', 'irm', 'invoke-webrequest', 'iwr']);
+/**
+ * While delivery is restricted (prKinds): az repos pr create or update, az devops invoke on pull requests, and a web
+ * request (curl, wget, HTTPie, Invoke-RestMethod, Invoke-WebRequest, az rest) to a pull request path that is not a plain read. A request whose method or body cannot be read counts as a write.
+ */
+function otherPr(p, rest) {
+  const low = rest.map((x) => String(x).toLowerCase());
+  if (p === 'az' && low[0] !== 'rest') { const k = low.indexOf('pr'); if (low[k - 1] === 'repos' && ['create', 'update', 'reactivate'].includes(low[k + 1])) return 'pr'; return low.includes('invoke') && low.some((x) => /pullrequest/.test(x)) && !low.some((x, j) => x === '--http-method' && low[j + 1] === 'get') ? 'pr' : null; }
+  // The address may be in a variable (U=.../pulls; curl -X POST $U): a write to an address that cannot be read counts.
+  // Values of options that are not the address (a header, an output file, a user) do not count, nor any variable when a plain address is given.
+  const notAddress = (o) => /^-[HouAebcw]$/.test(o) || /^(?:--(?:header|output|user|user-agent|referer|cookie|cookie-jar|write-out)|-(?:headers?|outfile|credential|useragent|contenttype))$/i.test(o);
+  const hidden = !rest.some((x) => /^https?:\/\//i.test(x)) && rest.some((x, j) => !/^-/.test(x) && /\$|%\w+%/.test(x) && !notAddress(String(rest[j - 1] ?? '')));
+  if (!rest.some((x) => PR_PATH.test(x)) && !hidden) return null;
+  let method = null; let body = false;
+  for (let k = 0; k < rest.length; k++) {
+    const x = String(rest[k]); const lx = x.toLowerCase(); const value = () => rest[++k] ?? '';
+    if (p === 'curl' && /^-[A-Za-z]/.test(x) && !x.startsWith('--')) { // combined short options, case kept: -sX PUT, -sXPUT, -sd @b; -f is --fail
+      for (let c = 1; c < x.length; c++) {
+        const ch = x[c]; if (ch === 'X') { method = x.slice(c + 1) || value(); break; }
+        if ('dFT'.includes(ch)) { body = true; if (c === x.length - 1) k++; break; }
+        if ('HouAebcKmwxErUYyzCDPQ'.includes(ch)) { if (c === x.length - 1) k++; break; } // their value follows
+      }
+      continue;
+    }
+    if (/^--(?:request|method)$/.test(lx) || (p === 'az' && lx === '-m')) method = value();
+    else if (/^--(?:request|method)=/.test(lx)) method = x.replace(/^[^=]*=/, '');
+    else if (/^--(?:data[\w-]*|json|form[\w-]*|upload-file|post-data|post-file|body-data|body-file|body)(?:=|$)/.test(lx)) body = true;
+    // PowerShell: parameters are case-insensitive, may be shortened while unambiguous, and take a value after a colon.
+    else if (/^-me(?:t(?:h(?:od?)?)?)?(?::|$)/i.test(x)) method = x.includes(':') ? x.replace(/^[^:]*:/, '') : value();
+    else if (/^-(?:b(?:o(?:dy?)?)?|inf(?:i(?:le?)?)?)(?::|$)/i.test(x)) body = true;
+    else if ((p === 'http' || p === 'https') && k === 0 && /^(?:post|put|patch|delete)$/i.test(x)) method = x;
+    else if ((p === 'http' || p === 'https') && /^[\w-]+:?=/.test(x)) body = true;
+  }
+  return (method ? !/^(?:get|head)$/i.test(method) : body) || /[$`]/.test(method ?? '') ? 'pr' : null;
+}
 function forgeChange(p, rest) {
   const [a = '', b = ''] = positional(rest, GH_VALUE).map((x) => x.toLowerCase()); const has = (re) => rest.some((x) => re.test(x));
   if (/[$`]|^@/.test(a) || (a !== 'api' && /[$`]|^@/.test(b))) return 'unclear'; // gh api's target is checked below
+  if (prKinds && ((p === 'gh' && a === 'pr') || (p === 'glab' && a === 'mr')) && PR_WRITES[p].includes(b)) return 'pr';
   if (a === 'alias' && ['set', 'import'].includes(b)) return 'command';
   if (p === 'gh' && a === 'pr' && ['create', 'new'].includes(b) && !has(/^(?:-H|--head)(?:=|$)|^-H./)) return 'push';
-  if (((p === 'gh' && a === 'repo') || (p === 'glab' && (a === 'repo' || a === 'mr'))) && b === 'create' && (has(/^--push(?:=(?!false\b).*)?$/) || (p === 'glab' && a === 'mr' && has(/^(?:--fill|-f)$/) && !has(/^--push=false$/)))) return 'push';
-  if ((p === 'gh' && a === 'co') || ((a === 'pr' || a === 'mr') && b === 'checkout') || (p === 'gh' && a === 'repo' && (b === 'set-default' || b === 'sync'))) return 'branch';
+  if (((p === 'gh' && a === 'repo') || (p === 'glab' && (a === 'repo' || a === 'mr'))) && b === 'create' && (has(/^--push(?:=(?!false\b).*)?$/) || (p === 'glab' && a === 'mr' && has(/^(?:--fill|-f)$/) && !has(/^--push=false$/)))) return pushed();
+  if ((p === 'gh' && a === 'co') || ((a === 'pr' || a === 'mr') && b === 'checkout') || (p === 'gh' && a === 'repo' && b === 'set-default')) return local('branch');
+  if (p === 'gh' && a === 'repo' && b === 'sync') return prKinds ? remote() ?? local('branch') : 'branch';
   if (((p === 'gh' && a === 'pr') || (p === 'glab' && a === 'mr')) && b === 'merge' && has(/^(?:-[mrs]*d[mrsd]*|--(?:delete-branch|remove-source-branch)(?:=(?!false\b).*)?)$/)) return 'branch';
-  if (p === 'gh' && a === 'pr' && b === 'update-branch') return 'branch';
-  if (p === 'gh' && a === 'issue' && b === 'develop' && !has(/^(?:-l|--list)$/)) return 'branch';
+  if (p === 'gh' && a === 'pr' && b === 'update-branch') return prKinds ? 'pr' : 'branch';
+  if (p === 'gh' && a === 'issue' && b === 'develop' && !has(/^(?:-l|--list)$/)) return remote();
   if (a !== 'api') return null;
   let method = null; let fields = false; let target = null;
   for (let k = 0; k < rest.length; k++) {
@@ -319,9 +380,12 @@ function forgeChange(p, rest) {
     else if (GH_VALUE.includes(x)) k++; else if (!x.startsWith('-') && x.toLowerCase() !== 'api' && target === null) target = x;
   }
   const writes = !/^(?:GET|HEAD)$/i.test(method ?? (fields ? 'POST' : 'GET'));
-  if (writes && /git\/refs|\/branches\/[^/?]+\/rename|\/merges(?:$|[/?])|merge-upstream|repository\/branches/i.test(target ?? '')) return 'branch';
+  if (writes && /git\/refs|\/branches\/[^/?]+\/rename|\/merges(?:$|[/?])|merge-upstream|repository\/branches/i.test(target ?? '')) return remote();
   if (writes && /[$`]/.test(target ?? '')) return 'unclear';
-  return /^graphql$/i.test(target ?? '') && rest.some((x) => /\b(?:createRef|deleteRef|updateRefs?|createCommitOnBranch|mergeBranch)\b/.test(x)) ? 'branch' : null;
+  // A graphql request whose query comes from a file, or that holds any mutation, is not read further while delivery is restricted.
+  if (prKinds && /^graphql$/i.test(target ?? '') && rest.some((x, j) => /\bmutation\b|\b(?:createPullRequest|mergePullRequest|markPullRequestReadyForReview|reopenPullRequest|enablePullRequestAutoMerge|enqueuePullRequest)\b/i.test(x) || /^(?:--input)(?:=|$)/.test(x) || (/^(?:-[fF]|--field|--raw-field)$/.test(rest[j - 1] ?? '') && /^query=@/.test(x)) || /^(?:-[fF]|--field=|--raw-field=)query=@/.test(x))) return 'pr';
+  if (prKinds && writes && PR_PATH.test(target ?? '')) return 'pr';
+  return /^graphql$/i.test(target ?? '') && rest.some((x) => /\b(?:createRef|deleteRef|updateRefs?|createCommitOnBranch|mergeBranch)\b/.test(x)) ? remote() : null;
 }
 const TEXT = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'write-output', 'write-host', 'write-verbose', 'gh', 'glab']);
 const EVAL = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh', 'pwsh', 'powershell', 'cmd', 'eval', 'iex', 'invoke-expression', 'source', 'xargs', 'parallel', 'ssh', 'wsl', 'busybox']);
@@ -362,6 +426,7 @@ function segmentChange(ws, depth, evals, agent, anyEval = evals) {
     }
     if (p === 'git' || alone) { const r = p === 'git' ? gitInvocation(ws, i + 1, added, depth, evals, agent) : gitInvocation([p.slice(4), ...ws.slice(i + 1, i + 300)], 0, added, depth, evals, agent); if (r.kind) return r.kind; if (i === h && !evals && TEXT_GIT.has(r.sub)) text = true; }
     else if (p === 'gh' || p === 'glab') { const v = forgeChange(p, ws.slice(i + 1, i + 65)); if (v) return v; }
+    else if (prKinds && (p === 'az' || HTTP.has(p))) { const v = otherPr(p, ws.slice(i + 1, i + 65)); if (v) return v; }
     else if (p === 'xargs' || p === 'parallel') added = true;
     if (text) return null;
     if (depth < 4 && !(ws.data?.has(i) && !anyEval) && /[\s;|&()`<>{}]/.test(ws[i]) && /g/i.test(ws[i])) { const v = branchChange(ws[i], depth + 1, evals, agent); if (v) return v; }
@@ -426,7 +491,8 @@ const readings = (s, tool) => (tool === 'PowerShell' ? [true] : !/[\\`^]/.test(s
 // PowerShell takes Unicode spaces as spaces and typographic quotes as quotes.
 const literalText = (s) => s.replace(/[`^]\r?\n/g, '').replace(/[`^]/g, '').replace(/[\f\v\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/g, ' ').replace(/[\u2018\u2019\u201a\u201b]/g, "'").replace(/[\u201c\u201d\u201e]/g, '"');
 function branchChange(command, depth = 0, evals = false, agent = false, tool = null) {
-  const s = String(command ?? ''); if (!s.includes("$'") && !/\s[-/]e/i.test(s) && (!/g/i.test(s) || !/git|gh|glab/i.test(names(s).replace(/[{},]/g, '')))) return null;
+  // While delivery is restricted (prKinds) Azure DevOps' az and web request programs are read too.
+  const s = String(command ?? ''); if (!s.includes("$'") && !/\s[-/]e/i.test(s) && ((!prKinds && !/g/i.test(s)) || !(prKinds ? /git|gh|glab|az|curl|wget|http|irm|iwr|invoke-(?:rest|web)/i : /git|gh|glab/i).test(names(s).replace(/[{},]/g, '')))) return null;
   if (depth === 0) reading = 0;
   for (const literal of readings(s, tool)) {
     if ((reading += s.length) > 2_000_000) return 'branch';
@@ -659,7 +725,7 @@ const handlers = {
     if (a && leaseHeld(ctx, ctx.state) && !isCoordinator(ctx) && !continueSession(ctx)) return context('UserPromptSubmit', `Not recorded: another session coordinates this project, so ${a.ids.join(', ')} can only be answered there.`);
     if (a) {
       const done = []; const bad = [];
-      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})${r.waiting ? `, which still needs ${r.waiting} before it counts` : ''}` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
+      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const off = offRelease(ctx, d, id); if (off) { bad.push(off); continue; } const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); if (r.changed && r.approval.kind === 'release-restriction' && r.approval.status === 'approved') releaseNow(ctx, d, emit, r.approval); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})${r.waiting ? `, which still needs ${r.waiting} before it counts` : ''}` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
       if (a.answer === 'approved' && a.ids.some((id) => ctx.state.approvals[id]?.kind === 'plugin' && ctx.state.approvals[id].status === 'approved')) activate(ctx);
       return context('UserPromptSubmit', `${done.length ? `The user ${a.answer} ${done.join(', ')}. This is recorded. Now run "devpilot next" and continue.` : ''}${bad.length ? ` Not recorded: ${bad.join('; ')}` : ''}`.trim());
     }
@@ -716,6 +782,20 @@ const handlers = {
     const unclear = shell && active(ctx) ? doubtful(input.command, tool) : null;
     // Text after a here-document without its exact end line is read as commands; the reason says what is wrong with it.
     if (change && /^a here-(?:document|string)/.test(unclear ?? '')) return deny(UNCLEAR(unclear));
+    // While pushing or pull requests are restricted, nothing in any session makes, merges, reopens or changes a pull request
+    // (DP-028). A restriction the user set holds also while DevPilot is off, so stepping back does not release it; then a
+    // push is refused too when the user restricted pushing, and a command whose git or gh part cannot be read.
+    const off = shell && !active(ctx) ? userDeliveryRestriction(ctx.state) : null;
+    const limit = shell && active(ctx) && !change ? deliveryRestriction(ctx.state) : off;
+    if (limit) {
+      const push = off && restricted(ctx.state, 'push')?.owner === 'user' ? restricted(ctx.state, 'push') : null;
+      prKinds = true; pushStops = !off || !!push; let pr = null; try { pr = branchChange(input.command, 0, false, false, tool); } finally { prKinds = false; pushStops = true; }
+      const how = (r) => (r.owner === 'user' ? `Only the user releases it: devpilot restrict release ${r.id} --reason "<why>", then they type the approval${off ? '. This works while DevPilot is off too' : ''}.` : `When it works again: devpilot restrict clear ${r.id ?? r.operation} --evidence "<what shows it>"`);
+      const unseen = 'DevPilot cannot stop what the user runs in their own terminal, and it does not see scripts, MCP tools or web requests it does not recognise.';
+      if (pr === 'pr') return deny(`No pull request is made, merged, reopened or changed while ${restrictionText(limit)} is in force. ${how(limit)} ${unseen}`);
+      if (push && pr === 'push') return deny(`Nothing is pushed while ${restrictionText(push)} is in force. ${how(push)} ${unseen}`);
+      if (off && (['unclear', 'brace', 'command', 'branch'].includes(pr) || doubtful(input.command, tool))) return deny(`While ${restrictionText(limit)} is in force, a git, gh or glab command that cannot be read fully is not run, because it could push or change a pull request. ${how(limit)}`);
+    }
     if (change === 'push') return deny('Nothing in this session pushes while DevPilot runs: DevPilot delivers verified work through its own approved path. gh pr create pushes too unless --head names a branch that is pushed already. If you want to push yourself, do it in your own terminal.');
     if (change === 'unclear') return deny(UNCLEAR('the git or gh subcommand comes from a variable, a substitution or an expression'));
     if (change === 'brace') return deny(UNCLEAR('bash brace expansion where git or gh, its subcommand or the arguments of a git command that can change a branch stand'));
@@ -723,6 +803,9 @@ const handlers = {
     if (change) return deny('DevPilot keeps working on the branch that is checked out, and nothing in this session creates, switches, renames or deletes a branch, makes a worktree or moves other branches by command while it runs (DevPilot makes separate working copies for tasks itself, only after the user approves them). If another branch is needed, the user creates and checks it out in their own terminal; work then continues there.');
     if (unclear) return deny(UNCLEAR(unclear));
     if (shell && active(ctx) && startsSession(input.command)) return deny('Starting another Claude Code session from a command is not allowed while DevPilot runs: nobody would coordinate it, and it could answer approvals that only the user gives. Do the work in this session.');
+    // Also while DevPilot is not running, as long as a request waits for the user or a restriction of the user is in force:
+    // such a session could type an answer that only the user gives (W4-11, W4-12).
+    if (shell && !active(ctx) && (Object.values(ctx.state.approvals).some((a) => a.status === 'pending') || (ctx.state.meta.activation?.restrictions ?? []).some((r) => r.owner === 'user')) && startsSession(input.command)) return deny('Starting another Claude Code session from a command is not allowed in this project while a request waits for the user or a restriction of the user is in force, also while DevPilot is off: it could type an answer that only the user gives. Do the work in this session.');
     if (shell && (forged(input.command) || reachesState(input.command, e.cwd, ctx.root, 0, !!agent))) return deny('Saved state and hooks of DevPilot are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
     if (shell && agent) {
       // Where the agent works, or its packet, shows its ticket. A command that names another copy proves nothing.
