@@ -365,3 +365,28 @@ test('W4-23: in PowerShell, parameters after ( ) or @{ } still belong to the web
   check('allowed', [`irm -Headers @{a="b"} ${U}`, 'irm -Headers @{a="b"} https://example.com/api -Method Post -Body $x', 'irm -Headers (hdr) -Method Post https://example.com/api; Get-ChildItem -Path $x', `irm -Headers @{a="b"} -Uri ${U}`, 'irm -Method Post https://example.com/api -Headers @{Authorization="Bearer $t"} -Body $b', 'irm -Headers @{a="b"} -Method Post -Uri https://example.com/api', 'irm -Method Post https://example.com/api -Body @{title="x"}', '(irm -Method Post https://example.com/api -Body $b).id', 'irm -Method Post https://example.com/api -Body ($b | ConvertTo-Json)']);
   assert.deepEqual(wrong, []);
 });
+
+// ---- W4-25: an assignment after a group is a statement of its own ----------------------------------------------------
+test('W4-25: in PowerShell, an assignment after a request that ends in a group is not read as part of that request', (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]);
+  byUser(ctx, 'pull-requests');
+  const U = 'https://api.github.com/repos/o/r/pulls'; const O = 'https://example.com/api'; const wrong = [];
+  const check = (want, list) => { for (const c of list) if (hookAs(root, c, { tool: 'PowerShell' }) !== want) wrong.push(`${want === 'deny' ? 'allowed' : 'refused'}: ${c}`); };
+  check('allowed', [`$p = irm -Uri ${U} -Headers @{a="b"}; $r = irm -Method Post ${O} -Body $x`, `$p = irm -Uri ${U} -Headers (hdr)\n$r = irm -Method Post -Uri ${O} -Body $p`, `$p = irm -Uri ${U} -Headers @{a="b"}; $r=irm -Method Post ${O} -Body $x`,
+    `$p = irm -Uri ${U} -Headers @{a="b"}; $n += 1`, `$p = irm -Uri ${U} -Headers @{a="b"}; \${r} = irm -Method Post ${O}`, `irm -Uri ${U} -Headers @{a="b"} | % { $_.id }`, `$p = irm -Uri ${U} -Headers @{a="b"}; $x = 1`, `$h = @{a="b"}; irm -Uri ${U} -Headers $h; $r = irm -Method Post ${O} -Body $x`]);
+  check('deny', [`irm -Headers @{a="b"} $u -Method Post`, `irm -Headers @{a="b"} api.github.com/repos/o/r/pulls -Method Post`, `irm -Headers @{a="b"} '${U}' -Method Post`, `irm -Headers @{a="b"} ($b + "/pulls") -Method Post`, `irm -Headers @{a="b"} -ContentType x ${U} -Method Post`, `irm -Method Post -Headers @{a="b"} ${U}`,
+    `$p = irm -Uri ${O} -Headers @{a="b"}; $r = irm -Method Post ${U} -Body $x`, `$r = irm -Headers @{a="b"} -Method Post -Uri ${U}`]);
+  assert.deepEqual(wrong, []);
+});
+
+// ---- W4-26: only an assigned web request stands apart; "$u=1" after a group is an argument -----------------------------
+test('W4-26: in PowerShell, a word like $u=1 after a group is an argument of the request, and only an assigned request stands apart', (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]);
+  byUser(ctx, 'pull-requests');
+  const U = 'https://api.github.com/repos/o/r/pulls'; const O = 'https://example.com/api'; const wrong = [];
+  const check = (want, list) => { for (const c of list) if (hookAs(root, c, { tool: 'PowerShell' }) !== want) wrong.push(`${want === 'deny' ? 'allowed' : 'refused'}: ${c}`); };
+  check('deny', ['irm -Headers @{a="b"} $u=1 -Method Post', 'irm -Headers @{a="b"} $u+=1 -Method Post', 'irm -Headers @{a="b"} $u?=1 -Method Post', 'irm -Headers @{a="b"} "$u =1" -Method Post', 'irm -Headers @{a="b"} $u =1 -Method Post', 'irm -Headers @{a="b"} ${u}=1 -Method Post', 'irm -Headers @{a="b"} $env:U=1 -Method Post', 'irm -Headers (hdr) $u=1 -Method Post -Body $x',
+    'irm -Headers @{a="b"} $u=irm -Method Post', 'irm -Headers @{a="b"} $u = irm -Method Post']);
+  check('allowed', [`$p = irm -Uri ${U} -Headers @{a="b"}; $r.body = irm -Method Post ${O} -Body $x`, `$p = irm -Uri ${U} -Headers @{a="b"}; $r["x"] = irm -Method Post ${O} -Body $x`, `$p = irm -Uri ${U} -Headers @{a="b"}; $r ??= irm -Method Post ${O} -Body $x`]);
+  assert.deepEqual(wrong, []);
+});

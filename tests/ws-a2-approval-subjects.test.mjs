@@ -296,3 +296,54 @@ test('TS-15: an option and the answer are compared the same way: end punctuation
   const r = spawnSync(process.execPath, [path.resolve('hooks/hook.mjs'), 'post-tool'], { input: JSON.stringify({ cwd: root, session_id: ctx.session, tool_name: 'AskUserQuestion', tool_input: { questions: [] }, tool_response: { answers: { [`${id}: Go ahead with the import?`]: 'Approve OK' } } }), encoding: 'utf8', timeout: 60_000, env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } });
   assert.equal(r.status, 0, r.stderr); assert.equal(ctx.store.read().decisions[q.id].answer, 'OK.', 'in the dialog');
 });
+
+test('TS-16: a reject that names an option records nothing and asks what is meant; a reject in own words is still an answer', async (t) => {
+  const { spawnSync } = await import('node:child_process'); const path = await import('node:path');
+  const okAsk = (ctx) => ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { question: 'Go ahead with the import?', options: ['OK', 'Cancel'], items: ['T1'], recommended: 'Cancel' }));
+  const hook = (root, ctx, event, input) => spawnSync(process.execPath, [path.resolve('hooks/hook.mjs'), event], { input: JSON.stringify({ cwd: root, session_id: ctx.session, ...input }), encoding: 'utf8', timeout: 60_000, env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } });
+  const said = (r) => JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+  const untouched = (ctx, q, id, why) => { const s = ctx.store.read(); assert.equal(s.approvals[id].status, 'pending', why); assert.equal(s.decisions[q.id].status, 'pending', why); assert.equal(s.decisions[q.id].answer ?? null, null, why); };
+  // Typed, through the hook: "reject A-n OK", also with other case and end punctuation.
+  for (const note of ['OK', 'ok.', 'Okay']) {
+    const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const q = okAsk(ctx); const id = ctx.state.decisions[q.id].approval;
+    const r = hook(root, ctx, 'user-prompt', { prompt: `reject ${id} ${note}` }); assert.equal(r.status, 0, r.stderr);
+    untouched(ctx, q, id, `typed "reject ${id} ${note}"`); assert.match(said(r), new RegExp(`Not recorded: The answer to ${id} is not clear: it rejects and names the option "OK".*approve ${id} OK`));
+  }
+  // Through the engine, so a command line answer is refused the same way.
+  { const { ctx } = makeProject(t); start(ctx, [task('T1')]); const q = okAsk(ctx); const id = ctx.state.decisions[q.id].approval;
+    assert.throws(() => ctx.store.transact((d, emit) => resolveApproval(ctx, d, emit, id, 'rejected', { source: 'user-prompt', text: `reject ${id} Cancel`, note: 'Cancel' })), (e) => e.code === 'UNCLEAR_ANSWER'); untouched(ctx, q, id, 'reject naming Cancel'); }
+  // In a question dialog.
+  { const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const q = okAsk(ctx); const id = ctx.state.decisions[q.id].approval;
+    const r = hook(root, ctx, 'post-tool', { tool_name: 'AskUserQuestion', tool_input: { questions: [] }, tool_response: { answers: { [`${id}: Go ahead with the import?`]: 'Reject OK' } } }); assert.equal(r.status, 0, r.stderr);
+    untouched(ctx, q, id, 'dialog "Reject OK"'); assert.match(said(r), new RegExp(`not ${id}: The answer to ${id} is not clear`)); }
+  // A reject in own words is an answer, typed and in the dialog; a bare reject, or one with a courtesy word, rejects.
+  for (const [how, value, status, answer] of [['typed', 'use the old importer', 'approved', 'use the old importer'], ['dialog', 'Reject: use the old importer', 'approved', 'use the old importer'], ['typed', '', 'rejected', null], ['typed', 'please', 'rejected', null], ['dialog', 'Reject', 'rejected', null]]) {
+    const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const q = okAsk(ctx); const id = ctx.state.decisions[q.id].approval;
+    const r = how === 'typed' ? hook(root, ctx, 'user-prompt', { prompt: `reject ${id} ${value}`.trim() }) : hook(root, ctx, 'post-tool', { tool_name: 'AskUserQuestion', tool_input: { questions: [] }, tool_response: { answers: { [`${id}: Go ahead with the import?`]: value } } });
+    assert.equal(r.status, 0, r.stderr); const s = ctx.store.read();
+    assert.equal(s.approvals[id].status, 'rejected', `${how} "${value}"`); assert.equal(s.decisions[q.id].status, status, `${how} "${value}"`); assert.equal(s.decisions[q.id].answer, answer, `${how} "${value}"`);
+  }
+});
+
+test('TS-17: "Approve (Recommended)" in a question dialog records the recommended answer, not the text "(Recommended)"', async (t) => {
+  const { spawnSync } = await import('node:child_process'); const path = await import('node:path');
+  for (const [value, recommended, want, note] of [['Approve (Recommended)', 'Redis', 'Redis', ''], ['Approve (recommended) ', 'Blob storage', 'Blob storage', ''], ['Approve: Blob storage', 'Redis', 'Blob storage', 'Blob storage'], ['Approve Redis (Recommended)', 'Redis', 'Redis', 'Redis'], ['Approve Blob storage (recommended)', 'Blob storage', 'Blob storage', 'Blob storage']]) {
+    const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const q = ask(ctx, { recommended }); const id = ctx.state.decisions[q.id].approval;
+    const r = spawnSync(process.execPath, [path.resolve('hooks/hook.mjs'), 'post-tool'], { input: JSON.stringify({ cwd: root, session_id: ctx.session, tool_name: 'AskUserQuestion', tool_input: { questions: [] }, tool_response: { answers: { [`${id}: Which cache do we use?`]: value } } }), encoding: 'utf8', timeout: 60_000, env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } });
+    assert.equal(r.status, 0, r.stderr); const s = ctx.store.read();
+    assert.equal(s.approvals[id].status, 'approved', value); assert.equal(s.decisions[q.id].answer, want, value); assert.equal(s.approvals[id].note, note, value);
+  }
+});
+
+test('TS-18: "(Recommended)" after an option in a question dialog is left out of the answer, for approve and for reject', async (t) => {
+  const { spawnSync } = await import('node:child_process'); const path = await import('node:path');
+  const okAsk = (ctx) => ctx.store.transact((d, emit) => addDecision(ctx, d, emit, { question: 'Go ahead with the import?', options: ['OK', 'Cancel'], items: ['T1'], recommended: 'OK' }));
+  const dialog = (root, ctx, id, value) => spawnSync(process.execPath, [path.resolve('hooks/hook.mjs'), 'post-tool'], { input: JSON.stringify({ cwd: root, session_id: ctx.session, tool_name: 'AskUserQuestion', tool_input: { questions: [] }, tool_response: { answers: { [`${id}: Go ahead with the import?`]: value } } }), encoding: 'utf8', timeout: 60_000, env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } });
+  { const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const q = okAsk(ctx); const id = ctx.state.decisions[q.id].approval;
+    const r = dialog(root, ctx, id, 'Approve OK (Recommended)'); assert.equal(r.status, 0, r.stderr); const s = ctx.store.read();
+    assert.equal(s.approvals[id].status, 'approved'); assert.equal(s.decisions[q.id].answer, 'OK'); assert.equal(s.approvals[id].note, 'OK'); }
+  // "Reject OK (Recommended)" names an option, so it is not clear and nothing is recorded (TS-16).
+  { const { root, ctx } = makeProject(t); start(ctx, [task('T1')]); const q = okAsk(ctx); const id = ctx.state.decisions[q.id].approval;
+    const r = dialog(root, ctx, id, 'Reject OK (Recommended)'); assert.equal(r.status, 0, r.stderr); const s = ctx.store.read();
+    assert.equal(s.approvals[id].status, 'pending'); assert.equal(s.decisions[q.id].status, 'pending'); assert.match(JSON.parse(r.stdout).hookSpecificOutput.additionalContext, new RegExp(`not ${id}: The answer to ${id} is not clear: it rejects and names the option "OK"`)); }
+});

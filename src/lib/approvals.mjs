@@ -88,6 +88,8 @@ export function resolveApproval(ctx, d, emit, id, answer, { source, session = nu
     return { changed: false, approval: a };
   }
   if (!['user-prompt', 'user-question'].includes(source)) fail('NOT_USER_INPUT', 'Only the user can answer an approval request. Type "approve <id>" in the chat.');
+  // "reject A-5 OK" names an option: it may mean "not OK" or "OK, then". Nothing is recorded until it is clear (TS-16).
+  if (answer === 'rejected' && chosen) fail('UNCLEAR_ANSWER', `The answer to ${a.id} is not clear: it rejects and names the option "${chosen}", so nothing was recorded. To choose it, type: approve ${a.id} ${chosen}. Otherwise type: reject ${a.id} <what should be done instead>`);
   // A question with options and no recommendation has no answer a bare approve could stand for (DP-027).
   const asked = a.kind === 'decision' ? d.decisions?.[a.decision] : null;
   if (asked && answer === 'approved' && !String(note ?? '').trim() && asked.options?.length && !asked.recommended) fail('NEEDS_CHOICE', `${a.id} has no recommended answer, so "approve" alone does not say which option. Type: approve ${a.id} <${asked.options.join(' | ')}>`);

@@ -432,16 +432,20 @@ function xargsPlaceholder(seg) {
  * PowerShell: the lexer ends a segment at a group, ( ) or @{ }, so the parameters after it (-Method Post -Uri ...) stand in
  * segments of their own. For a web request, the segments after it that start with a parameter, or with an address right
  * after a group, are joined to it again (seg.more), each group before them standing as one unreadable value; a group with
- * nothing joined after it is left out. A segment that starts with a command (Get-ChildItem -Path x) stays apart.
+ * nothing joined after it is left out. A segment that starts with a command (Get-ChildItem -Path x) or an assignment
+ * ($r = irm ...) stays apart.
  */
 const ADDRESS_START = /^(?:https?:\/\/|\$|`|%\w+%)/i;
+/** An assignment of a web request ($r = irm ...). "$u=1" right after a group is an address, not an assignment, so only a request counts. */
+const ASSIGNED = /^\$(?:\{[^}]*\}|[\w:]+)(?:\.\w+|\[[^\]]*\])*\s*(?:[-+*\/%]|\?\?)?=\s*(\S+)/;
+const assigns = (seg) => { const m = ASSIGNED.exec(seg.slice(0, 3).join(' ')); return !!m && WEB_PROGRAMS.has(prog(bare(m[1]))); };
 function joinGroups(segs) {
   segs.forEach((seg, at) => {
     if (!seg.some((w) => WEB_PROGRAMS.has(prog(bare(w))))) return;
     const more = []; let group = /^@$/.test(seg.at(-1) ?? '');
     for (const next of segs.slice(at + 1)) {
       const first = next[0] ?? '';
-      if (!/^-[A-Za-z]/.test(first) && !(group && (ADDRESS_START.test(first) || PR_PATH.test(first)))) { group = true; continue; }
+      if (assigns(next) || (!/^-[A-Za-z]/.test(first) && !(group && (ADDRESS_START.test(first) || PR_PATH.test(first))))) { group = true; continue; }
       if (group) more.push('$(group)');
       more.push(...next); group = false;
     }
@@ -824,8 +828,10 @@ const handlers = {
       // weaker policy or an accepted security risk needs the user's own words, so none of them is answered in a dialog.
       if (typedOnly(ap.kind)) { told.push(`not ${id}: ${TYPED_ONLY[ap.kind]} is approved only by typing "approve ${id}"`); continue; } const value = [v].flat().join(', ');
       const yes = /^\s*approved?\b/i.test(value); const no = /^\s*(reject|decline)d?\b/i.test(value); if (!yes && !no) continue;
-      if (yes && unclear(ap, value.replace(/^\s*approved?[\s:,-]*/i, '').replace(/^\((?:recommended)\)$/i, ''), ctx.state.decisions?.[ap.decision]?.options)) continue;
-      try { ctx.store.transact((d, emit) => { const r = resolveApproval(ctx, d, emit, id, yes ? 'approved' : 'rejected', { source: 'user-question', session: ctx.session, text: `${q} → ${value}`, note: value.replace(/^\s*(approve|reject|decline)d?[\s:,-]*/i, '') }); told.push(r.changed ? `${id} ${r.approval.status}` : `not ${closedText(r.approval)}`); }); } catch (x) { told.push(`not ${id}: ${x.message}`); }
+      // "Approve (Recommended)" is the recommended answer, not the answer "(Recommended)" (TS-17); "Approve OK (Recommended)" is OK (TS-18).
+      const note = value.replace(/^\s*(approve|reject|decline)d?[\s:,-]*/i, '').replace(/\s*\(recommended\)\s*$/i, '');
+      if (yes && unclear(ap, note, ctx.state.decisions?.[ap.decision]?.options)) continue;
+      try { ctx.store.transact((d, emit) => { const r = resolveApproval(ctx, d, emit, id, yes ? 'approved' : 'rejected', { source: 'user-question', session: ctx.session, text: `${q} → ${value}`, note }); told.push(r.changed ? `${id} ${r.approval.status}` : `not ${closedText(r.approval)}`); }); } catch (x) { told.push(`not ${id}: ${x.message}`); }
     }
     if (told.length) context('PostToolUse', `Recorded: ${told.join(', ')}. Run "devpilot next".`);
   },

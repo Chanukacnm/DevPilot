@@ -23,7 +23,7 @@
 | `/devpilot:report` | Final report |
 | `/devpilot:help` | Short help |
 
-Approvals are answered by typing `approve A-1`, `approve A-1 A-2` or `reject A-1`. A question gets your own answer with `approve A-3 use PostgreSQL`. Only a message you type counts. Claude cannot approve for you.
+Approvals are answered by typing `approve A-1`, `approve A-1 A-2` or `reject A-1`. A question gets your own answer with `approve A-3 use PostgreSQL`. An option is chosen with approve: a reject that names an option (`reject A-3 OK`) is not recorded, because it does not say which way it is meant. Only a message you type counts. Claude cannot approve for you.
 
 With `commits.auto` off, each verified task asks before it is committed. A commit you make yourself is used when it contains exactly the reviewed change.
 
