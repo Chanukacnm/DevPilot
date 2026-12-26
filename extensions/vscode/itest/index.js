@@ -12,7 +12,7 @@ const model = require('../lib/model.js');
 
 const cfg = JSON.parse(process.env.DEVPILOT_ITEST || '{}');
 // Folders as VS Code names them (on Windows with a lower-case drive letter), because the extension keys its connections that way.
-for (const k of ['project', 'plain', 'designProject']) if (cfg[k]) cfg[k] = vscode.Uri.file(cfg[k]).fsPath;
+for (const k of ['project', 'plain', 'designProject', 'workProject']) if (cfg[k]) cfg[k] = vscode.Uri.file(cfg[k]).fsPath;
 const ID = 'devpilot.devpilot-vscode';
 const results = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -218,6 +218,55 @@ const scenarios = {
       assert.equal(api.status().folder, cfg.project); assert.equal(api.status().text, bar(model.statusOf('connected', p.overview)));
       assert.notEqual(api.status().text, '$(circle-large-outline) DevPilot: Not set up');
       assert.equal(fs.existsSync(path.join(cfg.plain, '.devpilot')), false);
+    });
+  },
+
+  /** A project in the middle of its work: what the views show is compared with what the command-line tool reports. */
+  async work() {
+    const ext = vscode.extensions.getExtension(ID); let api; let real;
+    const flat = (ns) => ns.flatMap((n) => [n, ...flat(n.children ?? [])]);
+    const ids = (view) => flat(api.nodes(view)).map((n) => n.id);
+    await check('it connects to the project and shows the same overview as the command-line tool', async () => {
+      await until(() => ext.isActive, 'activation'); api = ext.exports;
+      await vscode.commands.executeCommand('workbench.view.extension.devpilot');
+      await until(() => api.status().state === 'connected' && api.overview(), 'connected with an overview', 45_000);
+      assert.equal(api.status().folder, cfg.workProject);
+      real = await statusJson(cfg.workProject); const o = api.overview();
+      assert.equal(o.progress.total, real.progress.total); assert.equal(o.progress.verified, real.progress.verified);
+      assert.deepEqual(o.workers.map((w) => w.id), real.workers.map((w) => w.id));
+    });
+    await check('agents and tasks: the running agent and every task with its status', async () => {
+      assert.ok(real.workers.length > 0, 'an agent is working in this project');
+      assert.equal(real.tasks.length, 4); assert.equal(real.tasks.find((t) => t.id === 'T3')?.group, 'active'); assert.equal(real.tasks.find((t) => t.id === 'T4')?.group, 'blocked');
+      const work = flat(api.nodes('devpilot.work'));
+      for (const w of real.workers) { const n = work.find((x) => x.id === `agent/${w.id}`); assert.ok(n, `agent ${w.id} is shown`); assert.match(n.description, new RegExp(w.item)); }
+      for (const t of real.tasks) { const n = work.find((x) => x.id === `task/${t.id}`); assert.ok(n, `task ${t.id} is shown`); assert.equal(n.description, t.status); }
+      assert.equal(flat(api.nodes('devpilot.overview')).find((n) => n.id === 'agents').label.split(' ')[0], String(real.workers.length));
+    });
+    await check('tests and evidence: the checks that ran are counted', async () => {
+      assert.ok(real.metrics.tests.executed > 0, 'checks ran in this project');
+      const run = flat(api.nodes('devpilot.work')).find((n) => n.id === 'tests/run');
+      assert.ok(run, 'the Tests and evidence section'); assert.match(run.label, new RegExp(`^${real.metrics.tests.executed} checks run`));
+    });
+    await check('needs you: the open decision with the text to type, and the blocker with its task', async () => {
+      assert.ok(real.approvals.length > 0 && real.blockers.length > 0);
+      const att = flat(api.nodes('devpilot.attention'));
+      for (const a of real.approvals) { const n = att.find((x) => x.id === `approval/${a.id}`); assert.ok(n, `${a.id} is shown`); assert.equal(n.description, `type: approve ${a.id}`); assert.equal(n.command.id, 'devpilot.copyApproval'); }
+      for (const b of real.blockers) { const n = att.find((x) => x.id === `blocker/${b.id}`); assert.ok(n, `${b.id} is shown`); assert.ok(n.label.includes(b.title.slice(0, 30))); if (b.item) assert.ok(n.label.includes(`(${b.item})`)); }
+      assert.ok(real.approvals.some((a) => /Which database/.test(a.title)), 'the decision is among the approvals');
+    });
+    await check('stage findings: the open blocking finding of the planning stages is counted', async () => {
+      assert.equal(real.stageFindings.open, 1);
+      const n = flat(api.nodes('devpilot.overview')).find((x) => x.id === 'stage-findings');
+      assert.ok(n, 'a stage findings line'); assert.equal(n.label, `Stage findings: ${real.stageFindings.open} open, ${real.stageFindings.blocking} blocking`);
+    });
+    await check('branch and delivery: the checked-out branch, its target and the open pull request', async () => {
+      const ov = flat(api.nodes('devpilot.overview'));
+      assert.equal(ov.find((n) => n.id === 'branch').label, `Branch: ${real.branch.active}`); assert.equal(real.branch.active, 'feature');
+      assert.equal(ov.find((n) => n.id === 'target').label, `Pull request target: ${[...new Set(real.branch.targets.map((t) => t.target))].join(', ')}`); assert.deepEqual(real.branch.targets.map((t) => t.target), ['main']);
+      assert.ok(real.delivery.prs.some((p) => p.state === 'open'), 'a pull request is open');
+      for (const p of real.delivery.prs) { const n = flat(api.nodes('devpilot.delivery')).find((x) => x.id === `pr/${p.key}`); assert.ok(n, `${p.key} is shown`); assert.ok(n.description.startsWith(String(p.state).toLowerCase().replaceAll('_', ' ')), n.description); }
+      assert.ok(!ids('devpilot.delivery').includes('delivery/off'));
     });
   },
 

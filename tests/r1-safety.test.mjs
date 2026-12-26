@@ -11,7 +11,9 @@ import { rebaseOntoHead } from '../src/lib/commit.mjs';
 import { withLock } from '../src/lib/store.mjs';
 
 const ROOT = path.resolve('.');
-const hook = (event, input) => { const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), event], { input: JSON.stringify(input), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: input.cwd, DEVPILOT_MANAGED_DIR: input.cwd } }); assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
+// A hook run is bounded, so a hook that does not finish fails its test with the command and its output instead of holding the
+// whole test run until CI stops it (once, on one macOS runner, this file printed nothing for 42 minutes).
+const hook = (event, input) => { const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), event], { input: JSON.stringify(input), encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: input.cwd, DEVPILOT_MANAGED_DIR: input.cwd } }); assert.ok(!r.error, `the hook (${event}) did not finish in 60 s for: ${String(input?.tool_input?.command ?? input?.prompt ?? '').slice(0, 200)}\n${r.error?.code ?? ''} ${r.stderr ?? ''}`); assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
 const decision = (out) => out?.hookSpecificOutput?.permissionDecision ?? 'allowed';
 
 const CHANGES = ['git branch feature', 'git branch -c main copy', 'git branch -m main other', 'git branch -D main', 'git switch -c feature', 'git switch main', 'git checkout -b feature', 'git checkout main', 'git worktree add ../copy', 'git -C . worktree add ../copy', 'git update-ref refs/heads/feature HEAD', 'git update-ref --no-deref HEAD HEAD~1', 'git symbolic-ref HEAD refs/heads/feature', 'cd src && git branch feature'];
