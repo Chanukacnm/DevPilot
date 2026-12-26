@@ -277,9 +277,11 @@ test('W4-10: combined curl options, shortened PowerShell parameters, an address 
   const { root, ctx } = makeProject(t); start(ctx, [task('T1')]);
   byUser(ctx, 'pull-requests');
   const P = 'https://api.github.com/repos/o/r/pulls';
-  for (const c of [`curl -sX PUT ${P}/3/merge`, `curl -sXPUT ${P}/3/merge`, `curl -sSLX PUT ${P}/3/merge`, `curl -sd @b ${P}`, `irm -Method:Post ${P}`, `irm ${P} -Me Put`, `U=${P}; curl -X POST $U`, `az rest --method post --uri https://dev.azure.com/o/p/_apis/git/repositories/r/pullrequests --body @b`])
+  for (const c of [`curl -sX PUT ${P}/3/merge`, `curl -sXPUT ${P}/3/merge`, `curl -sSLX PUT ${P}/3/merge`, `curl -sd @b ${P}`, `irm -Method:Post ${P}`, `irm ${P} -Me Put`, `U=${P}; curl -X POST $U`, `az rest --method post --uri https://dev.azure.com/o/p/_apis/git/repositories/r/pullrequests --body @b`,
+    // Each address on its own (W4-15): a variable in any of them counts, also next to a plain one.
+    'curl -X POST $U https://example.com', 'curl -X POST $U -e https://example.com -d @b', 'curl -X POST "https://api.github.com$P" -d @b', 'curl -X POST https://api.github.com/repos/o/r/$KIND -d @b', 'irm -Uri $U -Method Post'])
     assert.equal(hookAs(root, c), 'deny', c);
-  for (const c of [`curl -f ${P}`, `curl -fsSL ${P}`, `irm ${P}`, `U=${P}; curl $U`, 'az rest --uri https://dev.azure.com/o/p/_apis/git/repositories/r/pullrequests', 'curl -H "Authorization: Bearer $TOKEN" -d @b.json https://example.com/api/items']) assert.equal(hookAs(root, c), 'allowed', c);
+  for (const c of [`curl -f ${P}`, `curl -fsSL ${P}`, `irm ${P}`, `U=${P}; curl $U`, 'az rest --uri https://dev.azure.com/o/p/_apis/git/repositories/r/pullrequests', 'curl -H "Authorization: Bearer $TOKEN" -d @b.json https://example.com/api/items', 'curl -d "$BODY" https://example.com/api/items', 'curl -o "$OUT" https://example.com/x']) assert.equal(hookAs(root, c), 'allowed', c);
 });
 
 // ---- Third re-review W2-T4 (W4-11, W4-12) ----------------------------------------------------------------------------
@@ -305,4 +307,47 @@ test('W4-12: a second deactivate keeps the session that stepped back, a terminal
   for (const s of ['session-new', 'terminal']) assert.match(prompt(root, `approve ${q.id}`, s), /not recorded/);
   assert.equal(ctx.store.read().meta.activation.restrictions.length, 1);
   prompt(root, `approve ${q.id}`, ctx.session); assert.deepEqual(ctx.store.read().meta.activation.restrictions, []);
+});
+
+// ---- Review of the W4-15 follow-up (W4-16, W4-17) ---------------------------------------------------------------------
+test('W4-16, W4-17: each web request program is read with its own options; values of known options are no addresses, unknown ones still are', (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]);
+  byUser(ctx, 'pull-requests');
+  const P = 'https://api.github.com/repos/o/r/pulls';
+  const deny = [
+    // HTTPie's --form, --json, -f and -j take no value (W4-16), also shortened.
+    'http --form $U title=x', 'http --json $U title=x', 'http -f $U title=x', 'http -j $U title=x', 'http --for $U title=x', `http POST ${P} title=x`, `http ${P} title=x`,
+    'curl --json @b $U', 'wget -b $U --post-data=x', 'wget --post-data=x -i urls.txt', 'wget -e method=POST $U',
+    // A substitution in backticks, and an option unknown to the hook, leave the address unreadable.
+    'curl -X POST `cat url`', 'curl --not-an-option "$U" -d @b https://example.com/api',
+    // A shortened name is read with and without the next word as its value (W4-18), so its value may be the address.
+    'curl --cac "$CA" -d @b https://example.com/api',
+  ];
+  const wrong = [];
+  for (const c of deny) if (hookAs(root, c) !== 'deny') wrong.push(`allowed: ${c}`);
+  // In PowerShell: an expression as the address, and Windows PowerShell's curl, which is Invoke-WebRequest.
+  for (const c of ['irm -Method Post ($b + "/pulls")', 'curl -Method Post -Uri $u', 'wget -Me Put $u -Body x']) if (hookAs(root, c, { tool: 'PowerShell' }) !== 'deny') wrong.push(`allowed in PowerShell: ${c}`);
+  const allowed = [
+    'curl --cacert "$CA" -d @b https://example.com/api', 'curl --proxy "$PX" -d @b https://example.com/api', 'curl --connect-timeout "$T" -d @b https://example.com/api',
+    'wget --post-data=x -O "$OUT" https://example.com/api', 'curl -b cookies.txt $U',
+    'http -a "$A" POST https://example.com/api title=x', 'http POST https://example.com/api "Authorization:Bearer $T" title=x', 'http $U', 'http GET $U X-Token:$T',
+  ];
+  for (const c of allowed) if (hookAs(root, c) !== 'allowed') wrong.push(`refused: ${c}`);
+  for (const c of ['irm -Method Post -He $h https://example.com/api', 'irm -Method Post -WebSession $s https://example.com/api', 'irm -Method Post -Proxy $p https://example.com/api', `irm ${P}`]) if (hookAs(root, c, { tool: 'PowerShell' }) !== 'allowed') wrong.push(`refused in PowerShell: ${c}`);
+  assert.deepEqual(wrong, []);
+});
+
+// ---- Review of the W4-16/W4-17 correction (W4-18 to W4-20), through the hook ----------------------------------------
+test('W4-18 to W4-20: flags before the method, several requests, xargs, splatting and PowerShell expressions, read through the hook', (t) => {
+  const { root, ctx } = makeProject(t); start(ctx, [task('T1')]);
+  byUser(ctx, 'pull-requests');
+  const U = 'https://api.github.com/repos/o/r/pulls'; const wrong = [];
+  const check = (want, list, tool = 'Bash') => { for (const c of list) if (hookAs(root, c, { tool }) !== want) wrong.push(`${want === 'deny' ? 'allowed' : 'refused'} (${tool}): ${c}`); };
+  check('deny', [`curl --netrc -X PUT ${U}/3/merge`, `curl --ssl -X PUT ${U}/3/merge`, `curl --parallel -X PUT ${U}/3/merge`, `curl --head -X PUT ${U}/3/merge`, `curl --ftp-ssl-ccc -X PUT ${U}/3/merge`, 'curl -X POST --netrc $U', 'curl -d @b --ssl $U', `curl --compressed -X PUT ${U}/3/merge`, `curl -n -X PUT ${U}/3/merge`,
+    `curl -X POST ${U} -d @b --next -X GET https://example.com`, `curl -X PUT ${U}/3/merge -: -X GET https://example.com`, `curl https://example.com --next -X PUT ${U}/3/merge`,
+    `echo ${U}/3/merge | xargs curl -X PUT`, 'echo $U | xargs curl -X POST', 'powershell -Command "curl -Method Post -Uri $u"']);
+  check('deny', ['irm @p', 'irm -Method Post @p', 'irm -Method Post -Uri ("$b" + "/pulls") -Body $x', 'irm -Method Post ($b + "/pulls")', 'curl.exe --netrc -X PUT $u', `irm -Method: Post ${U}`], 'PowerShell');
+  check('allowed', ['curl -d "$(cat b.json)" https://example.com/api', '(curl -d x https://example.com/api)', 'curl -X POST https://example.com/api -d x | jq ".[]"', 'for i in 1 2; do curl -d x https://example.com/api; done', 'curl -d "$B" https://example.com/api > "$OUT"', 'curl --netrc $U', 'if curl -sf https://example.com/h; then curl -X POST https://example.com/api; fi']);
+  check('allowed', ['irm -Method Post https://example.com/api -Body @{title="x"}', 'irm -Method Post https://example.com/api -Headers @{Authorization="Bearer $t"} -Body $b', 'irm -Method Post https://example.com/api -Body ($b | ConvertTo-Json)', '$r = irm -Method Post https://example.com/api -Body $b; $r.id', 'curl.exe -X POST -H "A: $t" https://example.com/api', 'curl.exe -d "$b" https://example.com/api', '(irm -Method Post https://example.com/api -Body $b).id'], 'PowerShell');
+  assert.deepEqual(wrong, []);
 });

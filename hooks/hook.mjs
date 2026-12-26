@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { clip, matchesAny, nowIso, redact, toPosix } from '../src/lib/util.mjs';
 import { continueSession, createContext, findRoot, foreignState, isCoordinator, leaseHeld, releaseCoordinator } from '../src/lib/context.mjs';
 import { fullPath, reachesState, startsSession } from '../src/lib/guard.mjs';
+import { PR_PATH, WEB_PROGRAMS, webRequestChange } from '../src/lib/webrequest.mjs';
 import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
 import { activate, deliveryRestriction, releaseRestriction, restricted, restrictionText, userDeliveryRestriction } from '../src/lib/activation.mjs';
 import { TYPED_ONLY, looksLikeAnswer, parseAnswer, resolveApproval, typed, typedOnly, unclear } from '../src/lib/approvals.mjs';
@@ -322,43 +323,9 @@ const local = (k) => (prKinds ? null : k);
 const remote = () => (prKinds ? (pushStops ? 'push' : null) : 'branch');
 const pushed = () => (prKinds && !pushStops ? null : 'push');
 const PR_WRITES = { gh: ['create', 'new', 'merge', 'ready', 'reopen', 'edit'], glab: ['create', 'new', 'merge', 'accept', 'update', 'for', 'reopen'] };
-// Pull request paths of the hosting services' web interfaces (GitHub, GitLab, Azure DevOps).
-const PR_PATH = /\/pulls(?:$|[/?])|\/merge_requests(?:$|[/?])|\/pullrequests(?:$|[/?])/i;
-const HTTP = new Set(['curl', 'wget', 'http', 'https', 'invoke-restmethod', 'irm', 'invoke-webrequest', 'iwr']);
-/**
- * While delivery is restricted (prKinds): az repos pr create or update, az devops invoke on pull requests, and a web
- * request (curl, wget, HTTPie, Invoke-RestMethod, Invoke-WebRequest, az rest) to a pull request path that is not a plain read. A request whose method or body cannot be read counts as a write.
- */
-function otherPr(p, rest) {
-  const low = rest.map((x) => String(x).toLowerCase());
-  if (p === 'az' && low[0] !== 'rest') { const k = low.indexOf('pr'); if (low[k - 1] === 'repos' && ['create', 'update', 'reactivate'].includes(low[k + 1])) return 'pr'; return low.includes('invoke') && low.some((x) => /pullrequest/.test(x)) && !low.some((x, j) => x === '--http-method' && low[j + 1] === 'get') ? 'pr' : null; }
-  // The address may be in a variable (U=.../pulls; curl -X POST $U): a write to an address that cannot be read counts.
-  // Values of options that are not the address (a header, an output file, a user) do not count, nor any variable when a plain address is given.
-  const notAddress = (o) => /^-[HouAebcw]$/.test(o) || /^(?:--(?:header|output|user|user-agent|referer|cookie|cookie-jar|write-out)|-(?:headers?|outfile|credential|useragent|contenttype))$/i.test(o);
-  const hidden = !rest.some((x) => /^https?:\/\//i.test(x)) && rest.some((x, j) => !/^-/.test(x) && /\$|%\w+%/.test(x) && !notAddress(String(rest[j - 1] ?? '')));
-  if (!rest.some((x) => PR_PATH.test(x)) && !hidden) return null;
-  let method = null; let body = false;
-  for (let k = 0; k < rest.length; k++) {
-    const x = String(rest[k]); const lx = x.toLowerCase(); const value = () => rest[++k] ?? '';
-    if (p === 'curl' && /^-[A-Za-z]/.test(x) && !x.startsWith('--')) { // combined short options, case kept: -sX PUT, -sXPUT, -sd @b; -f is --fail
-      for (let c = 1; c < x.length; c++) {
-        const ch = x[c]; if (ch === 'X') { method = x.slice(c + 1) || value(); break; }
-        if ('dFT'.includes(ch)) { body = true; if (c === x.length - 1) k++; break; }
-        if ('HouAebcKmwxErUYyzCDPQ'.includes(ch)) { if (c === x.length - 1) k++; break; } // their value follows
-      }
-      continue;
-    }
-    if (/^--(?:request|method)$/.test(lx) || (p === 'az' && lx === '-m')) method = value();
-    else if (/^--(?:request|method)=/.test(lx)) method = x.replace(/^[^=]*=/, '');
-    else if (/^--(?:data[\w-]*|json|form[\w-]*|upload-file|post-data|post-file|body-data|body-file|body)(?:=|$)/.test(lx)) body = true;
-    // PowerShell: parameters are case-insensitive, may be shortened while unambiguous, and take a value after a colon.
-    else if (/^-me(?:t(?:h(?:od?)?)?)?(?::|$)/i.test(x)) method = x.includes(':') ? x.replace(/^[^:]*:/, '') : value();
-    else if (/^-(?:b(?:o(?:dy?)?)?|inf(?:i(?:le?)?)?)(?::|$)/i.test(x)) body = true;
-    else if ((p === 'http' || p === 'https') && k === 0 && /^(?:post|put|patch|delete)$/i.test(x)) method = x;
-    else if ((p === 'http' || p === 'https') && /^[\w-]+:?=/.test(x)) body = true;
-  }
-  return (method ? !/^(?:get|head)$/i.test(method) : body) || /[$`]/.test(method ?? '') ? 'pr' : null;
-}
+// Whether the command being read is read as PowerShell, and whether the lexer was unsure of its words (a PowerShell
+// expression in parentheses, for one): web requests are read with both in mind (webRequestChange).
+let psReading = false; let unsureReading = false;
 function forgeChange(p, rest) {
   const [a = '', b = ''] = positional(rest, GH_VALUE).map((x) => x.toLowerCase()); const has = (re) => rest.some((x) => re.test(x));
   if (/[$`]|^@/.test(a) || (a !== 'api' && /[$`]|^@/.test(b))) return 'unclear'; // gh api's target is checked below
@@ -426,7 +393,7 @@ function segmentChange(ws, depth, evals, agent, anyEval = evals) {
     }
     if (p === 'git' || alone) { const r = p === 'git' ? gitInvocation(ws, i + 1, added, depth, evals, agent) : gitInvocation([p.slice(4), ...ws.slice(i + 1, i + 300)], 0, added, depth, evals, agent); if (r.kind) return r.kind; if (i === h && !evals && TEXT_GIT.has(r.sub)) text = true; }
     else if (p === 'gh' || p === 'glab') { const v = forgeChange(p, ws.slice(i + 1, i + 65)); if (v) return v; }
-    else if (prKinds && (p === 'az' || HTTP.has(p))) { const v = otherPr(p, ws.slice(i + 1, i + 65)); if (v) return v; }
+    else if (prKinds && (p === 'az' || WEB_PROGRAMS.has(p))) { const v = webRequestChange(p, ws.slice(i + 1, i + 65), { powershell: psReading, unsure: unsureReading, fed: added }); if (v) return v; }
     else if (p === 'xargs' || p === 'parallel') added = true;
     if (text) return null;
     if (depth < 4 && !(ws.data?.has(i) && !anyEval) && /[\s;|&()`<>{}]/.test(ws[i]) && /g/i.test(ws[i])) { const v = branchChange(ws[i], depth + 1, evals, agent); if (v) return v; }
@@ -466,7 +433,8 @@ function scriptChange(r, depth, evals, agent) {
   if (r.deep) return 'branch';
   const ev = shells(r, evals); const any = evals || [...ev.values()].some(Boolean);
   const env = envConfig(r.segs, depth, any, agent); if (env) return env;
-  for (const seg of r.segs) { const v = segmentChange(seg, depth, ev.get(seg), agent, any); if (v) return v; } // here-string text is data unless the command runs a shell
+  const wasUnsure = unsureReading; unsureReading = wasUnsure || !!r.unsure;
+  try { for (const seg of r.segs) { const v = segmentChange(seg, depth, ev.get(seg), agent, any); if (v) return v; } } finally { unsureReading = wasUnsure; } // here-string text is data unless the command runs a shell
   // echo {sw,}itch | xargs git, or through a file (> f; xargs git < f): the expanded words may become git's subcommand or arguments
   if (r.segs.some((seg) => seg.brace)) for (const seg of r.segs) if (xargsBrace(seg) || xargsPlaceholder(seg)) return 'brace';
   for (const x of r.subs) { const v = scriptChange(x, depth, any, agent); if (v) return v; }
@@ -496,7 +464,9 @@ function branchChange(command, depth = 0, evals = false, agent = false, tool = n
   if (depth === 0) reading = 0;
   for (const literal of readings(s, tool)) {
     if ((reading += s.length) > 2_000_000) return 'branch';
-    const v = scriptChange(lex(literal ? literalText(s) : s, literal), depth, evals, agent); if (v) return v;
+    const was = psReading; psReading = literal;
+    let v; try { v = scriptChange(lex(literal ? literalText(s) : s, literal), depth, evals, agent); } finally { psReading = was; }
+    if (v) return v;
   }
   return null;
 }
