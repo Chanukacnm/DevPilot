@@ -19,7 +19,7 @@ import { Git } from '../src/lib/git.mjs';
 import { ancestors, leaves } from '../src/lib/plan.mjs';
 import { phases } from '../src/lib/lifecycle.mjs';
 import { checkAmend, finishMerge, retryRoute } from '../src/lib/delivery.mjs';
-import { askBranchApproval, branchText, branchView, guardOf, requestIsolation } from '../src/lib/branch-policy.mjs';
+import { askBranchApproval, branchText, branchView, guardOf, requestIsolation, requestAdoption } from '../src/lib/branch-policy.mjs';
 import { reaskApproval, requestApproval, withdrawApproval } from '../src/lib/approvals.mjs';
 import { exportCapability, rollback, runScript, unpublish } from '../src/lib/capabilities.mjs';
 import { coverage, importSource } from '../src/lib/registry.mjs';
@@ -185,7 +185,16 @@ const commands = {
   // The checked-out branch, the pull request targets and the branch policy. DevPilot never creates or switches a branch;
   // these only ask for the user's typed approval of committing or pushing on a protected branch, or of task worktrees.
   branch() {
-    const ctx = project(); const sub = words[0] ?? 'status'; need(['status', 'allow-protected', 'allow-worktrees'].includes(sub), '"status", "allow-protected [commit|push]" or "allow-worktrees"');
+    const ctx = project(); const sub = words[0] ?? 'status'; need(['status', 'allow-protected', 'allow-worktrees', 'adopt'].includes(sub), '"status", "adopt", "allow-protected [commit|push]" or "allow-worktrees"');
+    if (sub === 'adopt') return (async () => {
+      // Pull requests already open on the service from this branch are named in the request (BA-5). They are looked up
+      // before the state is locked, and a failed lookup is named instead of stopping the request.
+      let service = null; const branch = ctx.git.branch(); const targets = [...new Set(ctx.config.delivery.routes.map((r) => r.target))];
+      if (branch && targets.length && ctx.config.delivery.authorized && ctx.config.delivery.provider !== 'none') {
+        try { const { createProvider } = await import('../src/providers/index.mjs'); const p = await createProvider(ctx.config.delivery, { git: ctx.git, root: ctx.root }); service = { prs: (await Promise.all(targets.map(async (target) => (await p.findPullRequests({ source: branch, target, state: 'open' })).map((x) => ({ id: x.id ?? x.number, target }))))).flat() }; } catch (e) { service = { error: String(e?.message ?? e).slice(0, 200) }; }
+      }
+      const a = ctx.store.transact((d, emit) => requestAdoption(ctx, d, emit, { service })); return show({ approval: a.id, status: a.status, items: a.items }, a.status === 'approved' ? `Adopted already (${a.id}).` : `${a.title}\n${a.details.map((x) => `- ${x}`).join('\n')}\nWaiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer counts`);
+    })();
     if (sub === 'status') { const v = branchView(ctx); return show(v, [...branchText(v), `Protected: ${v.protected.join(', ')}`, `Tasks run: ${v.worktrees.allowed ? `in separate working copies (${v.worktrees.approval ?? 'capability repository'})` : 'in the project folder; tasks whose files overlap run one after the other'}${v.worktrees.existing.length ? `. Still in a working copy of their own: ${v.worktrees.existing.join(', ')}` : ''}`].join('\n')); }
     if (sub === 'allow-worktrees') { const a = ctx.store.transact((d, emit) => requestIsolation(ctx, d, emit)); return print(a.status === 'approved' ? `Task worktrees are allowed already (${a.id}).` : `Waiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer counts`); }
     const action = words[1] ?? 'commit'; need(['commit', 'push'].includes(action), '"commit" or "push"'); const branch = ctx.git.branch();
@@ -411,7 +420,7 @@ Control     pause, stop, resume [--takeover], activate [disable <plugin>], deact
 Questions   approvals, decisions, decision add, gate request|remove <ID>, blockers, blocker add|analyse|resolve
 Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
 Delivery    delivery [check | retry | amend | accept]
-Branch      branch [status], branch allow-protected [commit|push], branch allow-worktrees (each asks for your typed approval; DevPilot never creates or switches branches)
+Branch      branch [status], branch adopt (continue on the checked-out branch), branch allow-protected [commit|push], branch allow-worktrees (each asks for your typed approval; DevPilot never creates or switches branches)
 Own tools   capabilities, capability run|rollback|off|export
 Monitoring  dashboard [stop], team [sync | handoff <task> <developer>]
 Knowledge   knowledge [refresh], graph [trace <requirement>], impact <ID or file>... (experimental; an unmapped file widens the answer)

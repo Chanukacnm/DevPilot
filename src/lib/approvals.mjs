@@ -14,7 +14,7 @@ const ID = 'A-\\d{1,6}';
  * What only the user's own typed "approve A-n" answers, never a choice in a dialog. An agent puts a dialog together, so it
  * cannot show which plan, design, deployment, weaker policy or accepted risk is meant. The hook and the policy use this too.
  */
-export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance', migration: 'a destructive migration, a change to migration history or a migration run outside development', 'breaking-api-change': 'a breaking API change', extension: 'an extension', 'accept-stage-findings': 'an acceptance of planning-stage review findings', isolation: 'task worktrees for parallel agents', 'protected-branch': 'a commit or push on a protected branch', 'gate-removal': 'the removal of a gate', 'release-restriction': 'the release of a restriction you set' });
+export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance', migration: 'a destructive migration, a change to migration history or a migration run outside development', 'breaking-api-change': 'a breaking API change', extension: 'an extension', 'accept-stage-findings': 'an acceptance of planning-stage review findings', isolation: 'task worktrees for parallel agents', 'protected-branch': 'a commit or push on a protected branch', 'gate-removal': 'the removal of a gate', 'release-restriction': 'the release of a restriction you set', 'branch-adoption': 'the adoption of the checked-out branch' });
 export const typedOnly = (kind) => Object.hasOwn(TYPED_ONLY, kind);
 
 /**

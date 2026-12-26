@@ -60,6 +60,8 @@ export function decisionsOf(a, d = null, { paths = [] } = {}) {
     // Task worktrees change how work runs; a commit or push on a protected branch (branch-policy.mjs).
     case 'isolation': return ['policy-change'];
     case 'protected-branch': return a.items?.action === 'push' ? ['release'] : ['commit'];
+    // Work continues on another branch, where the next commits are made (T9).
+    case 'branch-adoption': return ['commit'];
     // A destructive migration, a change to migration history or a run outside development (migrations.mjs).
     case 'migration': return ['migration'];
     // A breaking change of an API contract is an architecture decision (api-changes.mjs).

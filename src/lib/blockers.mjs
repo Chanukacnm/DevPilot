@@ -112,12 +112,12 @@ export const blockerView = (ctx, b, d = ctx.state) => {
  * risk (high, medium or low). affected and alternatives are worked out here and again whenever the blocker is shown.
  * options keeps the plain option texts that the terminal and the dashboard show; choices holds them with pros and cons.
  */
-export function addBlocker(ctx, d, emit, { item = null, kind = 'technical', class: cls = '', title, evidence = '', rootCause = '', source = 'engine', options = [], recommended = '', findings = [], decision = null, codes = [], risks = [], risk = '', owner = '' }) {
+export function addBlocker(ctx, d, emit, { item = null, kind = 'technical', class: cls = '', title, evidence = '', rootCause = '', source = 'engine', options = [], recommended = '', findings = [], decision = null, codes = [], risks = [], risk = '', owner = '', code = '' }) {
   title = clip(title, 500); const same = openBlockers(d).find((b) => b.item === item && b.title === title);
   if (same) return same;
   const n = (d.meta.blockerSeq ?? 0) + 1; d.meta.blockerSeq = n;
   const at = nowIso(ctx.now()); const choices = optionChoices(options);
-  const b = { id: `B-${n}`, item, kind, title, evidence: clip(evidence, 2000), source, options: choices.map((o) => o.option), choices, recommended, findings, decision, codes, affects: item && d.items[item] ? dependantsOf(d.items, item) : [], status: 'open', at, history: [{ at, event: 'opened' }] };
+  const b = { id: `B-${n}`, item, kind, title, evidence: clip(evidence, 2000), source, options: choices.map((o) => o.option), choices, recommended, findings, decision, codes, affects: item && d.items[item] ? dependantsOf(d.items, item) : [], status: 'open', at, history: [{ at, event: 'opened' }], ...(code ? { code } : {}) };
   b.class = blockerClass({ ...b, class: cls }); b.rootCause = clip(rootCause || (cls && CAUSE[b.class]) || title, 1000);
   Object.assign(b, blockerImpact(ctx, d, b));
   Object.assign(b, { risks: risks.map((r) => clip(r, 500)), owner: ownerOf(owner) }); b.risks = blockerRisks(b); b.owner = suggestedOwner(b); b.risk = blockerRiskLevel({ ...b, risk }, b.affected);

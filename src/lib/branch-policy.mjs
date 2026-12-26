@@ -5,8 +5,10 @@
 // restarts, resuming and planning again. See docs/branches-and-workers.md.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fail, matchesAny, nowIso, readJson, uniq } from './util.mjs';
+import { clip, fail, matchesAny, nowIso, readJson, uniq } from './util.mjs';
 import { requestApproval } from './approvals.mjs';
+import { addBlocker, openBlockers, resolveBlocker } from './blockers.mjs';
+import { ownInterrupted, rangeCommits, registerForeign } from './commit.mjs';
 import { configFile, saveConfig } from './config.mjs';
 
 /** Always protected, whatever the configuration says. branch.protected adds names or patterns. */
@@ -136,6 +138,7 @@ export function branchView(ctx, d = ctx.state) {
     protected: protectedBranches(ctx.config), guard, commits: state('commit'), pushes: state('push'),
     worktrees: { strategy: taskStrategy(ctx, d), allowed: worktreesAllowed(ctx, d), approval: iso?.status === 'approved' ? iso.id : null, requested: iso?.status === 'pending' ? iso.id : null, existing: existingCopies(ctx, d) },
     notice: d.meta.branchPolicy?.worktreeNotice ?? null,
+    continued: d.meta.branch?.continued ?? null, adopted: d.meta.branch?.adoptions?.at(-1) ?? null, diverged: active && d.meta.branch?.name && active !== d.meta.branch.name ? { working: d.meta.branch.name, active, way: branchWay(ctx, d, active) } : null,
   };
 }
 
@@ -145,5 +148,164 @@ export function branchText(v) {
   return [
     `Branch: ${v.active ?? 'none (detached HEAD)'}${v.guard ? ` (${v.guard === 'target' ? 'a pull request target' : 'protected'}; commits: ${v.commits}${targets.length ? `; pushes: ${v.guard === 'target' ? 'never' : v.pushes}` : ''})` : ''}`,
     `Pull request target: ${targets.length ? targets.join(', ') : 'none (delivery has no route)'}`,
+    ...(v.diverged ? [`Work belongs to "${v.diverged.working}", not to "${v.diverged.active}": verified work waits. ${v.diverged.way ?? `To continue on "${v.diverged.active}": devpilot branch adopt`}`] : []),
+    ...(v.adopted && v.adopted.to === v.working ? [`Adopted from "${v.adopted.from}" in ${v.adopted.approval}`] : v.continued && v.continued.to === v.working ? [`Continued from "${v.continued.from}", which this branch holds`] : []),
   ];
+}
+
+// ---- adopting the checked-out branch (T9) ----------------------------------------------------------------------------
+
+/** Git is in the middle of a merge, rebase, cherry-pick or revert: no branch is adopted then. */
+const midOperation = (ctx) => (ctx.git.try(['rev-parse', ...['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'].flatMap((n) => ['--git-path', n])]) ?? '').split('\n').some((p) => p && fs.existsSync(path.resolve(ctx.root, p)));
+/** Commits DevPilot made that are not merged yet: each must be in the adopted branch. */
+const ownUnmerged = (d) => Object.values(d.commits ?? {}).filter((c) => c.item && c.status === 'verified' && d.items[c.item]?.delivery !== 'merged');
+/** Those of them that HEAD does not hold: one rev-list for all, and one check each only when one of them is gone (BA-9). */
+function notIn(ctx, list, head) {
+  if (!list.length) return [];
+  const r = ctx.git.run(['rev-list', '--stdin'], { input: `${list.map((c) => c.sha).join('\n')}\n^${head}\n`, ok: true });
+  if (r.code !== 0) return list.filter((c) => !ctx.git.isAncestor(c.sha, head));
+  const out = new Set(r.out.split('\n')); return list.filter((c) => out.has(c.sha));
+}
+
+/**
+ * Why the checked-out branch cannot be adopted now, or null. `want` is the binding of the request: the same saved state,
+ * the branch it named and its HEAD. Checked when asked and again when the answer is applied.
+ */
+export function adoptionProblem(ctx, d, want = null) {
+  const branch = ctx.git.branch(); const head = ctx.git.head(); const from = d.meta.branch?.name;
+  if (!d.meta.copy) return { code: 'COPY', text: 'The saved state has no ID of this copy of the project' };
+  if (!branch) return { code: 'DETACHED', text: 'No branch is checked out (detached HEAD)' };
+  if (midOperation(ctx)) return { code: 'IN_PROGRESS', text: 'A merge, rebase, cherry-pick or revert is in progress. Finish or abort it first' };
+  if (want && (want.repo !== d.meta.copy || want.from !== from)) return { code: 'SUPERSEDED', text: 'The saved state changed since the request' };
+  if (want && (want.branch !== branch || want.head !== head)) return { code: 'SUPERSEDED', text: `The checked-out branch or its HEAD changed since the request ("${want.branch}" at ${String(want.head).slice(0, 10)}, now "${branch}" at ${String(head).slice(0, 10)})` };
+  if (branch === from) return { code: 'SAME', text: `Work already belongs to "${branch}"` };
+  if (guardOf(ctx.config, branch) === 'target') return { code: 'TARGET', text: `"${branch}" is the target of pull requests. Check out your own branch to continue` };
+  if (Object.values(d.prs ?? {}).some((p) => p.state === 'creating')) return { code: 'PR_CREATING', text: 'A pull request is being created. Adopt after it is created' };
+  const range = adoptionRange(ctx, d);
+  if (range.lost && !range.ends.length) return { code: 'UNKNOWN', text: `DevPilot cannot tell which commits on "${branch}" it did not make: the last commit it saw (${range.lost.slice(0, 10)}) is no longer in the repository, and neither the starting point nor a pull request target can be found` };
+  const missing = notIn(ctx, ownUnmerged(d), head);
+  if (missing.length) return { code: 'HISTORY', text: `"${branch}" does not hold ${missing.length} commit(s) DevPilot made and has not delivered (${missing.slice(0, 3).map((c) => c.sha.slice(0, 10)).join(', ')}). Its history is incompatible` };
+  return null;
+}
+
+/**
+ * Where the commits that DevPilot did not make start: after the last commit it saw, its starting point and the pull request
+ * targets, whichever of them still resolve. Commits already in a target need no decision. When the last commit it saw is
+ * gone (cleaned up after a rewrite), the others still give a range (BA-2).
+ */
+function adoptionRange(ctx, d) {
+  const b = d.meta.branch ?? {}; const remote = ctx.config.delivery?.remote || 'origin';
+  const seen = b.lastSeen ? ctx.git.resolve(b.lastSeen) : null;
+  // "Already in the target" means the target on the remote: a commit only on the local target is still counted (BA-8).
+  const targets = targetsOf(ctx.config).map((t) => ctx.git.resolve(`refs/remotes/${remote}/${t}`) ?? ctx.git.resolve(`refs/heads/${t}`));
+  const ends = uniq([seen, b.baseline ? ctx.git.resolve(b.baseline) : null, ...targets].filter(Boolean));
+  return { seen, lost: b.lastSeen && !seen ? b.lastSeen : null, ends };
+}
+/** The commits on the checked-out branch that DevPilot did not make, classified as findUnexpectedCommits does. One git log. */
+function foreignOnBranch(ctx, d, head) {
+  const range = adoptionRange(ctx, d);
+  if (!range.ends.length || (!d.meta.branch?.lastSeen && !range.seen)) return { ...range, rows: new Map(), theirs: [] };
+  const rows = rangeCommits(ctx, [head, ...range.ends.map((e) => `^${e}`)]);
+  return { ...range, rows, theirs: [...rows.values()].filter((c) => !d.commits?.[c.sha] && !ownInterrupted(ctx, d, c.sha, c.task)).map((c) => c.sha) };
+}
+
+/**
+ * What the user can do while another branch than the one work belongs to is checked out (BA-4): adopt it, or, where an
+ * adoption would be refused, check out their own branch or merge the work into this one. Used by the blocker, the commit
+ * refusal, doctor and status, so that none of them names a command that is then refused.
+ */
+export function branchWay(ctx, d, branch = ctx.git.branch()) {
+  const from = d.meta.branch?.name; let p;
+  try { p = adoptionProblem(ctx, d); } catch { p = null; }
+  if (p?.code === 'DETACHED') return `Check out "${from}", or a branch that holds its work, to continue`;
+  if (p?.code === 'TARGET') return `"${branch}" is the target of pull requests, so work does not continue there. Check out your own branch to continue`;
+  if (p?.code === 'HISTORY') return `"${branch}" does not hold the commits DevPilot made on "${from}" and has not delivered. Merge "${from}" into "${branch}" yourself, and work then continues`;
+  if (p && p.code !== 'SAME') return `${p.text}. Then, to continue on "${branch}", run "devpilot branch adopt": it asks for your typed approval`;
+  return `To continue on "${branch}", run "devpilot branch adopt": it asks for your typed approval`;
+}
+
+/**
+ * Ask the user to continue DevPilot's work on the checked-out branch: a typed-only request bound to the saved state, the
+ * branch work belongs to, the checked-out branch and its HEAD. Nothing changes until the answer is applied.
+ */
+export function requestAdoption(ctx, d, emit, { service = null } = {}) {
+  const problem = adoptionProblem(ctx, d); if (problem) fail(`ADOPT_${problem.code}`, `${problem.text}.`);
+  const branch = ctx.git.branch(); const head = ctx.git.head(); const from = d.meta.branch?.name; const b = d.meta.branch ?? {};
+  const { seen, lost, theirs } = foreignOnBranch(ctx, d, head);
+  const base = seen ? ctx.git.mergeBase(seen, head) : null;
+  const prs = Object.values(d.prs ?? {}).filter((p) => ['open', 'creating'].includes(p.state));
+  const history = lost ? [`The last commit DevPilot saw on "${from}" (${lost.slice(0, 10)}) is no longer in the repository. Commits on "${branch}" are counted from the starting point and the pull request targets instead`]
+    : seen && !base ? [`"${branch}" shares no history with "${from}"`] : [];
+  const hold = b.hold ? [`Delivery is on hold: ${b.hold.reason}. The adoption clears this hold`] : [];
+  const onService = service === null ? [] : service.error ? [`Pull requests on the service could not be checked: ${service.error}`]
+    : service.prs.length ? [`Pull requests already open on the service from "${branch}": ${service.prs.map((p) => `#${p.id} to "${p.target}"`).join(', ')}. DevPilot does not change them`] : [`No pull request is open on the service from "${branch}"`];
+  const protectedNote = guardOf(ctx.config, branch) === 'protected' ? [`"${branch}" is a protected branch: commits there still need their own typed approval (devpilot branch allow-protected)`] : [];
+  return requestApproval(ctx, d, emit, {
+    kind: 'branch-adoption', title: `Continue DevPilot's work on "${branch}" instead of "${from}"`, decision: 'adopt',
+    binding: `adopt:${d.meta.copy}:${from}:${branch}:${head}`, items: { repo: d.meta.copy, from, branch, head },
+    details: [
+      `Work started on "${from}". "${branch}" is checked out now, at ${head.slice(0, 10)}${base ? `; they meet at ${base.slice(0, 10)}` : ''}`,
+      ...history,
+      theirs.length ? `${theirs.length} commit(s) on "${branch}" were not made by DevPilot (${theirs.slice(0, 5).map((s) => s.slice(0, 10)).join(', ')}${theirs.length > 5 ? ', ...' : ''}). They are kept out of delivery until you decide about each` : `"${branch}" has no commits DevPilot did not make`,
+      prs.length ? `Pull requests of this project: ${prs.map((p) => `${p.key ?? p.id} (${p.state})`).join(', ')}` : 'No pull request of this project is open',
+      ...onService,
+      ...hold,
+      ...protectedNote,
+      'DevPilot creates and switches no branch. Verified work is checked again before it is committed on the adopted branch',
+      `Approve to continue on "${branch}". Reject to leave it as it is: commits wait while "${branch}" is checked out`,
+    ],
+  });
+}
+
+/**
+ * Apply an approved adoption once. Every check runs again first; when the branch or its HEAD moved, the request is
+ * superseded and has to be asked again. Then one transaction records the adoption, keeps the commits on the branch that
+ * DevPilot did not make out of delivery, and resolves only the branch blockers.
+ */
+export function applyAdoption(ctx, d, emit, a) {
+  if (a.kind !== 'branch-adoption' || a.status !== 'approved') return;
+  let problem; let found;
+  try { problem = adoptionProblem(ctx, d, a.items); if (!problem) found = foreignOnBranch(ctx, d, a.items.head); } catch (e) {
+    if (e?.code !== 'GIT_FAILED') throw e;
+    problem = { code: 'GIT', text: `Git could not read the branch (${String(e.message).slice(0, 200)})` };
+  }
+  if (problem) {
+    a.problem = problem.text; if (problem.code === 'SUPERSEDED') a.status = 'superseded';
+    emit('branch.adoption-refused', { key: `adoption-refused:${a.id}`, summary: `${a.id} was not applied: ${problem.text}.${problem.code === 'SUPERSEDED' ? ' Ask again: devpilot branch adopt' : ''}` });
+    return;
+  }
+  const b = d.meta.branch; const { from, branch, head } = a.items; const at = nowIso(ctx.now());
+  // Classified as findUnexpectedCommits does: DevPilot's own interrupted commit is not foreign.
+  if (found.theirs.length) registerForeign(ctx, d, emit, found.theirs, found.rows);
+  b.adoptions = [...(b.adoptions ?? []), { from, to: branch, head, lastSeen: b.lastSeen ?? null, approval: a.id, at }];
+  Object.assign(b, { name: branch, lastSeen: head, hold: null, diverged: null });
+  emit('branch.adopted', { key: `adopted:${a.id}`, summary: `Work continues on "${branch}" (was "${from}"), approved in ${a.id}. Verified work is checked again before its commit` });
+  for (const x of openBlockers(d)) if (BRANCH_CODES.has(x.code) || (!x.code && /^Work started on ".*", but the project is now on /.test(x.title))) resolveBlocker(ctx, d, emit, x.id, { resolution: `The branch was adopted in ${a.id}`, by: 'user' });
+}
+const BRANCH_CODES = new Set(['WRONG_BRANCH', 'BRANCH_DIVERGED']);
+
+/**
+ * The branch notices of each pass: a diverged branch gets one blocker that names the command, before more work is done;
+ * when work belongs to the checked-out branch again, the branch blockers close.
+ */
+export function noticeBranch(ctx, d, emit) {
+  const b = d.meta.branch; if (!b) return;
+  const branch = ctx.git.branch();
+  if (branch === b.name) {
+    for (const x of openBlockers(d)) if (BRANCH_CODES.has(x.code)) resolveBlocker(ctx, d, emit, x.id, { resolution: `"${branch}" is checked out again`, by: 'coordinator' });
+    if (b.diverged) b.diverged = null;
+    return;
+  }
+  // A refusal of a commit names the branch that was checked out then; on another branch it is out of date.
+  for (const x of openBlockers(d)) if (x.code === 'WRONG_BRANCH' && !x.title.includes(`now on "${branch}"`)) resolveBlocker(ctx, d, emit, x.id, { resolution: `"${branch ?? 'no branch'}" is checked out now`, by: 'coordinator' });
+  const v = b.diverged; if (!v || v.branch !== branch) return;
+  const mine = v.blocker ? d.blockers[v.blocker] : null;
+  // The user resolved the blocker for this branch at this HEAD: it is not opened again until the branch moves (BA-6).
+  if (mine && mine.status !== 'open' && mine.by !== 'coordinator' && v.dismissed?.blocker !== mine.id) v.dismissed = { blocker: mine.id, head: v.head };
+  const way = branchWay(ctx, d, branch);
+  const title = clip(`"${branch}" is checked out, but it does not hold the work DevPilot committed on "${b.name}". Verified work is not committed there. ${way}`, 500); /* as addBlocker keeps it */
+  for (const x of openBlockers(d)) if (x.code === 'BRANCH_DIVERGED' && x.title !== title) resolveBlocker(ctx, d, emit, x.id, { resolution: `Replaced: "${branch}" is checked out now`, by: 'coordinator' });
+  if (v.dismissed?.head === v.head) return;
+  const x = addBlocker(ctx, d, emit, { kind: 'technical', source: 'branch', code: 'BRANCH_DIVERGED', title, recommended: /devpilot branch adopt/.test(way) ? 'devpilot branch adopt' : '' });
+  if (v.blocker !== x.id) v.blocker = x.id;
 }

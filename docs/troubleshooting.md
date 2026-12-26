@@ -51,7 +51,7 @@ A stale agent, one whose session is gone, is found and its work started again wh
 
 | Symptom | Do this |
 |---|---|
-| "Work belongs to branch X" | Switch back to that branch. Commits wait until you do |
+| "Work belongs to branch X" | To continue on the branch that is checked out, run `devpilot branch adopt` and approve it by typing. DevPilot checks the branch again, then commits verified work there after checking it again. Commits wait until then. On a pull request target, check out your own branch instead; on a branch without the commits DevPilot made, merge the branch work belongs to into it. The blocker and `devpilot doctor` say which applies |
 | Two tasks changed the same lines | The later task is moved onto the first and corrected, then tested and reviewed again. You do not need to do anything |
 | A commit hook of the project refuses a commit | The task gets a blocker with the hook's message. Correct the cause; related tasks wait for it |
 | A push is refused by branch rules | Automatic pushes do not read the branch rules of the hosting service. After a few attempts it becomes a blocker. Use pull requests for protected branches, or set `commits.auto` to `false` |

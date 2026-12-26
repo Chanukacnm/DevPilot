@@ -25,7 +25,7 @@ import { progress, runnerAlive } from './report.mjs';
 import { desktopNotices } from './notify.mjs';
 import { autoRefreshKnowledge } from './knowledge.mjs';
 import { overlapIndex } from './graph.mjs';
-import { applyBranchAnswer } from './branch-policy.mjs';
+import { applyBranchAnswer, applyAdoption, noticeBranch } from './branch-policy.mjs';
 
 // The stages that study the project or plan: before one starts, the knowledge is brought up to date. Its packet gets the analysis.
 const PLANNING = new Set(PLANNING_STAGES);
@@ -48,6 +48,7 @@ function applyAnswers(ctx, d, emit) {
     if (a.kind === 'commit' && d.commits[a.decision]) d.commits[a.decision].status = a.status === 'approved' ? 'accepted' : 'excluded';
     if (a.kind === 'amend' && a.status === 'approved' && d.prs[a.item]) d.prs[a.item].amend = a.items;
     if (a.kind === 'isolation') applyBranchAnswer(ctx, d, emit, a); // task worktrees: written into the configuration
+    if (a.kind === 'branch-adoption') applyAdoption(ctx, d, emit, a); // T9: checked again, then work continues on the checked-out branch
     if (a.kind === 'accept-risk' && a.status === 'approved' && acceptRisk(ctx, d, emit, a)) {
       const item = d.items[a.item];
       for (const b of openBlockers(d)) if (b.findings.includes(a.decision) && b.findings.every((f) => !['OPEN', 'REOPENED', 'DISPUTED'].includes(d.findings[f]?.status))) resolveBlocker(ctx, d, emit, b.id, { resolution: `The user accepted the remaining risk in ${a.id}`, by: 'user' });
@@ -121,7 +122,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { 
 /** One task's problem stops that task. Only losing the project, the lease or the state lock stops everything. */
 function contained(ctx, id, source, e) {
   if (!(e instanceof DevPilotError) || ['FENCED', 'NOT_COORDINATOR', 'LOCKED', 'JOURNAL_CORRUPT', 'BAD_CONFIG', 'NOT_INITIALISED'].includes(e.code)) throw e;
-  ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, { item: id, kind: 'technical', title: e.message, source }));
+  ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, { item: id, kind: 'technical', title: e.message, source, code: e.code }));
 }
 /** A deleted working copy is made again from the last recorded content. */
 function ensureWorkspace(ctx, item) {
@@ -137,7 +138,7 @@ export function reconcile(ctx) {
     reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); applyAnswers(ctx, d, emit); designGates(ctx, d, emit); repairGates(ctx, d, emit); supersedeGateRequests(ctx, d, emit); refreshContradictions(ctx, d, emit); openDecidedGates(ctx, d, emit); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
     importConfigured(ctx, d, emit);
     checkDecisions(ctx, d, emit); // decision conflicts that arise during execution get their blocker now, not at the next planning
-    findUnexpectedCommits(ctx, d, emit); askAboutCommits(ctx, d, emit); askToCommit(ctx, d, emit);
+    findUnexpectedCommits(ctx, d, emit); noticeBranch(ctx, d, emit); askAboutCommits(ctx, d, emit); askToCommit(ctx, d, emit);
     if (ctx.config.mode !== 'advisory') askAboutGates(ctx, d, emit);
     reconcileCapabilities({ ...ctx, state: d }, d, emit);
     if (ctx.config.mode === 'strict') {
