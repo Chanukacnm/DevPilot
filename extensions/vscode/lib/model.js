@@ -92,9 +92,11 @@ function workNodes(o) {
 }
 
 /** What waits for the user: approvals and decisions, and blockers. Approving is never done here: the item copies the text to type. */
+/** What the views say about a request that replaces another one or names an option a decision did not choose (DP-027). */
+const noteOf = (a) => `${typeof a?.replaces === 'string' ? `\nReplaces ${clip(a.replaces, 20)}` : ''}${a?.contradicts?.option ? `\nNote: it names "${clip(a.contradicts.option, 80)}", but ${clip(a.contradicts.decision, 20)} was answered: ${clip(a.contradicts.answer, 120)}` : ''}`;
 function attentionNodes(o) {
   const asks = list(o.approvals).map((a) => node(`approval/${a.id}`, `${a.id} ${a.title}`, {
-    description: `type: approve ${a.id}`, icon: 'bell-dot', tooltip: `${list(a.details).join('\n')}\n\nApprove by typing "approve ${a.id}" in Claude Code. Click to copy it.`, command: { id: 'devpilot.copyApproval', args: [a.id] }, contextValue: 'approval',
+    description: `type: approve ${a.id}`, icon: 'bell-dot', tooltip: `${list(a.details).join('\n')}${noteOf(a)}\n\nApprove by typing "approve ${a.id}" in Claude Code. Click to copy it.`, command: { id: 'devpilot.copyApproval', args: [a.id] }, contextValue: 'approval',
   }));
   const blockers = list(o.blockers).map((b) => node(`blocker/${b.id}`, `${b.id}${b.item ? ` (${b.item})` : ''} ${b.title}`, {
     description: b.stale ? 'stale' : words(b.owner), icon: 'error', tooltip: [b.recommended ? `Recommended: ${b.recommended}` : '', list(b.risks).length ? `Risks: ${list(b.risks).join('; ')}` : '', b.owner ? `Who has to act: ${b.owner}` : ''].filter(Boolean).join('\n'), command: { id: 'devpilot.showDetails', args: [b.id] },
@@ -268,7 +270,7 @@ function approvalNodes(o, _design, v) {
   const asks = list(o?.approvals).filter((a) => typeof a?.id === 'string').map((a) => {
     const only = typed.has(a.kind);
     return node(`approvals/${a.id}`, `${clip(a.id, 20)} ${clip(a.title)}`, { description: `${words(a.kind) || 'question'}${only ? ' · typed answer only' : ''}`, icon: only ? 'shield' : 'bell-dot', contextValue: 'approval', command: { id: 'devpilot.copyApproval', args: [a.id] },
-      tooltip: [...list(a.details).slice(0, 12).map((x) => clip(x, 300)), only ? `Only an answer you type in Claude Code counts: "approve ${clip(a.id, 20)}". A dialog or an agent cannot give it.` : `Answer in Claude Code: "approve ${clip(a.id, 20)}" or "reject ${clip(a.id, 20)}".`, 'Click to copy the text. The extension never sends an answer.'].join('\n') });
+      tooltip: [...list(a.details).slice(0, 12).map((x) => clip(x, 300)), ...(noteOf(a) ? [noteOf(a).trim()] : []), only ? `Only an answer you type in Claude Code counts: "approve ${clip(a.id, 20)}". A dialog or an agent cannot give it.` : `Answer in Claude Code: "approve ${clip(a.id, 20)}" or "reject ${clip(a.id, 20)}".`, 'Click to copy the text. The extension never sends an answer.'].join('\n') });
   });
   const n = asks.filter((x) => x.icon === 'shield').length;
   return [section('approvals/pending', `Waiting for your answer (${asks.length})`, asks, 'bell', 'Nothing waits for an approval'), ...(n ? [node('approvals/typed', `${plural(n, 'approval')} need a typed answer`, { icon: 'shield', tooltip: `Approvals of ${joinWords([...typed].map((k) => clip(kindWords(k), 80)))} count only when you type the answer yourself.` })] : []), ...decisionNodes(o)];

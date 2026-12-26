@@ -20,7 +20,7 @@ import { ancestors, leaves } from '../src/lib/plan.mjs';
 import { phases } from '../src/lib/lifecycle.mjs';
 import { checkAmend, finishMerge, retryRoute } from '../src/lib/delivery.mjs';
 import { askBranchApproval, branchText, branchView, guardOf, requestIsolation } from '../src/lib/branch-policy.mjs';
-import { requestApproval } from '../src/lib/approvals.mjs';
+import { reaskApproval, requestApproval, withdrawApproval } from '../src/lib/approvals.mjs';
 import { exportCapability, rollback, runScript, unpublish } from '../src/lib/capabilities.mjs';
 import { coverage, importSource } from '../src/lib/registry.mjs';
 import { handOff, syncTeam } from '../src/lib/team.mjs';
@@ -192,7 +192,13 @@ const commands = {
     const a = ctx.store.transact((d, emit) => askBranchApproval(ctx, d, emit, action, branch, { force: true }));
     return print(a ? `Waiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer counts` : `${action === 'push' ? 'Pushing' : 'Committing on'} "${branch}" is allowed already.`);
   },
-  approvals() { const ctx = project(); const l = Object.values(ctx.state.approvals).filter((a) => flags.all || a.status === 'pending'); show(l, l.map((a) => `${a.id} [${a.status}] ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}`).join('\n') || 'Nothing is waiting for an answer'); },
+  approvals() { const ctx = project(); const l = Object.values(ctx.state.approvals).filter((a) => flags.all || a.status === 'pending'); show(l, l.map((a) => `${a.id} [${a.status}${a.supersededBy ? ` by ${a.supersededBy}` : ''}] ${a.title}${a.replaces ? ` (replaces ${a.replaces})` : ''}\n${a.details.map((x) => `  - ${x}`).join('\n')}${a.contradicts ? `\n  ! It names "${a.contradicts.option}", but ${a.contradicts.decision} was answered: ${a.contradicts.answer}` : ''}`).join('\n') || 'Nothing is waiting for an answer'); },
+  // A pending request is withdrawn (it allows nothing) or asked again as a new request; both keep the history (DP-027).
+  approval() {
+    const ctx = project(); const id = need(words[1], 'An approval ID'); need(['withdraw', 'reask'].includes(words[0]), '"withdraw <A-n> --reason <why>" or "reask <A-n>"');
+    const a = ctx.store.transact((d, emit) => (words[0] === 'withdraw' ? withdrawApproval(ctx, d, emit, id, { reason: str(flags.reason) }) : reaskApproval(ctx, d, emit, id)));
+    return show(a, words[0] === 'withdraw' ? `${a.id} is withdrawn. It allows nothing; its history is kept` : `${a.id} asks again (it replaces ${a.replaces}). Answer: approve ${a.id}`);
+  },
   gate() {
     const ctx = project(); need(['request', 'remove'].includes(words[0]), '"request <gate ID>" or "remove <gate ID> --reason <why>"');
     if (words[0] === 'remove') { const a = ctx.store.transact((d, emit) => requestGateRemoval(ctx, d, emit, need(words[1], 'A gate ID'), { reason: typeof flags.reason === 'string' ? flags.reason : '' })); return print(`Waiting for the user: ${a.id}. Only a typed "approve ${a.id}" removes the gate`); }

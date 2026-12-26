@@ -10,7 +10,7 @@ import { UNCHECKED, acceptRisk, addFinding, findingsOf, openBlocking, readyToVer
 import { runChecks, taskSelection } from './testing.mjs';
 import { commitTask, findUnexpectedCommits, gitLock, rebaseOntoHead } from './commit.mjs';
 import { closeWorkspace, dropDrafts, restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
-import { addBlocker, applyDecision, askAboutGates, blockedBy, checkDecisions, clearGate, openBlockers, openDecidedGates, pruneBlockers, removeGate, repairGates, resolveBlocker } from './blockers.mjs';
+import { addBlocker, applyDecision, askAboutGates, blockedBy, checkDecisions, clearGate, openBlockers, openDecidedGates, pruneBlockers, refreshContradictions, removeGate, repairGates, resolveBlocker, supersedeGateRequests } from './blockers.mjs';
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator, hostId, processStart } from './context.mjs';
@@ -134,7 +134,7 @@ export function reconcile(ctx) {
     ctx.assertCoordinator(d);
     d.meta.branch ??= { name: ctx.git.branch(), baseline: ctx.git.head(), lastSeen: ctx.git.head(), hold: null };
     d.meta.branch.name ??= ctx.git.branch();
-    reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); applyAnswers(ctx, d, emit); designGates(ctx, d, emit); repairGates(ctx, d, emit); openDecidedGates(ctx, d, emit); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
+    reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); applyAnswers(ctx, d, emit); designGates(ctx, d, emit); repairGates(ctx, d, emit); supersedeGateRequests(ctx, d, emit); refreshContradictions(ctx, d, emit); openDecidedGates(ctx, d, emit); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
     importConfigured(ctx, d, emit);
     checkDecisions(ctx, d, emit); // decision conflicts that arise during execution get their blocker now, not at the next planning
     findUnexpectedCommits(ctx, d, emit); askAboutCommits(ctx, d, emit); askToCommit(ctx, d, emit);
@@ -409,7 +409,8 @@ export function wakeConditions(ctx, d = ctx.state) {
   const blockers = openBlockers(d); if (blockers.length) add('blockers', `${blockers.length} blocker(s)`, 'the blockers are resolved', blockers.map((b) => b.id));
   const list = leaves(d.items); const no = Object.values(d.approvals).filter((x) => x.kind === 'scope').at(-1);
   if (no?.status === 'rejected') add('scope', `a changed plan, because the user rejected ${no.id}${no.note ? ` ("${no.note}")` : ''}. Ask what should be different`, 'the user approves a changed plan', [no.id]);
-  const gates = [...new Set(list.filter((i) => !isVerified(i) && !heldBy(d, i)).flatMap((i) => openGates(d, i)).map((g) => `${g.id} (${g.title})`))]; if (gates.length && !a.length && !w) add('gates', `gates: ${gates.slice(0, 5).join(', ')}`, 'the gates are cleared');
+  const withdrawn = (g) => Object.values(d.approvals).filter((x) => x.kind === 'gate' && x.gate === g.id).at(-1)?.status === 'withdrawn';
+  const gates = [...new Set(list.filter((i) => !isVerified(i) && !heldBy(d, i)).flatMap((i) => openGates(d, i)).map((g) => `${g.id} (${g.title}${withdrawn(g) ? `; its request was withdrawn, ask again: devpilot gate request ${g.id}` : ''})`))]; if (gates.length && !a.length && !w) add('gates', `gates: ${gates.slice(0, 5).join(', ')}`, 'the gates are cleared');
   const own = list.filter((i) => isVerified(i) && i.delivery === 'none' && i.commitAnswer?.status === 'rejected').map((i) => i.id); if (own.length && !p.finished) add('declined-commit', `a commit of ${own.join(', ')}, which the user declined`, 'the user commits the work or agrees to the commit', own);
   const prs = Object.values(d.prs).filter((x) => x.state === 'open'); if (prs.length) add('pull-request', `pull request(s) ${prs.map((x) => x.id ?? x.key).join(', ')} to be merged`, 'a pull request is merged or closed', prs.map((x) => x.key));
   const ready = startable(ctx, d).length; if (!w && !handed && ready) out.unshift({ key: 'ready', what: `nothing: ${ready} task(s) can start. Run "devpilot next"`, wait: false });

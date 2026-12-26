@@ -241,7 +241,7 @@ export function overview(ctx, d = ctx.state) {
   });
   const prs = Object.values(d.prs).map((x) => ({ key: x.key, route: x.route, id: x.id, url: x.url, title: x.title, source: x.branch, target: x.target, state: x.state, review: x.review, checks: x.checks, items: x.items, at: x.createdAt }));
   // A design request names the versions it asks about, so a view offers its answer only next to exactly those versions.
-  const pending = Object.values(d.approvals).filter((a) => a.status === 'pending').map(({ id, title, details, kind, items }) => ({ id, title, details, kind, ...(kind === 'design' ? { items: { gate: items?.gate ?? null, artifacts: { ...(items?.artifacts ?? {}) } } } : {}) }));
+  const pending = Object.values(d.approvals).filter((a) => a.status === 'pending').map(({ id, title, details, kind, items, replaces, contradicts, subject }) => ({ id, title, details, kind, ...(replaces ? { replaces } : {}), ...(contradicts ? { contradicts } : {}), ...(subject ? { subject } : {}), ...(kind === 'design' ? { items: { gate: items?.gate ?? null, artifacts: { ...(items?.artifacts ?? {}) } } } : {}) }));
   const caps = Object.values(d.capabilities ?? {}); const tests = evidenceState(d); const cp = d.meta.checkpoint;
   return {
     project: ctx.config.project.name, objective: d.meta.objective || clip(String(d.meta.idea ?? '').split('\n')[0], 300) || null,
@@ -295,7 +295,7 @@ export function statusText(ctx, { p = null, plain = false } = {}) {
   const open = o.delivery.prs.filter((x) => x.state === 'open'); if (open.length) out.push(`Pull requests${ctx.config.delivery.provider === 'simulated' ? ' (simulated on this computer, not a real service)' : ''}:\n${open.map((x) => `  ${x.url || x.id}: ${x.source} → ${x.target}, review ${x.review}, checks ${x.checks}`).join('\n')}`);
   if (o.blockers.length) out.push(`Blockers:\n${o.blockers.map((b) => `  ${b.id}${b.item ? ` (${b.item})` : ''}${b.stale ? ' STALE' : ''}: ${b.title}${b.recommended ? `\n     Recommended: ${b.recommended}` : ''}\n     Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`).join('\n')}`);
   out.push(stageFindingsText(o.stageFindings));
-  if (o.approvals.length) out.push(`Waiting for you:\n${o.approvals.map((a) => `  ${a.title}. Answer: approve ${a.id}`).join('\n')}`);
+  if (o.approvals.length) out.push(`Waiting for you:\n${o.approvals.map((a) => `  ${a.title}. Answer: approve ${a.id}${a.replaces ? ` (replaces ${a.replaces})` : ''}${a.contradicts ? `\n     Note: it names "${a.contradicts.option}", but ${a.contradicts.decision} was answered: ${a.contradicts.answer}` : ''}`).join('\n')}`);
   if (o.waits.length) out.push(`Waiting for:\n${o.waits.map((w) => `  ${w.what}, since ${when(w.since)}. Ends when ${w.endsWhen}`).join('\n')}`);
   out.push(`Last checkpoint: ${o.checkpoint ? `${when(o.checkpoint.at)}, ${o.checkpoint.what}` : 'none yet'}`);
   const PHASES = { RELOADING_RUNTIME: 'Activation: a plugin was turned off and stops after /reload-plugins or a new session', DISABLE_FAILED: 'Activation: a plugin could not be turned off, see the note', ADMINISTRATIVE_BLOCKER: 'Activation: a plugin is kept on by your organization. Ask your administrator if it should be off here' };

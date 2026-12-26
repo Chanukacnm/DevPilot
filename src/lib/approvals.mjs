@@ -6,6 +6,7 @@ import { ancestors, leaves } from './plan.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
 import { addSignature, localIdentity, progressOf, requirementText, roleGate, signatureOf, waitingText, whoText } from './roles.mjs';
 import { protectedBranches, scopeBranch, targetsOf, taskStrategy } from './branch-policy.mjs';
+import { markVersions } from './artifacts.mjs';
 
 const ID = 'A-\\d{1,6}';
 
@@ -16,13 +17,26 @@ const ID = 'A-\\d{1,6}';
 export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance', migration: 'a destructive migration, a change to migration history or a migration run outside development', 'breaking-api-change': 'a breaking API change', extension: 'an extension', 'accept-stage-findings': 'an acceptance of planning-stage review findings', isolation: 'task worktrees for parallel agents', 'protected-branch': 'a commit or push on a protected branch', 'gate-removal': 'the removal of a gate', 'release-restriction': 'the release of a restriction you set' });
 export const typedOnly = (kind) => Object.hasOwn(TYPED_ONLY, kind);
 
-export function requestApproval(ctx, d, emit, { kind, title, details = [], binding, items = null, decision = null, item = null, authors = null }) {
-  const same = Object.values(d.approvals).find((a) => a.status === 'pending' && a.kind === kind && a.item === item && a.decision === decision && (!['gate', 'plugin', 'gate-removal', 'release-restriction'].includes(kind) || a.title === title) && (kind !== 'design' || a.items?.gate === items?.gate));
+/**
+ * The subject a request is about: a gate (by ID, so a renamed gate keeps its request's subject), a decision with its
+ * version, or for other kinds the title. A pending request for the same subject with another binding is superseded.
+ */
+const sameSubject = (a, { kind, title, decision, item, gate, items }) => a.kind === kind && a.item === item && a.decision === decision
+  && (gate ? a.gate === gate : !['gate', 'plugin', 'gate-removal', 'release-restriction'].includes(kind) || a.title === title) && (kind !== 'design' || a.items?.gate === items?.gate);
+/** Close a pending request without an answer (superseded or withdrawn), with its history. */
+export function closeRequest(ctx, a, status, { note = '', by = 'DevPilot', replacement = null } = {}) {
+  const at = nowIso(ctx.now()); a.status = status; a.closedAt = at; if (replacement) a.supersededBy = replacement;
+  a.history = [...(a.history ?? []), { at, action: status, by, note: clip(note, 300), ...(replacement ? { replacement } : {}) }].slice(-20);
+  return a;
+}
+
+export function requestApproval(ctx, d, emit, { kind, title, details = [], binding, items = null, decision = null, item = null, authors = null, gate = null, subject = null }) {
+  const same = Object.values(d.approvals).find((a) => a.status === 'pending' && sameSubject(a, { kind, title, decision, item, gate, items }));
   if (same && same.binding === binding) return same;
-  if (same) { same.status = 'superseded'; same.closedAt = nowIso(ctx.now()); }
   const n = (d.meta.approvalSeq ?? 0) + 1;
   d.meta.approvalSeq = n;
-  const a = { id: `A-${n}`, kind, title, details, binding, items, decision, item, status: 'pending', requestedAt: nowIso(ctx.now()) };
+  if (same) closeRequest(ctx, same, 'superseded', { note: 'what it asks about changed', replacement: `A-${n}` });
+  const a = { id: `A-${n}`, kind, title, details, binding, items, decision, item, ...(gate ? { gate } : {}), ...(subject ? { subject } : {}), ...(same ? { replaces: same.id } : {}), status: 'pending', requestedAt: nowIso(ctx.now()) };
   // Approval roles of the policy: who requested it and who wrote the change are kept for separation of duties.
   const req = ctx.config ? roleGate(ctx, d, a) : null;
   if (req) Object.assign(a, { details: [...details, requirementText(req)], ...(req.separate ? { requestedBy: localIdentity(ctx), authors: (authors ?? []).slice(0, 20) } : {}) });
@@ -64,9 +78,19 @@ export function requestScopeApproval(ctx, d, emit) {
 
 export function resolveApproval(ctx, d, emit, id, answer, { source, session = null, text = '', note = '', env = process.env }) {
   const a = d.approvals[id];
+  // "approve A-5 please" is a bare approve, not the answer "please"; but an option of the question is always that option (OK | Cancel).
+  const chosen = optionOf(a?.kind === 'decision' ? d.decisions?.[a.decision]?.options : [], note);
+  note = chosen ?? withoutCourtesy(note);
   if (!a) fail('UNKNOWN_APPROVAL', `There is no approval request ${id}.`);
-  if (a.status !== 'pending') return { changed: false, approval: a };
+  if (a.status !== 'pending') {
+    // An answer to a request that was superseded or withdrawn is kept as a note and changes nothing.
+    if (['superseded', 'withdrawn'].includes(a.status) && ['user-prompt', 'user-question'].includes(source)) a.lateAnswers = [...(a.lateAnswers ?? []), { at: nowIso(ctx.now()), answer, source, session }].slice(-5);
+    return { changed: false, approval: a };
+  }
   if (!['user-prompt', 'user-question'].includes(source)) fail('NOT_USER_INPUT', 'Only the user can answer an approval request. Type "approve <id>" in the chat.');
+  // A question with options and no recommendation has no answer a bare approve could stand for (DP-027).
+  const asked = a.kind === 'decision' ? d.decisions?.[a.decision] : null;
+  if (asked && answer === 'approved' && !String(note ?? '').trim() && asked.options?.length && !asked.recommended) fail('NEEDS_CHOICE', `${a.id} has no recommended answer, so "approve" alone does not say which option. Type: approve ${a.id} <${asked.options.join(' | ')}>`);
   // A design is shown as files, not in a dialog, so a choice in a dialog cannot show what is approved.
   if (a.kind === 'design' && source !== 'user-prompt') fail('NOT_USER_INPUT', `A design is approved only by typing "approve ${a.id}" or "reject ${a.id} <what to change>" in the chat.`);
   // An agent puts a dialog together. Allowing a deployment needs the user's own words.
@@ -96,12 +120,54 @@ export function resolveApproval(ctx, d, emit, id, answer, { source, session = nu
   return { changed: true, approval: a };
 }
 
+/** Why an answer changed nothing: the request was answered, superseded (by which request) or withdrawn already. */
+export const closedText = (a) => `${a.id} was ${a.status === 'superseded' ? `superseded${a.supersededBy ? ` by ${a.supersededBy}` : ''}, so nothing was recorded for it${a.supersededBy ? `. Answer ${a.supersededBy} instead` : ''}` : a.status === 'withdrawn' ? 'withdrawn, so nothing was recorded for it' : `already ${a.status}`}`;
+
+/** The kinds of request DevPilot asks for by itself while they are needed: a withdrawal of one would not last. */
+const ASKED_BY_DEVPILOT = Object.freeze({ scope: 'the scope', design: 'a design', commit: 'an unexpected commit', 'commit-task': 'a task commit', task: 'a task', 'protected-branch': 'a commit or push on a protected branch', plugin: 'turning DevPilot on', 'breaking-api-change': 'a breaking API change' });
+/** Withdraw a pending request: nothing it would allow is allowed, and it is kept with its history. */
+export function withdrawApproval(ctx, d, emit, id, { reason = '' } = {}) {
+  const a = d.approvals[id]; if (!a) fail('UNKNOWN_APPROVAL', `There is no approval request ${clip(id, 20)}.`);
+  if (a.status !== 'pending') fail('NOT_PENDING', `${a.id} is ${a.status}. Only a pending request is withdrawn.`);
+  // A question would be left with no request the user can answer, and the gates waiting for it with no way on.
+  if (a.kind === 'decision') fail('DECISION_REQUEST', `${a.id} asks a question. Change the question instead (devpilot decision add with the new text; the changed question supersedes ${a.id}), or ask it again: devpilot approval reask ${a.id}`);
+  // DevPilot asks for the others by itself while they are needed, so a withdrawal would have no lasting effect.
+  if (Object.hasOwn(ASKED_BY_DEVPILOT, a.kind)) fail('NOT_WITHDRAWABLE', `${a.id} cannot be withdrawn: DevPilot asks for ${ASKED_BY_DEVPILOT[a.kind]} by itself while it is needed, so it would be asked again. Answer it instead${a.kind === 'commit' ? ` (reject ${a.id} leaves the commit out of delivery)` : `, or reject it with what should change: reject ${a.id} <what to change>`}.`);
+  const why = clip(String(reason ?? '').trim(), 300); if (!why) fail('USAGE', `Say why: devpilot approval withdraw ${a.id} --reason "<why>"`);
+  closeRequest(ctx, a, 'withdrawn', { note: why, by: `session ${ctx.session}` });
+  const again = a.kind === 'gate' ? `devpilot gate request ${a.gate}` : a.kind === 'gate-removal' ? `devpilot gate remove ${a.gate} --reason "<why>"` : a.kind === 'release-restriction' ? 'devpilot restrict release <restriction>' : 'run the command that asked for it again';
+  emit('approval.withdrawn', { summary: `${a.id} withdrawn: ${clip(a.title, 120)} (${why}). It is not asked again by itself while it stays the same; to ask again: ${again}` });
+  return a;
+}
+
+/** Ask a pending request again as a new request with the same subject and binding; the old one is superseded. */
+export function reaskApproval(ctx, d, emit, id) {
+  const a = d.approvals[id]; if (!a) fail('UNKNOWN_APPROVAL', `There is no approval request ${clip(id, 20)}.`);
+  if (a.status !== 'pending') fail('NOT_PENDING', `${a.id} is ${a.status}. Only a pending request is asked again; ask for the thing itself again instead.`);
+  const n = (d.meta.approvalSeq ?? 0) + 1; d.meta.approvalSeq = n; const next = `A-${n}`;
+  const { id: _id, status: _s, requestedAt: _r, history: _h, signatures: _g, lateAnswers: _l, ...rest } = a;
+  closeRequest(ctx, a, 'superseded', { note: 'asked again', by: `session ${ctx.session}`, replacement: next });
+  const b = { ...rest, id: next, replaces: a.id, status: 'pending', requestedAt: nowIso(ctx.now()), history: [{ at: nowIso(ctx.now()), action: 'asked again', by: `session ${ctx.session}`, replaces: a.id }] };
+  d.approvals[next] = b;
+  if (a.kind === 'decision' && d.decisions[a.decision]?.approval === a.id) d.decisions[a.decision].approval = next;
+  // A design: the stage and the version record in the design manifest name the request that is asked now.
+  const stage = a.kind === 'design' ? d.stages?.[a.items?.stage] : null;
+  if (stage?.approval === a.id) { stage.approval = next; const versions = a.items?.artifacts ?? {}; markVersions(ctx.root, Object.keys(versions), 'awaiting-approval', { versions, approval: next }); }
+  emit('approval.requested', { summary: `${next}: ${b.title} (asked again, replaces ${a.id})` });
+  return b;
+}
+
 /** Is this the approval of exactly this version? An approval of an earlier version does not count for a later one. */
 export const approvedFor = (a, binding) => !!a && a.status === 'approved' && a.binding === binding;
 
 /** Words after the ID are the answer to a question. For anything else they could be a condition or a doubt, so nothing is recorded. */
-export function unclear(a, note) {
-  const rest = String(note ?? '').replace(/^[\s.!,]*(?:please|thanks|thank you|ok(?:ay)?)?[\s.!]*$/i, ''); if (!rest) return null;
+/** The option of a question a note names (case, end punctuation and okay for ok aside, on both sides), or null; never for an empty note. */
+export const optionOf = (options, note) => { const plain = (x) => String(x ?? '').trim().replace(/[.!]+$/, '').toLowerCase().replace(/^okay$/, 'ok'); const n = plain(note); return n ? (options ?? []).find((o) => plain(o) === n) ?? null : null; };
+/** A note that holds only a courtesy word (please, thanks, ok) says nothing more than the approve or reject itself. */
+export const withoutCourtesy = (note) => String(note ?? '').replace(/^[\s.!,]*(?:please|thanks|thank you|ok(?:ay)?)?[\s.!]*$/i, '');
+export function unclear(a, note, options = []) {
+  if (optionOf(options, note)) return null; // an option of the question is a clear answer, also "Wait" or "Not sure"
+  const rest = withoutCourtesy(note); if (!rest) return null;
   if (a?.kind !== 'decision') return `${a?.id ?? 'It'} can only be approved or rejected as it is. The message says more ("${clip(rest, 80)}"), so nothing was recorded`;
   return /\?\s*$|^\?|\b(?:not yet|wait|have not decided|haven't decided|not sure)\b/i.test(rest) ? `The answer to ${a.id} is not clear ("${clip(rest, 80)}"), so nothing was recorded` : null;
 }

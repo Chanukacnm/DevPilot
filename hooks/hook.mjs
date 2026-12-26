@@ -13,7 +13,7 @@ import { fullPath, reachesState, startsSession } from '../src/lib/guard.mjs';
 import { PR_PATH, WEB_PROGRAMS, webRequestChange } from '../src/lib/webrequest.mjs';
 import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
 import { activate, deliveryRestriction, releaseRestriction, restricted, restrictionText, userDeliveryRestriction } from '../src/lib/activation.mjs';
-import { TYPED_ONLY, looksLikeAnswer, parseAnswer, resolveApproval, typed, typedOnly, unclear } from '../src/lib/approvals.mjs';
+import { TYPED_ONLY, closedText, looksLikeAnswer, parseAnswer, resolveApproval, typed, typedOnly, unclear } from '../src/lib/approvals.mjs';
 import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
 import { applyStage } from '../src/lib/bootstrap.mjs';
 import { applyInbox, recordWakeups, saveCheckpoint } from '../src/lib/engine.mjs';
@@ -716,7 +716,7 @@ const handlers = {
     if (a && leaseHeld(ctx, ctx.state) && !isCoordinator(ctx) && !continueSession(ctx)) return context('UserPromptSubmit', `Not recorded: another session coordinates this project, so ${a.ids.join(', ')} can only be answered there.`);
     if (a) {
       const done = []; const bad = [];
-      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const off = offRelease(ctx, d, id); if (off) { bad.push(off); continue; } const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); if (r.changed && r.approval.kind === 'release-restriction' && r.approval.status === 'approved') releaseNow(ctx, d, emit, r.approval); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})${r.waiting ? `, which still needs ${r.waiting} before it counts` : ''}` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
+      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const off = offRelease(ctx, d, id); if (off) { bad.push(off); continue; } const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note, d.decisions?.[d.approvals[id].decision]?.options) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); if (r.changed && r.approval.kind === 'release-restriction' && r.approval.status === 'approved') releaseNow(ctx, d, emit, r.approval); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})${r.waiting ? `, which still needs ${r.waiting} before it counts` : ''}` : closedText(r.approval)); } catch (x) { bad.push(x.message); } } });
       if (a.answer === 'approved' && a.ids.some((id) => ctx.state.approvals[id]?.kind === 'plugin' && ctx.state.approvals[id].status === 'approved')) activate(ctx);
       return context('UserPromptSubmit', `${done.length ? `The user ${a.answer} ${done.join(', ')}. This is recorded. Now run "devpilot next" and continue.` : ''}${bad.length ? ` Not recorded: ${bad.join('; ')}` : ''}`.trim());
     }
@@ -824,8 +824,8 @@ const handlers = {
       // weaker policy or an accepted security risk needs the user's own words, so none of them is answered in a dialog.
       if (typedOnly(ap.kind)) { told.push(`not ${id}: ${TYPED_ONLY[ap.kind]} is approved only by typing "approve ${id}"`); continue; } const value = [v].flat().join(', ');
       const yes = /^\s*approved?\b/i.test(value); const no = /^\s*(reject|decline)d?\b/i.test(value); if (!yes && !no) continue;
-      if (yes && unclear(ap, value.replace(/^\s*approved?[\s:,-]*/i, '').replace(/^\((?:recommended)\)$/i, ''))) continue;
-      ctx.store.transact((d, emit) => { const r = resolveApproval(ctx, d, emit, id, yes ? 'approved' : 'rejected', { source: 'user-question', session: ctx.session, text: `${q} → ${value}`, note: value.replace(/^\s*(approve|reject|decline)d?[\s:,-]*/i, '') }); if (r.changed) told.push(`${id} ${r.approval.status}`); });
+      if (yes && unclear(ap, value.replace(/^\s*approved?[\s:,-]*/i, '').replace(/^\((?:recommended)\)$/i, ''), ctx.state.decisions?.[ap.decision]?.options)) continue;
+      try { ctx.store.transact((d, emit) => { const r = resolveApproval(ctx, d, emit, id, yes ? 'approved' : 'rejected', { source: 'user-question', session: ctx.session, text: `${q} → ${value}`, note: value.replace(/^\s*(approve|reject|decline)d?[\s:,-]*/i, '') }); told.push(r.changed ? `${id} ${r.approval.status}` : `not ${closedText(r.approval)}`); }); } catch (x) { told.push(`not ${id}: ${x.message}`); }
     }
     if (told.length) context('PostToolUse', `Recorded: ${told.join(', ')}. Run "devpilot next".`);
   },
