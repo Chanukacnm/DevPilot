@@ -18,7 +18,7 @@ import { clip, fail, findSecrets, matchesAny, nowIso, similar, uniq } from './ut
 import { loadSchema, validate } from './schema.mjs';
 import { move } from './lifecycle.mjs';
 import { approvalCheck, earlyExitApproved, requestApproval } from './approvals.mjs';
-import { currentTree } from './workspace.mjs';
+import { currentTree, openTaskCopy } from './workspace.mjs';
 import { latestResult, taskSelection } from './testing.mjs';
 import { VISUAL_CATEGORY } from './visual.mjs';
 import { relatedWork } from './graph.mjs';
@@ -71,6 +71,17 @@ export const UNCHECKED = new Set(['FIXED', 'DISPUTED']);
 export const SUPERSEDABLE = new Set(['OPEN', 'REOPENED', 'FIXED', 'DISPUTED']);
 
 export const findingsOf = (d, item) => Object.values(d.findings).filter((f) => f.item === item.id);
+/**
+ * Edits another task made in this task's files and has not undone yet (DP-037c): its theirs:<file> findings that are still
+ * being worked on. While there are any, this task is not fixed, reviewed, verified or committed, so the edit is never taken
+ * into it. Findings the user let through in a resolved foreign-edit blocker are not counted: their content is reviewed as
+ * part of this task.
+ */
+export function foreignEdits(d, item) {
+  if (item.workspace) return [];
+  const accepted = new Set(Object.values(d.blockers ?? {}).filter((b) => b.item === item.id && b.source === 'foreign-edit' && b.status === 'resolved' && !b.byEngine).flatMap((b) => b.findings ?? []));
+  return Object.values(d.findings).filter((f) => f.item !== item.id && String(f.key ?? '').startsWith('theirs:') && SUPERSEDABLE.has(f.status) && !accepted.has(f.id) && (f.owner ? f.owner === item.id : matchesAny(f.file ?? '', item.files ?? [])));
+}
 /**
  * Failing checks and problems the engine found are corrected, never accepted. The exception is a visual difference that
  * is not must-fix (within three times the threshold of its check): the severity setting decides about it, and the user
@@ -310,7 +321,7 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
     return { next: 'fix', findings: open.map((f) => f.id) };
   }
   // Clean reviews that still do not finish the task are bounded by the same limit, so a task never reviews without end (AR-7).
-  if (!final && scope.cycle >= ctx.config.review.maxRounds) return { next: 'escalate', reason: `${scope.cycle} review cycles ran and the task still needs another review`, findings: [] };
+  if (!final && scope.cycle >= ctx.config.review.maxRounds) return { next: 'escalate', reason: `${scope.cycle} review cycle${scope.cycle === 1 ? '' : 's'} ran and the task still needs another review`, findings: [], options: ['Allow another review', 'Change the approach or split the task', 'Put the task on hold'] };
   return { next: final ? 'verify' : 'review' };
 }
 
@@ -337,11 +348,15 @@ export function verificationProblems(ctx, d, item) {
   if (unmet.length) add('ACCEPTANCE', `Acceptance criteria are not met: ${unmet.map((a) => a.id).join(', ')}`);
   if (!approvalCheck(ctx, d)(item)) add('APPROVAL', 'The scope approval does not cover this task any more');
   if (currentTree({ ...ctx, state: d }, item).tree !== snap.tree) add('CHANGED', 'The files changed after the last review');
+  const absent = Object.values(d.blockers ?? {}).filter((b) => b.item === item.id && b.source === 'missing-change' && b.status === 'open'); if (absent.length) add('MISSING_CHANGE', `Named as changed, but not in the content: ${uniq(absent.flatMap((b) => b.files ?? [])).join(', ')}`);
+  const foreign = foreignEdits(d, item); if (foreign.length) add('FOREIGN', `${uniq(foreign.map((f) => f.file)).join(', ')} hold${foreign.length === 1 ? 's' : ''} an edit by ${uniq(foreign.map((f) => f.item)).join(', ')} that is not undone yet (${foreign.map((f) => f.id).join(', ')})`);
   if (snap.outside.length && !snap.outsideAccepted) add('OUTSIDE', `Files outside the task were changed: ${snap.outside.slice(0, 5).join(', ')}`);
   const secrets = secretsIn(ctx, snap);
   if (secrets.length) add('SECRETS', `Possible secrets were added: ${secrets.map((s) => `${s.kind} in ${s.file}`).join(', ')}`);
   if (snap.files.length || item.tests.length) {
-    const sel = taskSelection({ ...ctx, state: d }, item);
+    // In the shared folder the results must be for exactly the content the task is committed with (ext2 ii): HEAD and its files.
+    const scopedCtx = { ...ctx, state: d }; const copy = item.workspace || snap.files.length === 0 ? null : openTaskCopy(scopedCtx, item);
+    let sel; try { sel = taskSelection(scopedCtx, item, { copy }); } finally { copy?.close(); }
     const invalid = sel.selected.filter((s) => s.action !== 'reuse' && latestResult(d, s.unit, s.fingerprint)?.status !== 'PASSED');
     if (invalid.length) add('TESTS', `Checks have no valid passing result: ${invalid.slice(0, 5).map((s) => s.unit.id).join(', ')}`);
     if (sel.missing.length) add('MISSING_TESTS', `Required tests do not exist: ${sel.missing.join(', ')}`);

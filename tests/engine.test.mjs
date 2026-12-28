@@ -299,7 +299,8 @@ test('a task about speed gets the performance reviewer in its concurrency cycle,
   assert.ok(seen.T1.includes('performance-reviewer'), seen.T1.join(', ')); assert.ok(!seen.T2.includes('performance-reviewer'), seen.T2.join(', '));
 });
 
-test('when one of two tasks that use each other is refused at its commit, the other is not committed alone', async (t) => {
+// T2 uses T1's new file; T1 does not use T2's. Tasks whose new files use each other wait for each other instead (T8, FO-10).
+test('when a task that another one uses is refused at its commit, the other is not committed alone', async (t) => {
   const { root, ctx } = makeProject(t, { settings: { workspace: { strategy: 'shared' } } }); start(ctx, [task('T1'), task('T2')]);
   const spec = (n) => `import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { ${n} } from '../src/${n}.mjs';\ntest('${n}', () => assert.ok(${n}()));\n`;
   const mark = (id, ...files) => ctx.store.transact((d) => { d.items[id].edited = [...new Set([...(d.items[id].edited ?? []), ...files])]; });
@@ -307,8 +308,11 @@ test('when one of two tasks that use each other is refused at its commit, the ot
   const hook = path.join(root, '.git', 'hooks', 'pre-commit'); fs.mkdirSync(path.dirname(hook), { recursive: true });
   fs.writeFileSync(hook, '#!/bin/sh\nif git diff --cached --name-only | grep -q "src/t1.mjs"; then echo not now >&2; exit 1; fi\nexit 0\n', { mode: 0o755 });
   await drive(ctx, {
-    builder(a) { const id = a.item.id; const n = id.toLowerCase(); const o = id === 'T1' ? 't2' : 't1';
-      write(a.dir, `src/${n}.mjs`, `import * as other from './${o}.mjs';\nexport const ${n} = () => '${n}';\nexport const both${id} = () => ${n}() + typeof other;\n`); write(a.dir, `tests/${n}.test.mjs`, spec(n)); mark(id, `src/${n}.mjs`, `tests/${n}.test.mjs`);
+    builder(a) { const id = a.item.id; const n = id.toLowerCase();
+      // T2's check reads its file without loading it, so it passes on T2's own content; T2's commit needs T1's.
+      if (id === 'T1') { write(a.dir, 'src/t1.mjs', "export const t1 = () => 't1';\n"); write(a.dir, 'tests/t1.test.mjs', spec('t1')); }
+      else { write(a.dir, 'src/t2.mjs', "import { t1 } from './t1.mjs';\nexport const t2 = () => t1() + '2';\n"); write(a.dir, 'tests/t2.test.mjs', "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\ntest('t2', () => assert.match(fs.readFileSync('src/t2.mjs', 'utf8'), /t2/));\n"); }
+      mark(id, `src/${n}.mjs`, `tests/${n}.test.mjs`);
       return { status: 'completed', summary: `${id} done` }; },
   }, { rounds: 40 });
   assert.ok(openBlockers(ctx.state).some((b) => b.item === 'T1' && b.source === 'commit'), 'T1 was refused');

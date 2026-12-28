@@ -6,18 +6,18 @@ import path from 'node:path';
 import { clip, DevPilotError, fail, hashOf, nowIso, readJson, toPosix } from './util.mjs';
 import { leaves } from './plan.mjs';
 import { heldBy, isVerified, move, openGates } from './lifecycle.mjs';
-import { UNCHECKED, acceptRisk, addFinding, findingsOf, openBlocking, readyToVerify, verificationProblems } from './review.mjs';
-import { runChecks, taskSelection } from './testing.mjs';
+import { UNCHECKED, acceptRisk, addFinding, findingsOf, foreignEdits, openBlocking, readyToVerify, verificationProblems } from './review.mjs';
+import { checkTogether, runChecks, taskSelection } from './testing.mjs';
 import { commitTask, findUnexpectedCommits, gitLock, rebaseOntoHead } from './commit.mjs';
-import { closeWorkspace, dropDrafts, restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
+import { closeWorkspace, committedElsewhere, dropDrafts, openTaskCopy, restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { addBlocker, applyDecision, askAboutGates, blockedBy, checkDecisions, clearGate, openBlockers, openDecidedGates, pruneBlockers, refreshContradictions, removeGate, repairGates, resolveBlocker, supersedeGateRequests } from './blockers.mjs';
 import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
-import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
+import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, checkWaitOf, togetherKey, closeStrays, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator, hostId, processStart } from './context.mjs';
 import { PLANNING_STAGES, afterPlanning, applyRejected, applyStage, designGates, dispatchStages, importConfigured, prepareAnalysis, readyStages, useAnalysis } from './bootstrap.mjs';
 import { releaseRestriction, restricted } from './activation.mjs';
 import { isCapability, scoped } from './spaces.mjs';
-import { checkCombined, deliveryDue, deliveryEnabled, deliverOnce } from './delivery.mjs';
+import { checkCombined, containsContent, deliveryDue, deliveryEnabled, deliverOnce } from './delivery.mjs';
 import { adoptFinished, syncTeam } from './team.mjs';
 import { reconcileCapabilities } from './capabilities.mjs';
 import { writeDocuments } from './documents.mjs';
@@ -86,7 +86,74 @@ function askToCommit(ctx, d, emit) {
 function endWaits(ctx, d, emit) {
   const waiting = leaves(d.items).filter((i) => i.after?.length && i.afterFiles?.length && i.delivery === 'none'); if (!waiting.length) return;
   let head; try { head = new Set(ctx.git.zlist(['ls-tree', '-r', '-z', '--name-only', 'HEAD']).map(toPosix)); } catch { return; }
-  for (const i of waiting.filter((x) => x.afterFiles.every((f) => head.has(f)))) { emit('task.waits', { item: i.id, summary: `${i.id} no longer waits: the files it uses are committed` }); i.after = []; i.afterFiles = []; }
+  // A tracked file the task needed waits until the change in it is committed too, not only the file (DP-037b).
+  const changed = new Set(ctx.git.dirty().map((x) => toPosix(x.file)));
+  for (const i of waiting.filter((x) => x.afterFiles.every((f) => head.has(f) && !changed.has(f)) || x.after.every((id) => ['committed', 'merged'].includes(d.items[id]?.delivery)))) { emit('task.waits', { item: i.id, summary: `${i.id} no longer waits: the files it uses are committed` }); i.after = []; i.afterFiles = []; }
+}
+
+/**
+ * Check waits (DP-037a). A wait ends when no task it waits for still holds files: the checks then run again, and a failure
+ * that remains is this task's own finding. Two tasks that wait for each other get one blocker each, and so does a task that
+ * waits for one that is on hold, blocked or deferred; those blockers close by themselves when the cause is gone.
+ */
+/** The commits DevPilot did not make that already hold all of a verified task's content, or [] (ext2 iv). */
+function contentInOf(ctx, d, i) {
+  const snap = d.snapshots[i.snapshot];
+  try {
+    if (!snap?.files?.length || ctx.git.head() === snap.base || !containsContent(ctx.git, snap.base, snap.commit, ctx.git.head())) return [];
+    return [...new Set(committedElsewhere({ ...ctx, state: d }, i).flatMap((x) => x.commits))];
+  } catch { return []; }
+}
+const WAIT_SOURCES = new Set(['mutual-wait', 'owner-held']);
+function ownershipWaits(ctx, d, emit) {
+  // A verified task whose whole content is already in commits DevPilot did not make has nothing left to commit (ext2 iv). It
+  // is named so, and is not committed; what happens to those commits is decided where they are found.
+  for (const i of leaves(d.items).filter((x) => isVerified(x) && x.delivery === 'none' && !x.workspace)) {
+    const commits = contentInOf(ctx, d, i); const inside = commits.length > 0;
+    if (inside && i.contentIn?.commits?.join() !== commits.join()) { i.contentIn = { commits, at: nowIso(ctx.now()) }; emit('task.content-in', { item: i.id, commits, summary: `${i.id} is verified, and all of its content is already in ${commits.map((c) => c.slice(0, 10)).join(', ')}, which DevPilot did not make. It is not committed again` }); }
+    else if (!inside && i.contentIn) delete i.contentIn;
+  }
+  // A task whose file holds an edit of a task that is on hold, blocked or deferred would wait for ever: one blocker says so (DP-037c).
+  for (const i of leaves(d.items)) {
+    const stuck = foreignEdits(d, i).filter((f) => heldBy(d, d.items[f.item]));
+    const open = openBlockers(d).find((b) => b.item === i.id && b.source === 'foreign-edit');
+    if (stuck.length && !open) addBlocker(ctx, d, emit, { item: i.id, kind: 'technical', source: 'foreign-edit', title: `${stuck.map((f) => f.file).join(', ')} of ${i.id} hold${stuck.length === 1 ? 's' : ''} an edit by ${stuck.map((f) => f.item).join(', ')}, which is held and does not undo it`, options: [`Undo the edit in ${stuck[0].file} yourself, then resolve this; the file is then reviewed as part of ${i.id}`, `Continue ${stuck[0].item}, whose agent undoes it`, `Put ${i.id} on hold too`], recommended: `Undo the edit in ${stuck[0].file} yourself, then resolve this; the file is then reviewed as part of ${i.id}` }).findings = stuck.map((f) => f.id);
+    else if (!stuck.length && open && !foreignEdits(d, i).some((f) => (open.findings ?? []).includes(f.id) && heldBy(d, d.items[f.item]))) { resolveQuietly(ctx, d, emit, open, 'The edit is undone, or its task continues'); open.byEngine = true; }
+  }
+  for (const i of leaves(d.items)) {
+    if (!i.checkWait) continue;
+    const live = checkWaitOf(d, i);
+    if (!live.length) { emit('task.waits', { item: i.id, summary: `${i.id} no longer waits for ${i.checkWait.tasks.join(', ')}; its checks run again` }); delete i.checkWait; continue; }
+  }
+  // Waits that point at each other, of either kind and through any number of tasks, would last for ever without a word (FO-10).
+  const cycles = waitCycles(d); const cycleOf = new Map(cycles.flatMap((c) => c.map((id) => [id, c])));
+  for (const c of cycles) {
+    const key = togetherKey(d, c); const checking = c.filter((id) => checkWaitOf(d, d.items[id]).some((x) => c.includes(x)));
+    // First each task whose check waits runs it once with the files of the others: a failure there is its own finding.
+    const ask = checking.filter((id) => d.items[id].checkWait.together?.key !== key);
+    for (const id of ask) { const i = d.items[id]; i.checkWait.together = { with: c.filter((x) => x !== id), key, pending: true }; emit('task.waits', { item: id, key: `together:${id}:${key}`, summary: `${c.join(', ')} wait for each other. ${id}'s checks run once more with the files of ${c.filter((x) => x !== id).join(', ')}` }); }
+    if (ask.length || checking.some((id) => d.items[id].checkWait.together?.pending)) continue;
+    // Still waiting after that, or waiting only for each other's commits: the tasks need each other, and the user is told.
+    const how = c.map((id) => { const i = d.items[id]; const check = checkWaitOf(d, i).filter((x) => c.includes(x)); const after = isVerified(i) ? (i.after ?? []).filter((x) => c.includes(x)) : []; return [check.length ? `${id}'s checks need the uncommitted files of ${check.join(', ')}` : '', after.length ? `${id} is committed only after ${after.join(', ')}` : ''].filter(Boolean).join(', and '); }).filter(Boolean);
+    for (const id of c) {
+      const others = c.filter((x) => x !== id); if (openBlockers(d).some((b) => b.item === id && b.source === 'mutual-wait' && (b.tasks ?? []).join() === others.join())) continue;
+      addBlocker(ctx, d, emit, { item: id, kind: 'technical', source: 'mutual-wait', title: `${id} and ${others.join(', ')} wait for each other, so none of them goes on: ${clip(how.join('; '), 400)}`, options: [`Combine ${c.join(' and ')} into one task`, `Let one task hold the shared files: devpilot files reassign <file>... --from ${others[0]} --to ${id} --reason "<why>"`, 'Put one of them on hold'], recommended: `Combine ${c.join(' and ')} into one task` }).tasks = others;
+    }
+  }
+  for (const i of leaves(d.items)) {
+    if (!i.checkWait) continue;
+    for (const id of checkWaitOf(d, i)) {
+      const o = d.items[id]; const mutual = cycleOf.get(i.id)?.includes(id); const held = heldBy(d, o);
+      const open = (source) => openBlockers(d).some((b) => b.item === i.id && b.source === source && (b.tasks ?? []).includes(id));
+      if (!mutual && held && !open('owner-held')) addBlocker(ctx, d, emit, { item: i.id, kind: 'technical', source: 'owner-held', title: `${i.id} waits for ${id}, which is ${String(held.kind).replace('_', ' ')}: ${clip(held.reason ?? '', 160)}. ${id} keeps its files until it is committed or gives them up`, options: [`Continue ${id}`, `Give the files to ${i.id}: devpilot files reassign <file>... --from ${id} --to ${i.id} --reason "<why>"`, `Put ${i.id} on hold too`], recommended: `Continue ${id}` }).tasks = [id];
+    }
+  }
+  for (const b of openBlockers(d).filter((x) => WAIT_SOURCES.has(x.source))) {
+    const i = d.items[b.item]; const id = (b.tasks ?? [])[0]; const live = i ? checkWaitOf(d, i) : [];
+    // A wait blocker names exactly the tasks of the cycle as it is now; when the cycle changes, a new one says so.
+    const still = i && id && (b.source === 'mutual-wait' ? (b.tasks ?? []).join() === (cycleOf.get(i.id) ?? []).filter((x) => x !== i.id).join() : live.includes(id) && !!heldBy(d, d.items[id]));
+    if (!still) resolveQuietly(ctx, d, emit, b, b.source === 'mutual-wait' ? (cycleOf.has(i?.id) ? 'The tasks that wait for each other changed' : 'The tasks no longer wait for each other') : `${id} is no longer held, or no longer holds the files`);
+  }
 }
 
 function heal(ctx, d, emit) {
@@ -135,7 +202,7 @@ export function reconcile(ctx) {
     ctx.assertCoordinator(d);
     d.meta.branch ??= { name: ctx.git.branch(), baseline: ctx.git.head(), lastSeen: ctx.git.head(), hold: null };
     d.meta.branch.name ??= ctx.git.branch();
-    reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); applyAnswers(ctx, d, emit); designGates(ctx, d, emit); repairGates(ctx, d, emit); supersedeGateRequests(ctx, d, emit); refreshContradictions(ctx, d, emit); openDecidedGates(ctx, d, emit); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
+    reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); closeStrays(ctx, d, emit); ownershipWaits(ctx, d, emit); applyAnswers(ctx, d, emit); designGates(ctx, d, emit); repairGates(ctx, d, emit); supersedeGateRequests(ctx, d, emit); refreshContradictions(ctx, d, emit); openDecidedGates(ctx, d, emit); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
     importConfigured(ctx, d, emit);
     checkDecisions(ctx, d, emit); // decision conflicts that arise during execution get their blocker now, not at the next planning
     findUnexpectedCommits(ctx, d, emit); noticeBranch(ctx, d, emit); askAboutCommits(ctx, d, emit); askToCommit(ctx, d, emit);
@@ -165,7 +232,7 @@ export const progressMark = (d) => hashOf([
 export function settle(ctx) {
   let n = 0;
   for (const it of leaves(ctx.state.items)) {
-    if (heldBy(ctx.state, it) || !readyToVerify(ctx, ctx.state, it)) continue;
+    if (heldBy(ctx.state, it) || !readyToVerify(ctx, ctx.state, it) || foreignEdits(ctx.state, it).length) continue; // DP-037c: never re-snapshot while another task's edit is in its file
     let s; let problems; try { s = scoped(ctx, it); ensureWorkspace(s, it); problems = verificationProblems(s, ctx.state, it); } catch (e) { contained(ctx, it.id, 'verification', e); continue; }
     const codes = new Set(problems.map((p) => p.code));
     if (codes.has('APPROVAL') && codes.size === 1) continue; // continues when the changed scope is approved
@@ -203,7 +270,7 @@ const waitsFor = (ctx, d, i) => {
   });
 };
 /** Verified tasks that may be committed now. */
-export const toCommit = (ctx, d) => leaves(d.items).filter((i) => isVerified(i) && i.delivery === 'none' && mayCommit(ctx, i) && !heldBy(d, i) && !waitsFor(ctx, d, i).length);
+export const toCommit = (ctx, d) => leaves(d.items).filter((i) => isVerified(i) && i.delivery === 'none' && mayCommit(ctx, i) && !heldBy(d, i) && !waitsFor(ctx, d, i).length && !foreignEdits(d, i).length && !i.contentIn);
 export function commitVerified(ctx, { quick = false } = {}) {
   const made = []; if (restricted(ctx.state, 'commits')) return made; const wait = quick ? { timeoutMs: 3_000 } : {};
   // With Git busy, a quick pass leaves the commits to the background process, which waits for Git.
@@ -215,6 +282,8 @@ export function commitVerified(ctx, { quick = false } = {}) {
     // When one task of a group could not be committed, the others of the group wait for it too.
     if (failed.some((f) => linked(ctx.state, ctx.state.items[f], ctx.state.items[it.id]))) continue;
     if (branchHeld && !isCapability(it)) continue;
+    // Its content may have reached the branch in a commit DevPilot did not make since the last pass: then nothing is committed (FO-2).
+    if (!it.workspace && contentInOf(ctx, ctx.state, it).length) { ctx.store.transact((d, emit) => ownershipWaits(ctx, d, emit)); continue; }
     try {
       const sha = commitTask(scoped(ctx, it), it.id, wait); if (sha) made.push({ item: it.id, sha });
       if (openBlockers(ctx.state).some((b) => b.source === 'commit' && b.item === it.id)) ctx.store.transact((d, emit) => { for (const b of openBlockers(d)) if (b.source === 'commit' && b.item === it.id) resolveQuietly(ctx, d, emit, b, 'Committed'); });
@@ -321,9 +390,40 @@ export async function checkWhole(ctx) {
   return true;
 }
 
-export const pendingTests = (d) => leaves(d.items).filter((i) => i.verification === 'testing' && !heldBy(d, i));
+export const pendingTests = (d) => leaves(d.items).filter((i) => i.verification === 'testing' && !heldBy(d, i) && (!checkWaitOf(d, i).length || i.checkWait.together?.pending));
+
+/**
+ * Groups of tasks whose waits lead from each back to itself: a check that waits for another task's uncommitted files
+ * (checkWait), or a commit after another task (after). Each group has at least two tasks (FO-10).
+ */
+function waitCycles(d) {
+  const open = (o) => o && !['committed', 'merged'].includes(o.delivery);
+  const next = new Map();
+  // Only a verified task waits for a commit; until then its `after` says only in which order it will be committed.
+  for (const i of leaves(d.items)) if (open(i)) { const to = [...new Set([...checkWaitOf(d, i), ...(isVerified(i) && i.delivery === 'none' ? i.after ?? [] : [])])].filter((x) => x !== i.id && open(d.items[x])); if (to.length) next.set(i.id, to); }
+  const reach = (from) => { const seen = new Set(); const stack = [...(next.get(from) ?? [])]; while (stack.length) { const x = stack.pop(); if (seen.has(x)) continue; seen.add(x); stack.push(...(next.get(x) ?? [])); } return seen; };
+  const reaches = new Map([...next.keys()].map((id) => [id, reach(id)])); const done = new Set(); const out = [];
+  for (const id of [...next.keys()].sort()) {
+    if (done.has(id) || !reaches.get(id).has(id)) continue;
+    const c = [...next.keys()].filter((x) => x === id || (reaches.get(id).has(x) && reaches.get(x)?.has(id))).sort(); c.forEach((x) => done.add(x)); out.push(c);
+  }
+  return out;
+}
 export async function testTask(ctx, id) {
   const it = ctx.state.items[id]; const s = scoped(ctx, it); ensureWorkspace(s, it);
+  // In the shared folder the checks run on exactly the content the task is committed with (ext2 ii). The copy stays until the
+  // results are recorded, because recording reads the selection's files.
+  if (!it.workspace && (s.state.snapshots[it.snapshot]?.files?.length ?? 0) > 0) {
+    const copy = openTaskCopy(s, it);
+    try {
+      const selection = taskSelection(s, it, { complete: true, copy });
+      const results = await runChecks(s, { dir: copy.dir, selection, item: it });
+      if (ctx.state.items[id].snapshot !== it.snapshot) return null;
+      await checkTogether(s, it, selection, results); // two tasks that wait for each other (FO-4)
+      if (ctx.state.items[id].snapshot !== it.snapshot) return null;
+      return recordTests(ctx, id, selection, results);
+    } finally { copy.close(); }
+  }
   const selection = taskSelection(s, it, { complete: true });
   let results = await runChecks(s, { dir: taskDir(ctx, it), selection, item: it });
   // Usually another task changed a shared file and the next try is quiet. When it never is, the check itself writes to the project.
@@ -372,7 +472,7 @@ export async function advance(ctx, { takeover = false } = {}) {
 export function reportStalled(ctx) {
   const d0 = ctx.state;
   if (ctx.gitBusy || !running(d0) || ctx.config.mode === 'advisory' || restricted(d0, 'agents') || restricted(d0, 'commits') || activeWorkers(d0).length || pendingTests(d0).length || startable(ctx, d0).length || Object.values(d0.approvals).some((a) => a.status === 'pending')) return [];
-  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !heldBy(d0, i) && !waitsFor(ctx, d0, i).length && !openGates(d0, i).length && !openBlockers(d0).some((b) => b.item === i.id) && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
+  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !heldBy(d0, i) && !waitsFor(ctx, d0, i).length && !checkWaitOf(d0, i).length && !i.contentIn && !openGates(d0, i).length && !openBlockers(d0).some((b) => b.item === i.id) && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
   if (!stuck.length) return [];
   return ctx.store.transact((d, emit) => stuck.map((i) => {
     const why = isVerified(i) ? [waitsFor(ctx, d, i).length ? `it waits for ${waitsFor(ctx, d, i).join(', ')} to be committed, because it uses files of ${waitsFor(ctx, d, i).length > 1 ? 'them' : 'it'}` : 'it is verified but was not committed'] : verificationProblems(scoped(ctx, i), d, i).map((p) => p.text);

@@ -154,5 +154,5 @@ test('AR-7: clean reviews that never finish the task end in a blocker at the rou
   // With a limit of one round, the security review a high-risk task still needs after a clean first review is not started.
   const one = makeProject(t, { settings: { review: { minReviews: 1, maxRounds: 1 } } }); start(one.ctx, [task('T1', { risk: 'high' })]); await drive(one.ctx);
   assert.equal(reviews(one.ctx).length, 1); assert.notEqual(one.ctx.state.items.T1.delivery, 'committed');
-  assert.ok(Object.values(one.ctx.state.blockers).some((b) => b.item === 'T1' && b.status === 'open' && /still needs another review/.test(b.title)));
+  assert.ok(Object.values(one.ctx.state.blockers).some((b) => b.item === 'T1' && b.status === 'open' && /1 review cycle ran and the task still needs another review/.test(b.title) && b.recommended === 'Allow another review'));
 });

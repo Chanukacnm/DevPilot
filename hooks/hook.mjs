@@ -14,7 +14,7 @@ import { PR_PATH, WEB_PROGRAMS, webRequestChange } from '../src/lib/webrequest.m
 import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
 import { activate, deliveryRestriction, releaseRestriction, restricted, restrictionText, userDeliveryRestriction } from '../src/lib/activation.mjs';
 import { TYPED_ONLY, closedText, looksLikeAnswer, parseAnswer, resolveApproval, typed, typedOnly, unclear } from '../src/lib/approvals.mjs';
-import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
+import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, ownerOf, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
 import { applyStage } from '../src/lib/bootstrap.mjs';
 import { applyInbox, recordWakeups, saveCheckpoint } from '../src/lib/engine.mjs';
 import { desktopNotices, takeNotices } from '../src/lib/notify.mjs';
@@ -772,6 +772,10 @@ const handlers = {
       const twin = !w.bound && Object.values(ctx.state.workers).some((x) => x.id !== w.id && x.agent === w.agent && x.toolUseId && ['reserved', 'running'].includes(x.status));
       if (item?.workspace && !rel.toLowerCase().startsWith(`${item.workspace}/`.toLowerCase())) return deny(!twin ? `Work on ${item.id} belongs in ${path.join(ctx.root, item.workspace)}. This file is outside it.` : 'Work only in the folder that your packet names. Read your packet first.');
       if (w.stage && !rel.toLowerCase().startsWith('.devpilot/docs/')) return deny('In this stage only documents in .devpilot/docs are written.');
+      // A file another task holds in the shared folder until its commit exists is refused when it is written (T8). A shell
+      // command is not parsed beforehand: what it changed is found after it, when the work is recorded and at the commit.
+      const owner = item && !item.workspace && !w.stage && !matchesAny(rel, item.files ?? []) ? ownerOf(ctx.state, item, rel) : null;
+      if (owner) return deny(`${rel} belongs to ${owner.id}, which is not committed yet, so ${item.id} does not change it. If ${item.id} needs a change there, say so in your summary and do not name the file in your result.`);
       return;
     }
     // Fetching or searching the web: refused only for an agent of DevPilot whose policy or specialization leaves it out.

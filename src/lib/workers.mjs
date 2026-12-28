@@ -12,12 +12,12 @@ import { loadSchema, validate } from './schema.mjs';
 import { PRIORITY, criticalPath, effectiveDeps, filesConflict, leaves } from './plan.mjs';
 import { isVerified, move, readiness, satisfiesDependents } from './lifecycle.mjs';
 import { approvalCheck } from './approvals.mjs';
-import { UNCHECKED, aboutPerformance, addFinding, findingsOf, isBlocking, readyToVerify, recordReview, reviewScope, setFinding } from './review.mjs';
+import { UNCHECKED, aboutPerformance, addFinding, findingsOf, foreignEdits, isBlocking, readyToVerify, recordReview, reviewScope, setFinding } from './review.mjs';
 import { draftsDir, leftBehind, openWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { gitLock } from './commit.mjs';
 import { writePacket } from './packets.mjs';
 import { prepareSources, useSources } from './context-packages.mjs';
-import { PERMANENT, addBlocker, classifyFailure } from './blockers.mjs';
+import { PERMANENT, addBlocker, classifyFailure, openBlockers, resolveBlocker } from './blockers.mjs';
 import { modelRequest, valueAt } from './config.mjs';
 import { loadPolicies } from './policy.mjs';
 import { isCapability, scoped } from './spaces.mjs';
@@ -56,6 +56,74 @@ export const owners = (d) => leaves(d.items).filter((i) => i.delivery === 'none'
 export function ownershipConflict(d, item) {
   return owners(d).find((o) => o.id !== item.id && isCapability(o) === isCapability(item) && filesConflict(o.files, item.files)) ?? null;
 }
+/**
+ * The other task that holds this file in the shared folder until its commit exists, or null (T8). The one definition of
+ * ownership for the write-time refusal, the snapshots and the checks: a verified task that is not committed keeps its files.
+ */
+export const ownerOf = (d, item, f) => owners(d).find((o) => o.id !== item.id && isCapability(o) === isCapability(item) && !o.workspace && matchesAny(f, o.files ?? [])) ?? null;
+/**
+ * Move files from one task to another while the task that holds them has no running agent (T8). Only the user or the
+ * coordinating session does this, with "devpilot files reassign"; agents cannot run that command. The uncommitted changes
+ * in the files then belong to the receiving task, which reviews and tests them as its own; the giving task is tested and
+ * reviewed again without them when they were part of its checked content.
+ */
+export function reassignFiles(ctx, d, emit, { files = [], from, to, reason } = {}) {
+  if (!String(reason ?? '').trim()) fail('NO_REASON', 'Say why the files move: --reason "<why>".');
+  const list = uniq(files.map((f) => toPosix(String(f)).replace(/^\.\//, '')).filter(Boolean));
+  if (!list.length) fail('NO_FILES', 'Name the files to move.');
+  const a = d.items[from]; const b = d.items[to]; const tasks = new Set(leaves(d.items).map((i) => i.id));
+  if (!a || !b) fail('UNKNOWN_TASK', `There is no task ${!a ? from : to}.`);
+  if (a.id === b.id) fail('SAME_TASK', `${a.id} holds these files already.`);
+  if (!tasks.has(a.id) || !tasks.has(b.id)) fail('NOT_A_TASK', 'Only tasks hold files, not the features above them.');
+  if (isCapability(a) !== isCapability(b) || a.workspace || b.workspace) fail('OTHER_SPACE', 'Files move only between tasks of the project that work in the shared folder.');
+  if (!owners(d).some((o) => o.id === a.id)) fail('NOT_HOLDING', `${a.id} holds no files now.`);
+  if (b.delivery !== 'none') fail('COMMITTED', `${b.id} is committed already. Give the files to a task that is not.`);
+  const running = activeWorkers(d).find((w) => w.item === a.id);
+  if (running) fail('OWNER_RUNNING', `${running.id} is working on ${a.id} now. Move the files after it finished.`);
+  for (const f of list) {
+    if (!(a.files ?? []).includes(f)) fail(matchesAny(f, a.files ?? []) ? 'BY_PATTERN' : 'NOT_OWNED', matchesAny(f, a.files ?? []) ? `${a.id} holds ${f} through a pattern. Replan the task's files instead.` : `${a.id} does not hold ${f}.`);
+    const third = owners(d).find((o) => ![a.id, b.id].includes(o.id) && isCapability(o) === isCapability(a) && !o.workspace && matchesAny(f, o.files ?? []));
+    if (third) fail('OWNED_ELSEWHERE', `${third.id} also holds ${f}.`);
+  }
+  const gone = new Set(list); const drop = (x) => (x ?? []).filter((f) => !gone.has(f));
+  a.files = drop(a.files); a.gave = uniq([...(a.gave ?? []), ...list]).slice(-300); if (a.reported) a.reported = drop(a.reported); if (a.edited) a.edited = drop(a.edited);
+  b.files = uniq([...(b.files ?? []), ...list]);
+  const snap = d.snapshots[a.snapshot]; let again = false;
+  if (snap?.files?.some((f) => gone.has(f)) && a.verification !== 'none') {
+    takeSnapshot(ctx, d, a, 'a file was reassigned'); if (a.verification !== 'testing') move(a, 'verification', 'testing', 'a file was reassigned', ctx.now()); again = true;
+  }
+  emit('task.files-reassigned', { item: b.id, from: a.id, to: b.id, files: list, reason: clip(reason, 500), by: ctx.session ?? null, summary: `${list.slice(0, 5).join(', ')} moved from ${a.id} to ${b.id}: ${clip(reason, 200)}. Their uncommitted changes are now part of ${b.id}${again ? `; ${a.id} is checked again without them` : ''}` });
+  return { files: list, from: a.id, to: b.id, again };
+}
+/** The tasks a check wait of this task still waits for: those that hold the files and are not committed yet (DP-037a). */
+/** The tasks of a run together and their content: a run together counts only for exactly these snapshots (FO-10). */
+export const togetherKey = (d, ids) => uniq(ids).sort().map((id) => `${id}@${d.items[id]?.snapshot ?? ''}`).join(',');
+export const checkWaitOf = (d, item) => (item.checkWait && item.checkWait.snapshot === item.snapshot ? item.checkWait.tasks.filter((id) => owners(d).some((o) => o.id === id)) : []);
+/** The content a file has for its owner: in the owner's snapshot, else in HEAD; null when it has none ("mode:id"). */
+export function ownerContent(ctx, d, owner, f) {
+  const snap = owner?.snapshot && d.snapshots[owner.snapshot];
+  if (snap?.files?.includes(f)) return ctx.git.blobs(snap.commit, [f]).get(f) ?? null;
+  try { return ctx.git.blobs('HEAD', [f]).get(f) ?? null; } catch { return null; }
+}
+/** The content of a file in the working tree as Git would store it, or null when it does not exist. */
+function workingContent(ctx, f) {
+  if (!fs.existsSync(path.join(ctx.root, f))) return null;
+  try { return ctx.git.text(['hash-object', '--', f]).trim(); } catch { return undefined; }
+}
+/**
+ * An edit in another task's file is undone when the file holds exactly the content it had for its owner again (DP-037c).
+ * The engine checks that itself: the finding is closed as verified, and the owner continues.
+ */
+export function closeStrays(ctx, d, emit) {
+  for (const f of Object.values(d.findings)) {
+    if (!String(f.key ?? '').startsWith('theirs:') || !SUPERSEDABLE_STRAY.has(f.status) || f.ref === undefined) continue;
+    const now = workingContent(ctx, f.file); if (now === undefined) continue;
+    if ((f.ref ? f.ref.split(':')[1] : null) !== now) continue;
+    setFinding(ctx, f, 'VERIFIED', `${f.file} holds only the content of ${f.owner ?? 'its owner'} again`); f.verification = { result: 'verified', evidence: 'The engine compared the file with the content of its owner', worker: null };
+    emit('finding.closed', { item: f.item, summary: `${f.id} is closed: the edit in ${f.file} is undone` });
+  }
+}
+const SUPERSEDABLE_STRAY = new Set(['OPEN', 'REOPENED', 'FIXED', 'DISPUTED']);
 /** The file locks of the shared folder: who holds which files, as the screens and docs/branches-and-workers.md describe. */
 export const fileLocks = (d) => owners(d).filter((o) => !isCapability(o) && !o.workspace).map((o) => ({ task: o.id, files: o.files ?? [] }));
 
@@ -83,8 +151,10 @@ export function candidates(ctx, d) {
   const rank = (i) => [PRIORITY[i.priority] ?? 2, -(path_.minutes.get(i.id) ?? 0), i.id];
   const sort = (list) => list.sort((a, b) => { const x = rank(a); const y = rank(b); for (let k = 0; k < 3; k++) if (x[k] !== y[k]) return x[k] < y[k] ? -1 : 1; return 0; });
   const open = all.filter((i) => !workerFor(d, i));
-  if (!restricted(d, 'edits')) for (const i of sort(open.filter((x) => x.verification === 'fixing'))) if (!held(i)) out.push({ role: 'fixer', item: i });
-  for (const i of sort(open.filter((x) => x.verification === 'review' && !readyToVerify(ctx, d, x)))) if (!held(i)) out.push({ role: 'reviewer', item: i });
+  // A task whose file holds another task's edit that is not undone yet waits: a fixer or a review would take that edit in (DP-037c).
+  const waits = (i) => foreignEdits(d, i).length > 0;
+  if (!restricted(d, 'edits')) for (const i of sort(open.filter((x) => x.verification === 'fixing'))) if (!held(i) && !waits(i)) out.push({ role: 'fixer', item: i });
+  for (const i of sort(open.filter((x) => x.verification === 'review' && !readyToVerify(ctx, d, x)))) if (!held(i) && !waits(i)) out.push({ role: 'reviewer', item: i });
   const build = sort(open.filter((x) => readiness(d, x, { approved, deps: effectiveDeps(d.items, x, all) }).ready)); const own = build.filter((x) => !isCapability(x)); const tools = build.filter(isCapability);
   // New tools are only worth making while project work is left, and they never push project work aside: second place at most.
   if (all.some((x) => !isCapability(x) && !isVerified(x) && x.hold?.kind !== 'deferred')) own.splice(1, 0, ...tools);
@@ -457,13 +527,15 @@ function recordWork(ctx, d, emit, item, w, result) {
     if (result.status === 'partial') fail('PARTIAL', 'The work is only partly done. Finish it, or report it as blocked with the reason.');
     item.reported = named(ctx, item, result);
     const snap = takeSnapshot(ctx, d, item, `built by ${w.id}`); noteLeftBehind(ctx, d, emit, item);
-    acceptOutside(ctx, d, emit, item, snap);
+    acceptOutside(ctx, d, emit, item, snap, w, result); missingChanges(ctx, d, emit, item, snap, result);
     if (item.impl === 'assigned') move(item, 'impl', 'in_progress', '', at);
     move(item, 'impl', 'implemented', `${snap.files.length} file(s)`, at);
     move(item, 'verification', 'testing', '', at);
     return { next: 'test' };
   }
-  // Fixer. What changed is measured from snapshots; the report only explains it.
+  // Fixer. What changed is measured from snapshots; the report only explains it. An undone edit in another task's file was
+  // checked by the engine first, because it is outside this task's snapshot (DP-037c).
+  closeStrays(ctx, d, emit);
   const open = findingsOf(d, item).filter((f) => ['OPEN', 'REOPENED'].includes(f.status) && isBlocking(ctx, f));
   const reported = new Map((result.fixes ?? []).map((f) => [f.finding, f]));
   // A fixer that could not go on says why; that reason is kept rather than asking for a report on every finding.
@@ -474,7 +546,7 @@ function recordWork(ctx, d, emit, item, w, result) {
   item.reported = uniq([...(item.reported ?? []), ...named(ctx, item, result)]).slice(-300);
   const snap = takeSnapshot(ctx, d, item, `fixed by ${w.id}`); noteLeftBehind(ctx, d, emit, item);
   const changed = snap.tree !== before.tree;
-  acceptOutside(ctx, d, emit, item, snap);
+  acceptOutside(ctx, d, emit, item, snap, w, result); missingChanges(ctx, d, emit, item, snap, result);
   const delta = changed ? ctx.git.changedBetween(before.commit, snap.commit) : [];
   for (const f of open) {
     const r = reported.get(f.id) ?? { result: 'not_fixed', explanation: clip(result.summary, 500), unreported: true }; f.attempts += 1;
@@ -491,6 +563,9 @@ function recordWork(ctx, d, emit, item, w, result) {
   const stuck = open.filter((f) => !UNCHECKED.has(f.status) && f.attempts >= ctx.config.review.attemptsPerFinding);
   if (stuck.length) return { next: 'escalate', reason: `${stuck.map((f) => f.id).join(', ')} could not be fixed in ${ctx.config.review.attemptsPerFinding} attempts${stopped ? `: ${clip(result.summary, 300)}` : ''}`, findings: stuck.map((f) => f.id) };
   if (!changed) {
+    // A finding shared with another task (FO-11) may be fixed by that task: the check runs again, with the other task's files,
+    // instead of asking this fixer once more. The attempt still counts, so a shared finding nobody fixes still escalates.
+    if (open.some((f) => f.source === 'test' && f.joint?.length)) { move(item, 'verification', 'testing', 'a finding shared with another task: checked again', at); return { next: 'test' }; }
     if (!open.length || !open.every((f) => UNCHECKED.has(f.status))) return { next: 'fix' };
     move(item, 'verification', 'review', 'a finding is disputed', at); return { next: 'review' };
   }
@@ -502,12 +577,15 @@ function recordWork(ctx, d, emit, item, w, result) {
  * Files changed outside the task's own list join it, and the reviewer checks why. In the shared folder that is not safe when
  * another task holds them, because both changes would mix. Separate working copies are merged later, with conflicts shown.
  */
-function acceptOutside(ctx, d, emit, item, snap) {
+function acceptOutside(ctx, d, emit, item, snap, w = null, result = {}) {
   // In the shared folder a file another task owns is never taken into this task's snapshot (workspace.mjs). When the agent
   // named it, it edited that task's file: a finding asks it to undo exactly its own edits there.
-  const theirs = item.workspace ? [] : (item.reported ?? []).filter((f) => !matchesAny(f, item.files) && !snap.outside.includes(f) && owners(d).some((o) => o.id !== item.id && isCapability(o) === isCapability(item) && filesConflict(o.files, [f])));
-  const open = new Set(findingsOf(d, item).filter((x) => ['OPEN', 'REOPENED'].includes(x.status)).map((x) => x.key));
-  for (const f of theirs) if (!open.has(`theirs:${f}`)) addFinding(ctx, d, emit, item, { key: `theirs:${f}`, severity: 'high', source: 'engine', category: 'scope', file: f, title: `Changed files that belong to another task: ${f}`, expected: 'Only files owned by this task change', actual: `${f} belongs to ${owners(d).find((o) => o.id !== item.id && filesConflict(o.files, [f]))?.id ?? 'another task'}, which is working in the same folder`, correction: `Undo only your own edits in ${f}, never by restoring it from Git, and do not name it in your result. If this task needs a change there, say so in your summary`, evidence: `Snapshot ${snap.id}` });
+  // Named in the result, or changed by the agent's shell commands while their owner had no agent running (DP-037c). The finding
+  // keeps the owner and the content the file had for it, so the engine can see when the edit is undone (closeStrays).
+  const theirs = item.workspace ? [] : uniq([...(item.reported ?? []), ...(item.edited ?? [])]).filter((f) => !matchesAny(f, item.files) && !snap.outside.includes(f) && ownerOf(d, item, f));
+  const open = new Set(findingsOf(d, item).filter((x) => ['OPEN', 'REOPENED', 'FIXED', 'DISPUTED'].includes(x.status)).map((x) => x.key));
+  if (theirs.length && item.edited) item.edited = item.edited.filter((f) => !theirs.includes(f));
+  for (const f of theirs) if (!open.has(`theirs:${f}`)) { const o = ownerOf(d, item, f); addFinding(ctx, d, emit, item, { key: `theirs:${f}`, owner: o.id, ref: ownerContent(ctx, d, o, f), severity: 'high', source: 'engine', category: 'scope', file: f, title: `Changed files that belong to another task: ${f}`, expected: 'Only files owned by this task change', actual: `${f} belongs to ${o.id}, which is working in the same folder`, correction: `Undo only your own edits in ${f}, never by restoring it from Git, and do not name it in your result. If this task needs a change there, say so in your summary`, evidence: `Snapshot ${snap.id}` }); }
   if (!snap.outside.length) return;
   const clash = snap.outside.filter((f) => owners(d).some((o) => o.id !== item.id && isCapability(o) === isCapability(item) && filesConflict(o.files, [f])));
   if (clash.length && !item.workspace) {
@@ -516,7 +594,30 @@ function acceptOutside(ctx, d, emit, item, snap) {
   }
   snap.outsideAccepted = true;
   item.files = uniq([...item.files, ...snap.outside]);
-  emit('task.files-added', { item: item.id, summary: `${item.id} also changed ${snap.outside.slice(0, 5).join(', ')}. The reviewer will check why` });
+  // Why each file joined, from the agent's own words: a fixer's explanation of the fix that names it, else its summary (T8).
+  const why = (f) => clip((result.fixes ?? []).filter((x) => (x.files ?? []).some((n) => toPosix(String(n)).endsWith(f))).map((x) => x.explanation).filter(Boolean).join('; ') || result.summary || '', 500);
+  const at = nowIso(ctx.now());
+  item.joined = [...(item.joined ?? []), ...snap.outside.map((file) => ({ file, reason: why(file), worker: w?.id ?? null, snapshot: snap.id, at }))].slice(-300);
+  emit('task.files-added', { item: item.id, files: snap.outside, reasons: Object.fromEntries(snap.outside.map((f) => [f, why(f)])), worker: w?.id ?? null, snapshot: snap.id, summary: `${item.id} also changed ${snap.outside.slice(0, 5).join(', ')}. The reviewer will check why` });
+}
+
+/**
+ * A file the agent's result names as changed whose change is not in the recorded content (ext2 iii): the task is not verified
+ * while it is missing, and a blocker names it. Files another task holds get their own finding, and ignored files theirs from
+ * the checks. The blocker closes by itself when a later snapshot holds the files.
+ */
+function missingChanges(ctx, d, emit, item, snap, result) {
+  if (item.workspace) return;
+  const ignored = (f) => { try { return ctx.git.zlist(['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--', f]).length > 0; } catch { return false; } };
+  // Not missing: a file an earlier snapshot of the task changed and that is restored now (the restoring is the change), and a
+  // file that already has a finding of its own (the user's draft in it, another task's, left out).
+  const before = new Set(Object.values(d.snapshots).filter((x) => x.item === item.id).flatMap((x) => x.files ?? []));
+  const known = new Set(findingsOf(d, item).filter((x) => SUPERSEDABLE_STRAY.has(x.status) && /^(?:mixed|unnamed|theirs|outside|ignored):/.test(x.key ?? '')).map((x) => x.key.replace(/^[a-z]+:/, '')));
+  const missing = named(ctx, item, result).filter((f) => !f.startsWith('.devpilot/') && !snap.files.includes(f) && !before.has(f) && !known.has(f) && !ownerOf(d, item, f) && !ignored(f));
+  const open = openBlockers(d).filter((b) => b.item === item.id && b.source === 'missing-change');
+  if (!missing.length) { for (const b of open) resolveBlocker(ctx, d, emit, b.id, { resolution: 'The named files are part of the task now', by: 'engine' }); return; }
+  if (open.some((b) => b.files?.join() === missing.join())) return;
+  addBlocker(ctx, d, emit, { item: item.id, kind: 'technical', source: 'missing-change', title: `${item.id} names ${missing.slice(0, 5).join(', ')} as changed, but the recorded content does not hold that change`, evidence: `Snapshot ${snap.id}`, options: ['Make or restore the change; the task is checked again', 'The file is not needed: continue without it', 'Put the task on hold'], recommended: 'Make or restore the change; the task is checked again' }).files = missing;
 }
 
 function noteLeftBehind(ctx, d, emit, item) {
@@ -528,10 +629,10 @@ function noteLeftBehind(ctx, d, emit, item) {
   if (left.length) { item.leftOut = uniq([...(item.leftOut ?? []), ...left]).slice(-100); emit('task.left-out', { item: item.id, summary: `${item.id} is committed without ${left.slice(0, 5).join(', ')}: changed while it ran, but not by its agent. Commit it yourself if it belongs to the change` }); }
 }
 
-export function escalate(ctx, d, emit, item, { reason, findings = [] }) {
+export function escalate(ctx, d, emit, item, { reason, findings = [], options = ['Give guidance and continue fixing', 'Change the approach or split the task', 'Put the task on hold'] }) {
   addBlocker(ctx, d, emit, {
     item: item.id, kind: 'technical', title: `${item.id}: ${reason}`, source: 'review', findings,
-    options: ['Give guidance and continue fixing', 'Change the approach or split the task', 'Put the task on hold'], recommended: 'Give guidance and continue fixing',
+    options, recommended: options[0],
   });
 }
 
@@ -542,20 +643,43 @@ export function recordTests(ctx, itemId, selection, results) {
     if (item.verification !== 'testing') return { next: null };
     // A visual difference becomes one finding per screen and width; the failed check it explains needs no finding of its own.
     const visual = visualProblems(d, item, results);
-    const bad = results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status) && !visual.covers.has(r.unit));
+    const failed = results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status) && !visual.covers.has(r.unit));
+    // A check that fails while it reaches another task's uncommitted file waits for that task instead of becoming a finding (DP-037a).
+    // When this task and the tasks it waits for wait for each other, the check ran again with their files (checkTogether).
+    // Failing there too, the missing files do not explain it: it is this task's finding. Passing there, they wait (FO-4, FO-10).
+    const foreign = failed.length ? selection.foreign?.(failed.map((r) => r.unit)) ?? [] : [];
+    const peers = new Set(selection.togetherWith ?? []);
+    const mutualOnly = (u) => selection.together?.[u]?.status === 'FAILED' && foreign.filter((w) => w.unit === u).every((w) => peers.has(w.owner));
+    // The tasks in that wait whose own checks failed too share the finding: the result alone does not say whose files are
+    // wrong (FO-11). Each fixer is told so, and the tasks are tested together again after the fixes.
+    const jointPeers = [...peers].filter((id) => { const p = d.items[id]; return p && p.verification === 'testing' && checkWaitOf(d, p).length > 0; });
+    const jointNote = (u) => { const t = selection.together[u]; return `Run together with the files of ${t.with.join(', ')}, it fails too (${t.evidence}), so their missing files do not explain it.${jointPeers.length ? ` The checks of ${jointPeers.join(', ')} fail on their own as well, so the cause may be in their files or in this task's: change only what is wrong in this task's files, and say so when nothing is` : ''}`; };
+    const waiting = foreign.filter((w) => !mutualOnly(w.unit)); const waitUnits = new Set(waiting.map((w) => w.unit));
+    // A check that loads a file of the user that Git does not have cannot pass in a check copy: the user is asked to commit the
+    // file (the blocker below), and the check runs again then. It is not the task's finding.
+    const userFiles = selection.outside?.user ?? [];
+    const needsUser = (u) => { if (!userFiles.length) return false; const s = selection.selected.find((x) => x.unit.id === u); const c = s && (selection.sharedGraph ?? selection.graph).closure(s.unit); return !!c && (c.uncertain || userFiles.some((f) => c.files.has(f))); };
+    const bad = failed.filter((r) => !waitUnits.has(r.unit) && !(selection.copy && needsUser(r.unit)));
     const problems = [
       ...visual.problems,
       // Routes the task serves against the approved API contract. Only checked for a supported framework.
       ...contractProblems(ctx, d, item, selection),
-      ...bad.map((r) => ({ key: `test:${r.unit}`, severity: 'high', title: `${r.unit}: ${r.note ?? 'the check fails'}`, expected: 'The check passes', actual: r.note ?? `The check ended with status ${r.status}`, evidence: `${r.evidence}: .devpilot/evidence/${r.evidence}.log`, tests: [r.unit] })),
+      ...bad.map((r) => ({ key: `test:${r.unit}`, severity: 'high', title: `${r.unit}: ${r.note ?? 'the check fails'}`, expected: 'The check passes', actual: r.note ?? `The check ended with status ${r.status}`, evidence: `${r.evidence}: .devpilot/evidence/${r.evidence}.log`, tests: [r.unit], ...(mutualOnly(r.unit) ? { correction: jointNote(r.unit), ...(jointPeers.length ? { joint: jointPeers } : {}) } : selection.copy ? { correction: 'The check ran in a check copy that holds only the committed files and this task\'s own files (and the folders of workspace.link). Ignored or untracked files, such as a local .env, are not there: if the check needs one, it fails there as it would on another computer' } : {}) })),
       ...selection.missing.map((m) => ({ key: `missing:${m}`, severity: 'high', title: `Required test ${m} does not exist`, expected: `${m} exists and passes`, actual: 'No such test was found', evidence: 'Test discovery' })),
       ...(selection.outside?.own ?? []).map((f) => ({ key: `outside:${f}`, severity: 'high', title: `${f} is used by the change but is not part of it`, expected: 'Every new file the change needs is part of its commit', actual: 'It exists only in the working folder, so the commit would not work for anybody else', correction: 'Name it in the files of your result if it belongs to the task, or stop using it', evidence: 'Imports of the changed files' })),
       ...(selection.ignored ?? []).map((f) => ({ key: `ignored:${f}`, severity: 'high', title: `${f} is left out by an ignore rule`, expected: 'Every file the task needs is part of the commit', actual: 'Git ignores it, so it would be missing for everybody else', correction: 'Move it to a place that is not ignored, or add an exception to .gitignore. Delete it if it is not needed', evidence: 'git ls-files --ignored' })),
       ...(!selection.selected.length && item.role !== 'documentation' && d.snapshots[item.snapshot].files.length ? [{ key: 'uncovered', severity: 'high', title: 'No test or check covers this change', expected: 'At least one automated check exercises the change', actual: 'Impact analysis found none', evidence: 'Test selection' }] : []),
     ];
     // Files of the user that the change needs: the user commits them, then the task is checked again.
-    const theirs = selection.outside?.user ?? []; item.after = uniq((selection.outside?.waits ?? []).map((w) => w.task)); item.afterFiles = uniq((selection.outside?.waits ?? []).map((w) => w.file));
-    if (item.after.length) emit('task.waits', { item: item.id, summary: `${item.id} is committed after ${item.after.join(', ')}: it uses ${(selection.outside.waits).map((w) => w.file).slice(0, 3).join(', ')}` });
+    // In a check copy another task's tracked change was not there. The commit does not need it when a check that passed there
+    // loads the importing file; otherwise the task is still committed after that task (DP-037b, FO-6).
+    const passed = results.filter((r) => ['PASSED', 'VALID_REUSED'].includes(r.status)).map((r) => selection.selected.find((s) => s.unit.id === r.unit)).filter(Boolean);
+    // Only what the check imports counts: a file it merely names (a path it reads, for example) is not loaded.
+    const imported = (start) => { const seen = new Set(); const queue = [start]; while (queue.length) { const x = queue.pop(); if (seen.has(x)) continue; seen.add(x); queue.push(...(selection.graph.direct(x).imports ?? [])); } return seen; };
+    const loaded = (from) => passed.some((s) => s.unit.file && imported(toPosix(s.unit.file)).has(from));
+    const waits = (selection.outside?.waits ?? []).filter((w) => !(selection.copy && w.tracked && loaded(w.from)));
+    const theirs = selection.outside?.user ?? []; item.after = uniq(waits.map((w) => w.task)); item.afterFiles = uniq(waits.map((w) => w.file));
+    if (item.after.length) emit('task.waits', { item: item.id, summary: `${item.id} is committed after ${item.after.join(', ')}: it uses ${waits.map((w) => w.file).slice(0, 3).join(', ')}` });
     if (theirs.length && !problems.length) {
       const b = addBlocker(ctx, d, emit, { item: item.id, kind: 'decision', source: 'outside', title: `${item.id} uses ${theirs.slice(0, 3).join(', ')}, which Git does not have and its agent did not write`, evidence: 'Test selection: imports of the change', options: ['Commit the file yourself; the task is then checked again', 'Put the task on hold'], recommended: 'Commit the file yourself; the task is then checked again' });
       b.files = theirs; return { next: 'blocked' };
@@ -571,7 +695,27 @@ export function recordTests(ctx, itemId, selection, results) {
       else f = addFinding(ctx, d, emit, item, { category: 'tests', ...p, source: 'test' });
       link(f);
     }
-    item.testing = { at, selected: selection.selected.length, total: selection.total, executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length, avoided: selection.total - selection.selected.length, selectionMs: selection.selectionMs, results: results.map((r) => ({ unit: r.unit, status: r.status, evidence: r.evidence, why: r.why ?? r.reason })) };
+    // FO-11: each task in the wait whose own check failed gets the same finding, and goes to its fixer instead of waiting.
+    const togetherFailed = failed.map((r) => r.unit).filter(mutualOnly);
+    if (togetherFailed.length) for (const id of jointPeers) {
+      // The peer's own waiting checks are its finding, with the evidence of the run together.
+      const p = d.items[id]; const t = selection.together[togetherFailed[0]]; const ev = togetherFailed.map((u) => selection.together[u].evidence).join(', ');
+      for (const u of p.checkWait.units ?? []) {
+        const key = `test:${u}`; const prior = findingsOf(d, p).find((f) => f.source === 'test' && f.key === key);
+        const fields = { title: `${u}: fails, and ${item.id}'s check fails together with this task's files too`, actual: `It fails in this task's check copy, where ${item.id}'s files are missing. Run with both tasks' files, ${togetherFailed.join(', ')} of ${item.id} fails as well (${ev})`, evidence: `${t.evidence}: .devpilot/evidence/${t.evidence}.log`, correction: `The checks of this task and of ${item.id} fail, also with both tasks' files, so the cause may be in this task's files or in ${item.id}'s: change only what is wrong in this task's files, and say so when nothing is`, joint: [item.id] };
+        if (prior) { setFinding(ctx, prior, prior.status === 'OPEN' ? 'OPEN' : 'REOPENED', fields.actual); Object.assign(prior, fields); }
+        else addFinding(ctx, d, emit, p, { category: 'tests', key, severity: 'high', expected: 'The check passes', tests: [u], ...fields, source: 'test' });
+      }
+      delete p.checkWait; move(p, 'verification', 'fixing', `its check and ${item.id}'s fail together`, ctx.now());
+    }
+    if (waiting.length) {
+      const tasks = uniq(waiting.map((w) => w.owner)); const files = uniq(waiting.map((w) => w.file)); const was = item.checkWait;
+      // A run together is remembered for exactly these snapshots: the engine asks for one again only when one of them changes.
+      const together = selection.togetherWith ? { with: selection.togetherWith, key: togetherKey(d, [item.id, ...selection.togetherWith]) } : was?.snapshot === item.snapshot && was.together ? { ...was.together } : null;
+      item.checkWait = { tasks, files: files.slice(0, 50), units: [...waitUnits].slice(0, 50), snapshot: item.snapshot, since: was?.snapshot === item.snapshot ? was.since : at, ...(together ? { together: { with: together.with, key: together.key } } : {}) };
+      if (!was || was.snapshot !== item.snapshot || was.tasks.join() !== tasks.join()) emit('task.waits', { item: item.id, tasks, files, summary: `${item.id} waits for ${tasks.join(', ')}: ${[...waitUnits].slice(0, 3).join(', ')} fail${waitUnits.size === 1 ? 's' : ''} while ${files.slice(0, 3).join(', ')} hold${files.length === 1 ? 's' : ''} uncommitted changes of ${tasks.join(', ')}. Checked again when ${tasks.length === 1 ? 'it is' : 'they are'} committed or give the files up` });
+    } else delete item.checkWait;
+    item.testing = { at, selected: selection.selected.length, total: selection.total, executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length, avoided: selection.total - selection.selected.length, selectionMs: selection.selectionMs, results: results.map((r) => ({ unit: r.unit, status: r.status, evidence: r.evidence, why: waitUnits.has(r.unit) ? `waits for ${uniq(waiting.filter((w) => w.unit === r.unit).map((w) => w.owner)).join(', ')}` : r.why ?? r.reason })) };
     const t = d.meta.testTotals ?? { executed: 0, reused: 0, avoided: 0, ms: 0 };
     d.meta.testTotals = { executed: t.executed + item.testing.executed, reused: t.reused + item.testing.reused, avoided: t.avoided + item.testing.avoided, ms: t.ms + results.reduce((s, r) => s + (r.durationMs ?? 0), 0) };
     emit('task.tested', { item: item.id, summary: `${item.id}: ${item.testing.executed} check(s) run, ${item.testing.reused} reused, ${problems.length} problem(s)` });
@@ -579,7 +723,9 @@ export function recordTests(ctx, itemId, selection, results) {
     // A visual difference within three times the threshold blocks only when the severity setting says so. One that does not
     // block is not sent to a fixer (who would have nothing to fix); the reviewers and the user see it.
     const blocking = problems.filter((p) => isBlocking(ctx, { source: 'test', ...p }));
-    if (!blocking.length || item.cycle === 0) { move(item, 'verification', 'review', '', ctx.now()); return { next: 'review' }; }
+    // A task never goes to review while a check waits: it stays in testing until the wait ends, unless something else needs fixing.
+    if (waiting.length && !blocking.length) return { next: 'wait' };
+    if (!waiting.length && (!blocking.length || item.cycle === 0)) { move(item, 'verification', 'review', '', ctx.now()); return { next: 'review' }; }
     const stuck = findingsOf(d, item).filter((f) => f.source === 'test' && ['OPEN', 'REOPENED'].includes(f.status) && isBlocking(ctx, f) && f.attempts >= ctx.config.review.attemptsPerFinding);
     move(item, 'verification', 'fixing', `${blocking.length} failing check(s)`, ctx.now());
     if (stuck.length) { escalate(ctx, d, emit, item, { reason: `${stuck.map((f) => f.id).join(', ')} still fail after ${ctx.config.review.attemptsPerFinding} attempts`, findings: stuck.map((f) => f.id) }); return { next: 'escalate' }; }

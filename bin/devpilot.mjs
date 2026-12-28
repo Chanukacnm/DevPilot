@@ -27,7 +27,7 @@ import { handOff, syncTeam } from '../src/lib/team.mjs';
 import { scanRepository } from '../src/lib/identity.mjs';
 import { askToAcceptRisk, findingsOf, reviewsOf } from '../src/lib/review.mjs';
 import { askToAcceptStageFindings, carryStageFindings, resolveStageFinding, stageFinding, stageFindings, stageFindingsText, stageFindingsView } from '../src/lib/stage-findings.mjs';
-import { GIT_BUSY } from '../src/lib/workers.mjs';
+import { GIT_BUSY, fileLocks, reassignFiles } from '../src/lib/workers.mjs';
 import { writeDocuments } from '../src/lib/documents.mjs';
 import { exportProfile, loadProfile, shippedProfiles } from '../src/lib/profiles.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
@@ -202,6 +202,13 @@ const commands = {
     if (!guardOf(ctx.config, branch)) return print(`"${branch}" is not protected, so no approval is needed.`);
     const a = ctx.store.transact((d, emit) => askBranchApproval(ctx, d, emit, action, branch, { force: true }));
     return print(a ? `Waiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer counts` : `${action === 'push' ? 'Pushing' : 'Committing on'} "${branch}" is allowed already.`);
+  },
+  files() {
+    const ctx = project(); const sub = words[0] ?? 'list'; need(['list', 'reassign'].includes(sub), '"list" or "reassign <file...> --from <task> --to <task> --reason <why>"');
+    if (sub === 'list') { const l = fileLocks(ctx.state); return show(l, l.map((x) => `${x.task}: ${x.files.join(', ') || 'no files'}`).join('\n') || 'No task holds files now'); }
+    claimCoordinator(ctx);
+    const r = ctx.store.transact((d, emit) => reassignFiles(ctx, d, emit, { files: words.slice(1), from: need(str(flags.from), '--from <task>'), to: need(str(flags.to), '--to <task>'), reason: need(str(flags.reason), '--reason <why>') }));
+    return show(r, `Moved ${r.files.join(', ')} from ${r.from} to ${r.to}.${r.again ? ` ${r.from} is tested and reviewed again without them.` : ''}`);
   },
   approvals() { const ctx = project(); const l = Object.values(ctx.state.approvals).filter((a) => flags.all || a.status === 'pending'); show(l, l.map((a) => `${a.id} [${a.status}${a.supersededBy ? ` by ${a.supersededBy}` : ''}] ${a.title}${a.replaces ? ` (replaces ${a.replaces})` : ''}\n${a.details.map((x) => `  - ${x}`).join('\n')}${a.contradicts ? `\n  ! It names "${a.contradicts.option}", but ${a.contradicts.decision} was answered: ${a.contradicts.answer}` : ''}`).join('\n') || 'Nothing is waiting for an answer'); },
   // A pending request is withdrawn (it allows nothing) or asked again as a new request; both keep the history (DP-027).
@@ -419,6 +426,7 @@ Control     pause, stop, resume [--takeover], activate [disable <plugin>], deact
             restrict clear <R-n> --evidence "<seen>" | restrict release <R-n> --reason "<why>" (the user types the approval)
 Questions   approvals, decisions, decision add, gate request|remove <ID>, blockers, blocker add|analyse|resolve
 Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
+            files [list], files reassign <file>... --from <task> --to <task> --reason "<why>" (only while the task holding them has no running agent)
 Delivery    delivery [check | retry | amend | accept]
 Branch      branch [status], branch adopt (continue on the checked-out branch), branch allow-protected [commit|push], branch allow-worktrees (each asks for your typed approval; DevPilot never creates or switches branches)
 Own tools   capabilities, capability run|rollback|off|export

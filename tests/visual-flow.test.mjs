@@ -43,7 +43,8 @@ function screenProject(t, { viewports = [400, 200], review = {} } = {}) {
   start(ctx, [task('T1', { role: 'frontend', screens: ['S-1'], components: ['C-1'], files: ['src/t1.mjs', 'tests/t1.test.mjs', 'src/ui.css'] })]);
   return { root, ctx };
 }
-const builderWith = (css) => (a) => { const r = defaults.builder(a); write(a.dir, 'src/ui.css', css); return { ...r, files: ['src/t1.mjs', 'tests/t1.test.mjs', 'src/ui.css'] }; };
+// The stylesheet is named only when it changes: a file named as changed that keeps its content holds the task back (T8, ext2 iii).
+const builderWith = (css) => (a) => { const r = defaults.builder(a); write(a.dir, 'src/ui.css', css); return { ...r, files: ['src/t1.mjs', 'tests/t1.test.mjs', ...(css === 'diff=0\n' ? [] : ['src/ui.css'])] }; };
 const visualFindings = (ctx) => Object.values(ctx.state.findings).filter((f) => /^visual:/.test(f.key ?? ''));
 const visualRuns = (ctx) => Object.values(ctx.state.evidence).filter((e) => e.item === 'T1' && e.visual);
 
@@ -79,10 +80,10 @@ test('a must-fix visual difference goes to a fixer and closes when the screen ma
   // The dashboard shows the latest result of each width and serves the images that result names.
   const dash = await startDashboard(ctx, { port: 0 }); t.after(() => dash.close());
   const d = await (await fetch(`http://127.0.0.1:${dash.port}/api/design`)).json(); const s1 = d.visualResults['S-1'];
-  // In the shared project folder a task's check result is not bound to the committed tree, so the checks run once more on
-  // the branch after the commit (docs/branches-and-workers.md). That run is the newest, and the dashboard says so.
-  assert.deepEqual(s1.map((x) => [x.width, x.diffRatio, x.threshold, x.verdict, x.task]), [[400, 0, 0.02, 'pass', 'branch'], [200, 0, 0.02, 'pass', 'branch']]);
-  const newest = Object.values(ctx.state.evidence).filter((e) => e.visual).sort((a, b) => a.n - b.n).at(-1); assert.equal(newest.item, null, 'the newest visual run is the one on the branch');
+  // The task's checks ran in a check copy of exactly the content of its commit (T8, ext2 ii), so the branch check after the
+  // commit reuses that run instead of running again. It is the newest, and the dashboard names its task.
+  assert.deepEqual(s1.map((x) => [x.width, x.diffRatio, x.threshold, x.verdict, x.task]), [[400, 0, 0.02, 'pass', 'T1'], [200, 0, 0.02, 'pass', 'T1']], 'the branch check reused the run on the committed content (T8, ext2 ii)');
+  const newest = Object.values(ctx.state.evidence).filter((e) => e.visual).sort((a, b) => a.n - b.n).at(-1); assert.equal(newest.item, 'T1', 'the newest visual run is the task\'s, which the branch check reused');
   assert.ok(s1.every((x) => !Number.isNaN(Date.parse(x.at)))); assert.equal(s1[0].run, path.posix.basename(newest.visual.out)); assert.deepEqual(Object.keys(s1[0].files).sort(), ['actual', 'expected']);
   const img = await fetch(`http://127.0.0.1:${dash.port}${s1[0].files.actual}`); assert.equal(img.status, 200); assert.equal(img.headers.get('content-type'), 'image/png');
   assert.deepEqual(Buffer.from(await img.arrayBuffer()), fs.readFileSync(path.join(root, newest.visual.results[0].actual)));

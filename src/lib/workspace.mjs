@@ -6,10 +6,10 @@
 //           copy, made by an earlier version or under that approval, keeps it until it is committed.
 import fs from 'node:fs';
 import path from 'node:path';
-import { fail, findSecrets, matchesAny, nowIso, sha256, uniq } from './util.mjs';
-import { homeDir, isCapability } from './spaces.mjs';
+import { fail, findSecrets, matchesAny, nowIso, sha256, shortId, toPosix, uniq } from './util.mjs';
+import { homeDir } from './spaces.mjs';
 import { isVerified } from './lifecycle.mjs';
-import { ACTIVE, owners } from './workers.mjs';
+import { ownerOf } from './workers.mjs';
 import { taskStrategy, worktreesAllowed } from './branch-policy.mjs';
 
 const ISOLATION = 'Making a separate working copy needs your approval of task worktrees: devpilot branch allow-worktrees';
@@ -166,13 +166,18 @@ function removeDir(ctx, dir) {
 const checksRoot = (ctx) => path.join(ctx.root, '.devpilot', 'checks');
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 
+/** The check copies this process has open. One it could not delete (a process still uses it) is removed by a later clean-up. */
+const OPEN_COPIES = new Set();
 /** Make a check copy of a commit. Returns its folder. Copies left behind by a process that ended are removed first. */
 export function openCheckCopy(ctx, commit) {
   const top = checksRoot(ctx); fs.mkdirSync(top, { recursive: true });
-  for (const name of fs.readdirSync(top)) { const pid = Number(name.split('-').at(-1)); if (pid && pid !== process.pid && !alive(pid)) closeCheckCopy(ctx, path.join(top, name)); }
-  const dir = path.join(top, `${commit.slice(0, 10)}-${process.pid}`);
+  // <commit>-<process>-<id>: each call has its own copy, so two checks of the same commit in one process do not remove each
+  // other's (T8). A copy of a process that ended is removed; older names end in the process ID.
+  // A copy of this process that is no longer open is one it could not delete before (FO-5).
+  for (const name of fs.readdirSync(top)) { const dir = path.join(top, name); const pid = Number(/^[^-]+-(\d+)(?:-[^-]+)?$/.exec(name)?.[1]); if (pid && (pid === process.pid ? !OPEN_COPIES.has(dir) : !alive(pid))) closeCheckCopy(ctx, dir); }
+  const dir = path.join(top, `${commit.slice(0, 10)}-${process.pid}-${shortId(4).replace(/[^a-z0-9]/gi, 'x')}`);
   if (fs.existsSync(dir)) closeCheckCopy(ctx, dir);
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true }); OPEN_COPIES.add(dir);
   const git = ctx.git.at(dir); git.run(['init', '--quiet']);
   const objects = path.resolve(ctx.root, ctx.git.text(['rev-parse', '--git-common-dir']), 'objects');
   fs.writeFileSync(path.join(dir, '.git', 'objects', 'info', 'alternates'), `${slash(objects)}\n`);
@@ -184,11 +189,57 @@ export function openCheckCopy(ctx, commit) {
   return dir;
 }
 
-/** Delete a check copy. Shared links are removed first, so the folders they lead to stay untouched. */
+/**
+ * The content a task in the shared folder is committed with (ext2 ii): HEAD with the task's snapshot files as whole files,
+ * which is what its commit holds. Its checks run on exactly this, never on other tasks' uncommitted files.
+ */
+export function commitContent(ctx, item) {
+  const snap = ctx.state.snapshots[item.snapshot]; const head = ctx.git.head();
+  if (head === snap.base) return { commit: snap.commit, tree: snap.tree };
+  const blobs = ctx.git.blobs(snap.commit, snap.files); const gone = snap.files.filter((f) => !blobs.has(f));
+  const tree = ctx.git.withIndex((env) => {
+    ctx.git.run(['read-tree', head], { env });
+    if (gone.length) ctx.git.run(['update-index', '--force-remove', '-z', '--stdin'], { env, input: `${gone.join('\0')}\0` });
+    const info = [...blobs].map(([f, v]) => { const [mode, id] = v.split(':'); return `${mode} ${id}\t${f}`; });
+    if (info.length) ctx.git.run(['update-index', '-z', '--index-info'], { env, input: `${info.join('\0')}\0` });
+    return ctx.git.text(['write-tree'], { env });
+  });
+  return { tree, commit: ctx.git.commitTree(tree, [head], `Check copy of ${snap.id}\n`, AUTHOR) };
+}
+/**
+ * The content `item` is committed with, with the snapshot files of `others` added as whole files: what their commits hold
+ * together. A check that fails for two tasks that each wait for the other runs once on this (FO-4).
+ */
+export function combinedContent(ctx, item, others) {
+  const own = commitContent(ctx, item);
+  const tree = ctx.git.withIndex((env) => {
+    ctx.git.run(['read-tree', own.tree], { env });
+    for (const o of others) {
+      const snap = ctx.state.snapshots[o.snapshot]; const blobs = ctx.git.blobs(snap.commit, snap.files); const gone = snap.files.filter((f) => !blobs.has(f));
+      if (gone.length) ctx.git.run(['update-index', '--force-remove', '-z', '--stdin'], { env, input: `${gone.join('\0')}\0` });
+      const info = [...blobs].map(([f, v]) => { const [mode, id] = v.split(':'); return `${mode} ${id}\t${f}`; });
+      if (info.length) ctx.git.run(['update-index', '-z', '--index-info'], { env, input: `${info.join('\0')}\0` });
+    }
+    return ctx.git.text(['write-tree'], { env });
+  });
+  return { tree, commit: ctx.git.commitTree(tree, [ctx.git.head()], `Check copy of ${item.snapshot} with ${others.map((o) => o.snapshot).join(', ')}\n`, AUTHOR) };
+}
+/** A check copy of the content the task is committed with. close() removes it. */
+export function openTaskCopy(ctx, item) {
+  const c = commitContent(ctx, item); const dir = openCheckCopy(ctx, c.commit);
+  return { ...c, dir, close: () => closeCheckCopy(ctx, dir) };
+}
+
+/**
+ * Delete a check copy. Shared links are removed first, so the folders they lead to stay untouched. A copy that cannot be
+ * deleted now (on Windows, a process a check left running may still use it) is left for a later clean-up: the check's
+ * result stands, and nothing is thrown (FO-5). Returns whether it is gone.
+ */
 export function closeCheckCopy(ctx, dir) {
-  if (!fs.existsSync(dir)) return;
+  OPEN_COPIES.delete(dir);
+  if (!fs.existsSync(dir)) return true;
   try { unlinkShared(ctx, dir); } catch { /* its files are gone already */ }
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); return true; } catch { return false; }
 }
 
 /** Ignored files that Git would delete without a trace. Build output and caches listed in workspace.disposable are fine to lose. */
@@ -231,8 +282,31 @@ export function changedFiles(ctx, item) {
     const committed = git.head() === item.base ? [] : git.changedBetween(item.base, 'HEAD'); const links = ctx.config.workspace.link;
     return uniq([...dirty, ...committed]).filter((f) => !links.some((l) => f === l || f.startsWith(`${l}/`) || (!l.includes('/') && f.split('/').includes(l)))).sort();
   }
-  const known = item.snapshot ? ctx.state.snapshots[item.snapshot]?.files ?? [] : [];
-  return uniq([...dirty.filter((f) => outsideState(f) && (matchesAny(f, item.files) || strayed(ctx, item, f))), ...known]).sort();
+  // Files the task gave to another task (devpilot files reassign) are no longer carried over from its last snapshot (T8).
+  const known = (item.snapshot ? ctx.state.snapshots[item.snapshot]?.files ?? [] : []).filter((f) => !(item.gave ?? []).includes(f) || matchesAny(f, item.files));
+  return uniq([...dirty.filter((f) => outsideState(f) && (matchesAny(f, item.files) || strayed(ctx, item, f))), ...known, ...committedElsewhere(ctx, item).map((x) => x.file)]).sort();
+}
+
+/**
+ * Files of the task that a commit DevPilot did not make for another verified task changed since the task began (ext2 iv):
+ * the user's own commit, for example. They stay in the task's snapshot, so the reviewer sees them as part of the task.
+ * The task's own interrupted commit (its trailer) counts too. Returns [{ file, commits }].
+ */
+export function committedElsewhere(ctx, item) {
+  if (item.workspace || !item.base || !(item.files ?? []).length) return [];
+  let head; try { head = ctx.git.head(); } catch { return []; }
+  if (!head || head === item.base) return [];
+  let files; try { files = ctx.git.changedBetween(item.base, 'HEAD').filter((f) => matchesAny(f, item.files) && outsideState(f)); } catch { return []; }
+  if (!files.length) return [];
+  const others = new Set(Object.values(ctx.state.commits ?? {}).filter((c) => c.item && c.item !== item.id && c.status === 'verified').map((c) => c.sha));
+  const out = new Map();
+  const text = ctx.git.text(['log', '--no-show-signature', '--no-renames', '--format=%x1e%H%x1f%(trailers:key=DevPilot-Task,valueonly,separator=%x2C)', '--name-only', `${item.base}..HEAD`, '--', ...files]);
+  for (const rec of text.split('\x1e').slice(1)) {
+    const [first, ...names] = rec.split('\n'); const [sha] = first.split('\x1f');
+    if (others.has(sha)) continue;
+    for (const f of names.map((n) => toPosix(n.trim())).filter((n) => files.includes(n))) out.set(f, [...(out.get(f) ?? []), sha]);
+  }
+  return [...out].map(([file, commits]) => ({ file, commits }));
 }
 
 /**
@@ -242,11 +316,8 @@ export function changedFiles(ctx, item) {
  */
 function strayed(ctx, item, f) {
   if (!item.opened || !(item.reported ?? []).includes(f) || item.before?.[f] !== undefined) return false;
-  return !ownedByBusy(ctx, item, f);
-}
-function ownedByBusy(ctx, item, f) {
-  const d = ctx.state; const busy = (o) => Object.values(d.workers).some((w) => w.item === o.id && ['builder', 'fixer'].includes(w.role) && (ACTIVE.has(w.status) || w.endedAt >= item.opened));
-  return owners(d).some((o) => o.id !== item.id && isCapability(o) === isCapability(item) && matchesAny(f, o.files) && busy(o));
+  // A file another task holds until its commit exists is never taken, also when that task is idle or verified (T8).
+  return !ownerOf(ctx.state, item, f);
 }
 
 /**
@@ -259,7 +330,7 @@ export function leftBehind(ctx, item) {
   if (item.workspace || !item.opened) return { mixed: [], unnamed: [], others: [] };
   const mixed = []; const unnamed = []; const others = [];
   for (const { file: f, code } of ctx.git.dirty()) {
-    if (!outsideState(f) || matchesAny(f, item.files) || ownedByBusy(ctx, item, f)) continue;
+    if (!outsideState(f) || matchesAny(f, item.files) || ownerOf(ctx.state, item, f)) continue;
     const was = item.before?.[f]; if (was !== undefined && was === signature(ctx.root, f)) continue;
     const edited = (item.edited ?? []).includes(f);
     if ((item.reported ?? []).includes(f) || (edited && was !== undefined)) { if (was !== undefined) mixed.push(f); } else if (code !== '??' && was === undefined) (edited ? unnamed : others).push(f);
@@ -282,7 +353,8 @@ export function takeSnapshot(ctx, draft, item, label) {
   const commit = ctx.git.commitTree(tree, [item.base], `Snapshot ${id}: ${label}\n`, AUTHOR);
   ctx.git.run(['update-ref', `refs/devpilot/snapshots/${item.id}/${n}`, commit]);
   const real = ctx.git.changedBetween(item.base, commit).sort();
-  const snap = { id, item: item.id, n, base: item.base, commit, tree, files: real, outside: real.filter((f) => !matchesAny(f, item.files)), label, at: nowIso(ctx.now()) };
+  const elsewhere = committedElsewhere(ctx, item).filter((x) => real.includes(x.file));
+  const snap = { id, item: item.id, n, base: item.base, commit, tree, files: real, outside: real.filter((f) => !matchesAny(f, item.files)), ...(elsewhere.length ? { elsewhere } : {}), label, at: nowIso(ctx.now()) };
   draft.snapshots[id] = snap;
   item.snapshot = id;
   return snap;

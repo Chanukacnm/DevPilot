@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ImpactGraph, frontendChanges } from './impact.mjs';
 import { clip, fail, hashOf, insideRoot, matchesAny, nowIso, redact, sha256, shortId, toPosix, uniq } from './util.mjs';
-import { leftOut, taskDir } from './workspace.mjs';
+import { closeCheckCopy, combinedContent, leftOut, openCheckCopy, taskDir } from './workspace.mjs';
 import { sensitiveFiles } from './review.mjs';
 import { leaves } from './plan.mjs';
 import { ARTIFACT_DIR, approvedVersion, artifactFile, readManifest, refsOf } from './artifacts.mjs';
@@ -19,6 +19,7 @@ import { pruneVisualRuns } from './retention.mjs';
 import { relatedTests } from './graph.mjs';
 import { classifyFailure, flakyEvidence, mayRetry, recordFlaky, retrySettings, runOutcome } from './test-reliability.mjs';
 import { ownEnv } from './git.mjs';
+import { checkWaitOf, ownerOf } from './workers.mjs';
 
 const OUTPUT_LIMIT = 2 * 1024 * 1024;
 
@@ -344,7 +345,7 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
     fs.mkdirSync(path.join(ctx.root, '.devpilot', 'evidence'), { recursive: true });
     fs.writeFileSync(path.join(ctx.root, log), `$ ${s.unit.command.join(' ')}\n${r.output}\n[exit ${r.exitCode}${r.note ? `: ${r.note}` : ''}]\n`);
     d.evidence[id] = {
-      id, n, unit: s.unit.id, kind: s.unit.kind, item: item?.id ?? null, cycle: item?.cycle ?? null, purpose, acceptance: (d.items[item?.id]?.acceptance ?? []).map((a) => a.id), findings: relatedFindings(d, item, s.unit), phase: purpose === 'delivery' ? 'delivery suite' : failedBefore ? 'corrected or repeated run' : 'first run', reason: s.reason, command: s.unit.command.join(' '),
+      id, n, unit: s.unit.id, kind: s.unit.kind, item: item?.id ?? null, cycle: item?.cycle ?? null, purpose, acceptance: (d.items[item?.id]?.acceptance ?? []).map((a) => a.id), findings: relatedFindings(d, item, s.unit), phase: purpose === 'delivery' ? 'delivery suite' : purpose === 'together' ? 'run together with the files of another task' : failedBefore ? 'corrected or repeated run' : 'first run', reason: s.reason, command: s.unit.command.join(' '),
       commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, environment: environmentOf(ctx.config, s.unit), status: r.status, state: r.status === 'CHANGED' ? 'REQUIRES_RETEST' : r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, ...(r.elapsedMs != null ? { elapsedMs: r.elapsedMs } : {}), ...(r.overBudgetMs ? { overBudgetMs: r.overBudgetMs } : {}), log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
       ...(r.visual ? { visual: r.visual } : {}),
       // A run that DevPilot's own total time budget cut short keeps its result and says so: it is no evidence about the check.
@@ -408,14 +409,19 @@ function outsideImports(ctx, item, graph, files) {
   const out = { own: [], user: [], waits: [] }; if (!files.length) return out;
   const tracked = new Set(ctx.git.at(taskDir(ctx, item)).zlist(['ls-tree', '-r', '-z', '--name-only', 'HEAD']).map(toPosix)); // staged is not committed
   const mine = new Set(files); const seen = new Set(); const edited = new Set(item.edited ?? []);
+  // A tracked file with uncommitted changes of another task that holds it counts like a new one: the commit may need them (DP-037b).
+  // In a check copy the committed version of such a file is used: recordTests drops the wait when a check that passed there
+  // loads the importing file (FO-6), because then the commit works without the change.
+  const changed = item.workspace ? new Set() : new Set(ctx.git.dirty().map((x) => toPosix(x.file)));
+  const heldChange = (x) => changed.has(x) && ownerOf(ctx.state, item, x);
   // Only tasks that do work: a task split into smaller ones names their files too, but commits nothing itself.
   const other = (x) => leaves(ctx.state.items).find((o) => o.id !== item.id && o.files?.length && matchesAny(x, o.files) && !['committed', 'merged'].includes(o.delivery));
   for (const f of files) {
     const d = graph.direct(f);
     for (const x of d.deps) {
-      if (seen.has(x) || tracked.has(x) || mine.has(x) || x.startsWith('.devpilot/') || !(d.imports.has(x) || edited.has(x))) continue; seen.add(x);
+      if (seen.has(x) || (tracked.has(x) && !heldChange(x)) || mine.has(x) || x.startsWith('.devpilot/') || !(d.imports.has(x) || edited.has(x))) continue; seen.add(x);
       const o = other(x);
-      if (o) out.waits.push({ file: x, task: o.id });
+      if (o) out.waits.push({ file: x, task: o.id, from: f, ...(tracked.has(x) ? { tracked: true } : {}) });
       else if (item.workspace || edited.has(x)) out.own.push(x);
       else out.user.push(x); // in the shared folder: there before the task, or made by somebody the plugin cannot see
     }
@@ -423,13 +429,78 @@ function outsideImports(ctx, item, graph, files) {
   return out;
 }
 
+/**
+ * Checks whose import closure reaches a file with uncommitted changes of another task that holds it (DP-037a). Their
+ * failure is not this task's: they wait until that task is committed or gives the file up. An uncertain closure counts as
+ * reaching every such file, so it waits rather than blaming this task. Returns [{ unit, file, owner }].
+ */
+export function foreignClosure(ctx, item, selection, units) {
+  if (item.workspace || !units.length) return [];
+  const own = new Set(ctx.state.snapshots[item.snapshot]?.files ?? []);
+  const held = ctx.git.dirty().map((x) => ({ file: toPosix(x.file), untracked: x.code === '??' })).filter((x) => !own.has(x.file)).map((x) => ({ ...x, owner: ownerOf(ctx.state, item, x.file)?.id })).filter((x) => x.owner);
+  if (!held.length) return [];
+  const out = [];
+  for (const id of units) {
+    const s = selection.selected.find((x) => x.unit.id === id); if (!s) continue;
+    const c = (selection.sharedGraph ?? selection.graph).closure(s.unit);
+    for (const h of held) {
+      // An uncertain closure lists every file, so only a certain one names the held file for sure.
+      if (!c.uncertain && c.files.has(h.file)) { out.push({ unit: id, file: h.file, owner: h.owner }); continue; }
+      // A check copy holds the committed version of a tracked file, so only a new file of the other task, missing there, can be
+      // the cause behind an uncertain closure. When the other task waits for this one, checkTogether decides (FO-4).
+      if (c.uncertain && (!selection.copy || h.untracked)) out.push({ unit: id, file: h.file, owner: h.owner, uncertain: true });
+    }
+  }
+  return out;
+}
+
 /** With `complete`, files that the change needs but Git ignores are listed too. */
-export function taskSelection(ctx, item, { complete = false } = {}) {
+export function taskSelection(ctx, item, { complete = false, copy = null } = {}) {
   const snap = ctx.state.snapshots[item.snapshot];
-  // Only a separate working copy holds exactly the snapshot. In the shared folder other uncommitted files are present too.
-  const selection = selectChecks(ctx, { dir: taskDir(ctx, item), changed: snap?.files ?? [], named: item.tests, tree: item.workspace ? snap?.tree ?? null : null, screens: refsOf(ctx.state.items, item).screens, related: relatedTests(ctx, item, snap?.files ?? []) });
-  if (complete) { selection.ignored = leftOut(ctx, item, selection.graph.notTracked(snap?.files ?? [])); selection.outside = outsideImports(ctx, item, selection.graph, snap?.files ?? []); }
+  // A separate working copy holds exactly the snapshot. In the shared folder the checks run in a check copy of the content the
+  // task is committed with (copy: { dir, tree }, ext2 ii), so other tasks' uncommitted files are not part of them.
+  const selection = selectChecks(ctx, { dir: copy?.dir ?? taskDir(ctx, item), changed: snap?.files ?? [], named: item.tests, tree: copy?.tree ?? (item.workspace ? snap?.tree ?? null : null), screens: refsOf(ctx.state.items, item).screens, related: relatedTests(ctx, item, snap?.files ?? []) });
+  // What the working folder holds (left-out and outside files, other tasks' files a check reaches) is read there, not in the copy.
+  const shared = copy && complete ? buildGraph(ctx, taskDir(ctx, item)).graph : selection.graph; selection.sharedGraph = shared;
+  if (complete) { selection.ignored = leftOut(ctx, item, shared.notTracked(snap?.files ?? [])); selection.outside = outsideImports(ctx, item, shared, snap?.files ?? []); }
+  selection.copy = !!copy;
+  // A check that is itself an uncommitted file of another task that holds it is that task's check, not part of this task's
+  // content: it is neither run nor required for this task (T8).
+  if (!item.workspace && selection.selected.length) {
+    const own = new Set(snap?.files ?? []); const theirs = new Map();
+    // Only a new file that HEAD does not have: a check HEAD has is run in its committed version against this task (FO-1).
+    for (const x of ctx.git.dirty()) { const f = toPosix(x.file); const o = x.code === '??' && !own.has(f) && ownerOf(ctx.state, item, f); if (o) theirs.set(f, o.id); }
+    if (theirs.size) selection.selected = selection.selected.filter((s) => { const o = s.unit.file && theirs.get(toPosix(s.unit.file)); if (o) selection.skipped.push({ unit: s.unit.id, reason: `a check of ${o}, which is not committed yet` }); return !o; });
+  }
+  selection.foreign = (units) => foreignClosure(ctx, item, selection, units);
   return selection;
+}
+
+/**
+ * Tasks whose waits point at each other would wait for ever (FO-4, FO-10): two checks that each reach the other task's
+ * uncommitted files, or a check that waits for a task that is committed only after this one. Such a check runs once more on
+ * the content they are committed with together: this task's, with the files of the others the engine names in
+ * checkWait.together and of the tasks that wait for this one. Fails there too: the missing files do not explain the failure,
+ * and recordTests makes it this task's finding. Passes there: the tasks need each other, and they get a blocker. The run has a
+ * fingerprint of its own, so it is never taken as a result of any task alone.
+ */
+export async function checkTogether(ctx, item, selection, results) {
+  const failed = results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status)).map((r) => r.unit);
+  if (!selection.copy || !failed.length || !selection.foreign) return;
+  const d = ctx.state; const waits = selection.foreign(failed);
+  const named = new Set(item.checkWait?.snapshot === item.snapshot ? item.checkWait.together?.with ?? [] : []);
+  const peer = (w) => named.has(w.owner) || checkWaitOf(d, d.items[w.owner] ?? {}).includes(item.id);
+  const units = uniq(waits.map((w) => w.unit)).filter((u) => waits.filter((w) => w.unit === u).every(peer));
+  const open = (o) => o && d.snapshots[o.snapshot] && !['committed', 'merged'].includes(o.delivery);
+  const others = uniq([...waits.filter((w) => units.includes(w.unit)).map((w) => w.owner), ...named]).map((id) => d.items[id]).filter(open);
+  if (!units.length || !others.length) return;
+  selection.togetherWith = others.map((o) => o.id);
+  const c = combinedContent(ctx, item, others); const dir = openCheckCopy(ctx, c.commit);
+  try {
+    const selected = selection.selected.filter((s) => units.includes(s.unit.id)).map((s) => ({ ...s, tree: c.tree, fingerprint: hashOf({ together: s.fingerprint, tree: c.tree }), reason: `run again together with the files of ${others.map((o) => o.id).join(', ')}` }));
+    const again = await runChecks(ctx, { dir, selection: { ...selection, selected }, item, purpose: 'together', commit: c.commit, force: true });
+    selection.together = Object.fromEntries(again.map((r) => [r.unit, { status: r.status, evidence: r.evidence, with: others.map((o) => o.id) }]));
+  } finally { closeCheckCopy(ctx, dir); }
 }
 
 // ---- visual checks ------------------------------------------------------------------------------------------------------
