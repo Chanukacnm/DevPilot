@@ -258,7 +258,6 @@ function push(ctx, sha, branch) {
   fail('PUSH_FAILED', `Pushing ${branch} was refused: ${clip(r.err, 400)}`);
 }
 
-/** The last look at what leaves this computer: every added line, the file names and the commit messages. */
 /** The title and description leave this machine too: they pass the same checks as the content, before each create and update (AD-3). */
 function safeDescription(ctx, text) {
   const all = `${text?.title ?? ''}\n${text?.body ?? ''}`;
@@ -266,6 +265,7 @@ function safeDescription(ctx, text) {
   if (scanText(ctx, all)) fail('IDENTITY', 'The pull request description contains a name from the protected terms list, so nothing was sent.');
 }
 
+/** The last look at what leaves this computer: every added line, the file names and the commit messages. */
 function safeToPush(ctx, from, plan) {
   const added = ctx.git.added(from, plan.tip); const text = [...added.values()].join('\n');
   if (findSecrets(text).length) fail('SECRETS', 'The change contains what looks like a secret, so it was not pushed.');

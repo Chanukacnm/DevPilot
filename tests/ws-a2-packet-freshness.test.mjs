@@ -69,6 +69,9 @@ test('CG-3: guidance given while the reviewer works gets one more review with it
   assert.equal(reviews.length, 2, 'the clean review written before the guidance was not the last one');
   assert.equal(reviews.at(-1).guidanceRev, it.guidanceRev, 'the last review was written with the guidance');
   const reviewer = ctx.state.workers[reviews.at(-1).worker]; assert.match(packetOf(ctx, reviewer), /MARK-LATE/, 'and its packet holds it');
+  // CG-7: the extra review is told that the guidance is its reason, not to confirm without looking.
+  const packet = packetOf(ctx, reviewer); assert.match(packet, /That guidance is the reason for this review/); assert.ok(!packet.includes('Do not look for something to report'));
+  assert.match(packet, /The files of the task, in the working folder:\n- src\/t1\.mjs/);
 });
 
 test('CG-3: guidance for a verified task says plainly that no agent will see it', async (t) => {

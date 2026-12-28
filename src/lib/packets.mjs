@@ -120,7 +120,10 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   const cut = diff.length > DIFF_LIMIT; if (cut) diff = diff.slice(0, DIFF_LIMIT);
   if (diff) fs.writeFileSync(diffFile, diff);
   w.diffBytes = Buffer.byteLength(diff);
-  const how = {
+  // A review asked for only because guidance came after the last clean review (CG-3): that guidance is what it checks (CG-7).
+  const lastReview = reviewsOf(d, item).at(-1); const forGuidance = scope.mode === 'confirm' && typeof lastReview?.guidanceRev === 'number' && lastReview.guidanceRev < (item.guidanceRev ?? 0);
+  const files = [...new Set([...(d.snapshots?.[item.snapshot]?.files ?? []), ...(item.files ?? [])])].filter((x) => !/[*?[\]{}]/.test(x));
+  const how = forGuidance ? `The code has not changed since the last clean review, but guidance was given after that review was written: see "Guidance given after the work started". That guidance is the reason for this review. Check the work against it, and report a finding wherever the work does not follow it. Also confirm ${scope.focus}.${files.length ? `\n\nThe files of the task, in the working folder:\n${bullets(files)}` : ''}` : {
     full: 'This is the complete first review. Check the whole task: requirements, correctness, architecture, permissions, security, privacy, error handling, concurrency, repeated calls, maintainability, performance, regressions, tests and documentation. Do not review unrelated parts of the project.',
     delta: 'This is a focused review. Check only the change since the last review, the findings below, and what that change could break. Do not review the rest again.',
     expanded: `This is a focused review with a wider scope, because ${scope.moved ? 'the task was moved onto newer commits' : scope.sensitive?.length ? `the change touches a sensitive area (${scope.sensitive.slice(0, 5).join(', ')})` : scope.unmapped?.length ? `the dependency graph could not map part of the change (${scope.unmapped.join('; ')})` : 'the task is high risk'}. Check the change since the last review, the findings below, and every caller or dependant that the change could affect.`,
