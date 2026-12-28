@@ -12,7 +12,7 @@ import { loadSchema, validate } from './schema.mjs';
 import { classify, coverage, importSource } from './registry.mjs';
 import { addBlocker, addDecision, checkDecisions, openBlockers, resolveBlocker } from './blockers.mjs';
 import { currentAssumptions, decisionLines } from './decisions.mjs';
-import { requestApproval, requestScopeApproval, scopeApproval } from './approvals.mjs';
+import { fixCovered, requestApproval, requestScopeApproval, scopeApproval } from './approvals.mjs';
 import { ARTIFACTS, GATES, REF_KINDS, alteredGate, boundChecks, currentVersion, designOn, endpointIds, gateArtifacts, gateBinding, knownIds, markVersions, readManifest, snapshotArtifact, staleArtifacts, workingFiles } from './artifacts.mjs';
 import { activeWorkers, capacity, reserve } from './workers.mjs';
 import { CHANGED, FOREIGN, copyOf, markOwnState } from './context.mjs';
@@ -727,6 +727,7 @@ export function settleStageFindings(ctx, d, emit) {
 export function afterPlanning(ctx, d, emit) {
   if (!planningDone(d) || !projectWork(Object.values(d.items)).length || ctx.config.mode === 'advisory' || designPending(d)) return null;
   writeDocuments({ ...ctx, state: d });
-  const cur = scopeApproval(ctx, d).current.some((a) => projectWork(Object.values(d.items)).every((i) => a.items.scope[i.id] === i.scope));
+  // A CI correction that the delivery configuration covers is not new scope (approvals.mjs fixCovered).
+  const routes = new Map(); const cur = scopeApproval(ctx, d).current.some((a) => projectWork(Object.values(d.items)).every((i) => a.items.scope[i.id] === i.scope || (i.ciFix && fixCovered(ctx, d, i, routes))));
   return cur ? null : requestScopeApproval(ctx, d, emit);
 }

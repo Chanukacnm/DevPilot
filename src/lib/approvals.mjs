@@ -1,12 +1,13 @@
 // Approvals. The engine writes requests; only input typed or chosen by the user can answer them (see hooks/hook.mjs).
 // An approval is bound to exactly what was shown: if the scope or the policies change afterwards, it no longer counts.
-import { clip, fail, hashOf, nowIso, sha256 } from './util.mjs';
+import { clip, fail, hashOf, matchesAny, nowIso, sha256, uniq } from './util.mjs';
 import { policyFingerprint, withDesignPolicy } from './config.mjs';
 import { ancestors, leaves } from './plan.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
 import { addSignature, localIdentity, progressOf, requirementText, roleGate, signatureOf, waitingText, whoText } from './roles.mjs';
 import { protectedBranches, scopeBranch, targetsOf, taskStrategy } from './branch-policy.mjs';
 import { markVersions } from './artifacts.mjs';
+import { configApproval } from './delivery-config.mjs';
 
 const ID = 'A-\\d{1,6}';
 
@@ -14,7 +15,7 @@ const ID = 'A-\\d{1,6}';
  * What only the user's own typed "approve A-n" answers, never a choice in a dialog. An agent puts a dialog together, so it
  * cannot show which plan, design, deployment, weaker policy or accepted risk is meant. The hook and the policy use this too.
  */
-export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance', migration: 'a destructive migration, a change to migration history or a migration run outside development', 'breaking-api-change': 'a breaking API change', extension: 'an extension', 'accept-stage-findings': 'an acceptance of planning-stage review findings', isolation: 'task worktrees for parallel agents', 'protected-branch': 'a commit or push on a protected branch', 'gate-removal': 'the removal of a gate', 'release-restriction': 'the release of a restriction you set', 'branch-adoption': 'the adoption of the checked-out branch' });
+export const TYPED_ONLY = Object.freeze({ scope: 'the scope', design: 'a design', deployment: 'a deployment', 'policy-change': 'a weaker policy', 'accept-security-risk': 'a security risk acceptance', migration: 'a destructive migration, a change to migration history or a migration run outside development', 'breaking-api-change': 'a breaking API change', extension: 'an extension', 'accept-stage-findings': 'an acceptance of planning-stage review findings', isolation: 'task worktrees for parallel agents', 'protected-branch': 'a commit or push on a protected branch', 'gate-removal': 'the removal of a gate', 'release-restriction': 'the release of a restriction you set', 'branch-adoption': 'the adoption of the checked-out branch', 'delivery-config': 'the delivery configuration' });
 export const typedOnly = (kind) => Object.hasOwn(TYPED_ONLY, kind);
 
 /**
@@ -194,7 +195,39 @@ export function scopeApproval(ctx, d = ctx.state) {
   // design settings of a project with design stages are added here.
   const policy = ctx.policy !== undefined ? withDesignPolicy(ctx.policy, ctx.config, d) : policyFingerprint(ctx.config, d);
   const list = Object.values(d.approvals).filter((a) => a.kind === 'scope' && a.status === 'approved');
-  return { current: list.filter((a) => a.items.policy === policy), outdated: list.filter((a) => a.items.policy !== policy) };
+  const now = (a) => a.items.policy === policy || carried(d, a.items.policy, policy);
+  return { current: list.filter(now), outdated: list.filter((a) => !now(a)) };
+}
+/**
+ * Does a typed delivery-config approval carry a scope approval of fingerprint `from` to `to`? Each records the fingerprints
+ * before and after it wrote the remote and a route's source and target, and nothing else (delivery-config.mjs).
+ */
+function carried(d, from, to) {
+  const edges = Object.values(d.approvals).filter((a) => a.kind === 'delivery-config' && a.status === 'approved' && a.items?.carries?.length).flatMap((a) => a.items.carries);
+  if (!edges.length) return false;
+  const seen = new Set([from]); const todo = [from];
+  while (todo.length) { const x = todo.pop(); if (x === to) return true; for (const [a, b] of edges) if (a === x && !seen.has(b)) { seen.add(b); todo.push(b); } }
+  return false;
+}
+
+/**
+ * A CI correction (ci-failures.mjs) under the user's delivery-config approval for the route of its open pull request: covered
+ * while every file it planned or changed is a file of that pull request's tasks. Any other file needs the scope approval.
+ * `routeCache` keeps the answer for each route within one check, since it asks Git for the remote and the branch.
+ */
+export function fixCovered(ctx, d, item, routeCache = new Map()) {
+  const rec = item?.ciFix ? d.prs?.[item.ciFix.pr] : null; if (rec?.state !== 'open') return false;
+  const route = ctx.config.delivery.routes.find((r) => r.id === rec.route); if (!route) return false;
+  if (!routeCache.has(route.id)) routeCache.set(route.id, configApproval(ctx, d, route));
+  const approval = routeCache.get(route.id); if (!approval) return false;
+  // Only a pull request to the target and on the repository the approval names (AD-1), and only the task as DevPilot made it:
+  // a CI correction that the plan changed afterwards is new scope (AD-2).
+  if (rec.target !== route.target || (rec.remoteId && rec.remoteId !== approval.items.repo)) return false;
+  if (!item.ciFix.scope || item.scope !== item.ciFix.scope) return false;
+  const theirs = uniq((rec.items ?? []).filter((i) => i !== item.id).flatMap((i) => d.items[i]?.files ?? []));
+  const mine = uniq([...(item.planned ?? []), ...(item.files ?? []), ...(d.snapshots?.[item.snapshot]?.files ?? [])]);
+  // A pattern is only covered by the same pattern: "**/*" of a correction for tasks without files covers nothing.
+  return mine.length > 0 && mine.every((f) => theirs.includes(f) || (!/[*?[\]{}]/.test(f) && matchesAny(f, theirs)));
 }
 
 /** Is this task inside what the user approved? */
@@ -204,6 +237,7 @@ export function approvalCheck(ctx, d = ctx.state) {
   const covered = (it) => current.some((a) => a.items.scope[it.id] === it.scope);
   const held = designHold(ctx, d);
   const single = new Set(Object.values(d.approvals).filter((a) => a.kind === 'task' && a.status === 'approved').map((a) => `${a.item}:${a.binding}`));
+  const routes = new Map();
   return (item) => {
     // The checks and review of commits DevPilot did not make were approved on their own, in the user's "Include commit" answer.
     if (item.inclusion) return true;
@@ -212,6 +246,7 @@ export function approvalCheck(ctx, d = ctx.state) {
     if (held.length && item.verification !== 'verified' && ancestors(d.items, item).some((n) => held.some((k) => n[k]?.length))) return false;
     if (ctx.config.mode === 'strict' && !single.has(`${item.id}:${item.scope}`)) return false;
     if (covered(item)) return true;
+    if (item.ciFix && fixCovered(ctx, d, item, routes)) return true;
     // A micro-task added later is a breakdown of an approved task, as long as it claims no new requirement or higher risk.
     const parent = item.kind === 'micro' ? ancestors(d.items, item)[1] : null;
     return !!parent && covered(parent) && !(item.risk === 'high' && parent.risk !== 'high') && (item.requirements ?? []).every((r) => (parent.requirements ?? []).includes(r));

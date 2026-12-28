@@ -170,11 +170,14 @@ export function namingViolations(ctx, d, naming) {
   }).filter(Boolean);
   const long = (n) => n.length > MAX_NAME;
   if (b.length) {
-    const names = uniq(ctx.config.delivery.routes.map((r) => (r.strategy === 'frozen-source' ? r.source || ctx.git?.branch() || '' : `devpilot/${r.id}/1`)).filter(Boolean).map(String));
+    // Delivery pushes the checked-out branch, or a route's own source, for both strategies; it makes no devpilot/<route>/<n>
+    // branch. A route that passes another route's merged work on pushes nothing.
+    const routes = ctx.config.delivery.routes; const relay = (r) => !!r.source && routes.some((x) => x.id !== r.id && x.target === r.source);
+    const names = uniq(routes.filter((r) => !relay(r)).map((r) => r.source || ctx.git?.branch() || '').filter(Boolean).map(String));
     const results = misses(b, 'policy.naming.branch', names.filter((n) => !long(n)), (n) => `the branch "${clip(n, 80)}"`);
     for (const n of names) {
       if (long(n)) { out.push({ code: 'BRANCH_NAME', field: 'policy.naming.branch', branch: n, message: `Delivery would push the branch "${clip(n, 80)}", whose name is longer than ${MAX_NAME} characters and so is not checked against policy.naming.branch`, remediation: `Deliver from a branch with a name of at most ${MAX_NAME} characters (delivery.routes[].source)` }); continue; }
-      for (const { x } of results.filter((r) => r.miss.has(n))) out.push({ code: 'BRANCH_NAME', field: 'policy.naming.branch', branch: n, message: `Delivery would push the branch "${n}", which does not match ${JSON.stringify(x.p)}`, remediation: n.startsWith('devpilot/') ? 'Allow the delivery branches devpilot/<route>/<n> in the pattern, or deliver from a source branch whose name matches (delivery.routes[].source)' : `Rename the branch "${n}" to match, or change delivery.routes` });
+      for (const { x } of results.filter((r) => r.miss.has(n))) out.push({ code: 'BRANCH_NAME', field: 'policy.naming.branch', branch: n, message: `Delivery would push the branch "${n}", which does not match ${JSON.stringify(x.p)}`, remediation: `Deliver from a branch whose name matches: check out or create one yourself (DevPilot creates no branch), or change delivery.routes[].source` });
     }
   }
   if (m.length) {

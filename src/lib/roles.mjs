@@ -62,6 +62,8 @@ export function decisionsOf(a, d = null, { paths = [] } = {}) {
     case 'protected-branch': return a.items?.action === 'push' ? ['release'] : ['commit'];
     // Work continues on another branch, where the next commits are made (T9).
     case 'branch-adoption': return ['commit'];
+    // Pushes and pull requests to a target without an approval each (delivery-config.mjs).
+    case 'delivery-config': return ['release'];
     // A destructive migration, a change to migration history or a run outside development (migrations.mjs).
     case 'migration': return ['migration'];
     // A breaking change of an API contract is an architecture decision (api-changes.mjs).

@@ -217,6 +217,14 @@ export function createGitHub(config, { git, env, fetch, sleep, now, baseUrl, exe
       return toPr(data, { review: requestedCount(data) ? 'pending' : 'none' });
     },
 
+    /** A new title and description of an open pull request after DevPilot added commits to it. Nothing else changes. */
+    async updatePullRequest(id, { title, body = '' }) {
+      requireText({ title });
+      const { data } = await client.patch(`${root}/pulls/${pullId(id)}`, {}, { title, body });
+      if (!data?.number || !data.head || !data.base) throw new ProviderError('uncertain', 'GitHub accepted the change but the answer was incomplete.');
+      return toPr(data);
+    },
+
     async getPolicies(target) {
       requireText({ target });
       const notes = []; const checks = []; const other = [];

@@ -22,6 +22,10 @@ export function createSimulated(config, { git, root = git.cwd } = {}) {
         return (v.prs[id] = { id, url: `simulated://pull-request/${id}`, title, body, source, target, headSha: head.sha, baseSha: git.remoteHead(config.remote, target).sha, draft: !!draft, state: 'open', review: 'pending', checks: 'none', mergeable: true, mergeCommit: null, mergedAt: null, updatedAt: nowIso() });
       });
     },
+    /** A new title and description of an open pull request. Nothing else of it changes. */
+    async updatePullRequest(id, { title, body }) {
+      return change(file, (v) => { const p = v.prs[id]; if (!p) fail('PROVIDER', `Pull request ${id} does not exist.`); if (p.state !== 'open') fail('PROVIDER', 'The pull request is not open.'); Object.assign(p, { ...(title ? { title } : {}), ...(typeof body === 'string' ? { body } : {}), updatedAt: nowIso() }); return { ...p }; });
+    },
     async getPolicies() { return { known: true, requiresReview: true, requiredReviewers: 1, requiredChecks: readJson(file, {}).requiredChecks ?? [], notes: ['Simulated'] }; },
     /** The check runs people reported for a commit with simulatedPeople.checkRuns. Null when none were reported. */
     async getCheckRuns(sha) { return readJson(file, {}).runs?.[sha] ?? null; },

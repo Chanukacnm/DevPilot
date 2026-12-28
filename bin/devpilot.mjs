@@ -19,6 +19,7 @@ import { Git } from '../src/lib/git.mjs';
 import { ancestors, leaves } from '../src/lib/plan.mjs';
 import { phases } from '../src/lib/lifecycle.mjs';
 import { checkAmend, finishMerge, retryRoute } from '../src/lib/delivery.mjs';
+import { requestDeliveryConfig } from '../src/lib/delivery-config.mjs';
 import { askBranchApproval, branchText, branchView, guardOf, requestIsolation, requestAdoption } from '../src/lib/branch-policy.mjs';
 import { reaskApproval, requestApproval, withdrawApproval } from '../src/lib/approvals.mjs';
 import { exportCapability, rollback, runScript, unpublish } from '../src/lib/capabilities.mjs';
@@ -229,6 +230,8 @@ const commands = {
   guide() { const ctx = project(); const said = ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); const text = need(words.slice(1).join(' '), 'The guidance'); const tasks = below(d, i); for (const x of tasks) addGuidance(x, { at: nowIso(), text, blocker: 'note' }, emit); emit('task.guidance', { item: i.id, summary: `Guidance added to ${i.id}` }); return guidanceOutcome(d, tasks); }); print(said || 'The next agent on this task gets it'); },
   delivery() {
     const ctx = project(); const [sub, id] = words; const o = overview(ctx).delivery;
+    // One typed approval of the repository, remote, checked-out branch and target. DevPilot asks; only the user approves.
+    if (sub === 'setup') { if (flags.target === true || flags.remote === true) fail('USAGE', 'Usage: devpilot delivery setup [--target <branch>] [--remote <name>]'); const r = ctx.store.transact((d, emit) => requestDeliveryConfig(ctx, d, emit, { target: str(flags.target) || null, remote: str(flags.remote) || null })); const v = r.approval.items; return print(r.already ? `Delivery of "${v.source}" to "${v.target}" on ${v.remote} is approved already (${r.approval.id}). Nothing is asked again` : `Waiting for the user: ${r.approval.id}, to deliver "${v.source}" to "${v.target}" on ${v.remote} automatically. Answer: approve ${r.approval.id}`); }
     if (sub === 'retry') { ctx.assertCoordinator(ctx.state); for (const r of id ? [id] : ctx.config.delivery.routes.map((x) => x.id)) retryRoute(ctx, r); return print('Tried again with the next run'); }
     if (sub === 'amend') { const pr = ctx.state.prs[id] ?? fail('UNKNOWN_PR', `There is no pull request ${id}.`); const items = words.slice(2); need(items.length, 'The task IDs to add'); checkAmend(ctx, id, items); const a = ctx.store.transact((d, emit) => { const x = requestApproval(ctx, d, emit, { kind: 'amend', title: `Add ${items.join(', ')} to the open pull request ${pr.url || pr.id}`, item: id, binding: hashOf([id, pr.head, items]), details: ['Reviewers will see additional commits. Existing commits do not change'] }); x.items = items; return x; }); return print(`Waiting for the user: ${a.id}`); }
     if (sub === 'accept') { const pr = ctx.state.prs[id]; if (!pr?.mismatch) fail('NOT_NEEDED', 'That pull request has no open difference.'); ctx.assertCoordinator(ctx.state); finishMerge(ctx, ctx.config.delivery.routes.find((r) => r.id === pr.route), id); return print('Recorded as delivered'); }
@@ -430,6 +433,9 @@ Questions   approvals, decisions, decision add, gate request|remove <ID>, blocke
 Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
             files [list], files reassign <file>... --from <task> --to <task> --reason "<why>" (only while the task holding them has no running agent)
 Delivery    delivery [check | retry | amend | accept]
+            delivery setup [--target <branch>] [--remote <name>]: asks once for your typed approval of the repository, remote, checked-out branch and target.
+            After it, verified commits are pushed and added to the pull request, its description is updated, CI failures get corrective tasks,
+            and you are told when it is ready for a person to review and merge. Asked again only when one of the four changes. DevPilot never approves or merges
 Branch      branch [status], branch adopt (continue on the checked-out branch), branch allow-protected [commit|push], branch allow-worktrees (each asks for your typed approval; DevPilot never creates or switches branches)
 Own tools   capabilities, capability run|rollback|off|export
 Monitoring  dashboard [stop], team [sync | handoff <task> <developer>]
