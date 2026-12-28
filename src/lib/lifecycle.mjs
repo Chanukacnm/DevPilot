@@ -104,6 +104,7 @@ export const LABEL = {
 /** One label and one group per task. group is one of: completed, verified, active, ready, waiting, blocked, failed, deferred. */
 export function effective(state, item, opts) {
   if (isVerified(item)) {
+    if (item.delivery === 'none' && item.inCommit?.sha) return { key: 'verified', label: `Verified; its content is in commit ${item.inCommit.sha.slice(0, 10)}, which waits for review`, group: 'verified' };
     if (item.delivery === 'none' && item.contentIn?.commits?.length) return { key: 'verified', label: `Verified; its content is in commit ${item.contentIn.commits[0].slice(0, 10)}, which waits for review`, group: 'verified' };
     const key = item.delivery === 'none' ? 'verified' : item.delivery;
     return { key, label: LABEL[key], group: item.delivery === 'merged' ? 'completed' : 'verified' };

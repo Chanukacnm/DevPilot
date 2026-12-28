@@ -151,7 +151,8 @@ test('T9: a commit of DevPilot\'s own that was interrupted before it was recorde
   git(root, 'add', '--', ...ctx.state.snapshots[ctx.state.items.T1.snapshot].files); git(root, 'commit', '-q', '-m', 'Add T1', '-m', 'DevPilot-Task: T1');
   const sha = git(root, 'rev-parse', 'HEAD');
   const a = adopt(ctx); typed(ctx, a.id); reconcile(ctx);
-  assert.equal(ctx.state.meta.branch.name, 'feature/existing'); assert.equal(ctx.state.commits[sha], undefined, 'not recorded as foreign');
+  // T11-a: lastSeen never moves past a commit without a record, so it is recorded as T1's commit: exactly its reviewed content.
+  assert.equal(ctx.state.meta.branch.name, 'feature/existing'); assert.equal(ctx.state.commits[sha]?.item, 'T1', 'recorded as T1\'s commit, not as foreign'); assert.equal(ctx.state.commits[sha].status, 'verified'); assert.equal(ctx.state.items.T1.commit, sha);
   assert.equal(Object.values(ctx.state.approvals).filter((x) => x.kind === 'commit' && x.decision === sha).length, 0, 'no inclusion request for it');
 });
 

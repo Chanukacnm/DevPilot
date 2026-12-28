@@ -531,7 +531,7 @@ export function pruneBlockers(ctx, d, emit) {
   // A change the result named that the content did not hold: once a later snapshot of the task holds it, the task goes on (ext2 iii).
   for (const b of openBlockers(d)) if (b.source === 'missing-change' && b.files?.length && b.files.every((f) => d.snapshots[d.items[b.item]?.snapshot]?.files?.includes(f))) resolveBlocker(ctx, d, emit, b.id, { resolution: `${b.files.join(', ')} ${b.files.length === 1 ? 'is' : 'are'} part of the task now` });
   // A story, or a task that was split, is live as long as one of its parts is. A verified task's blocker about what holds
-  // its commit (a wait for another task) is closed where that is decided (FO-10).
+  // its commit (a wait for another task, a held commit) is closed where that is decided (FO-10).
   const live = new Set(leaves(d.items).filter((i) => !isVerified(i)).flatMap((i) => ancestors(d.items, i).map((n) => n.id)));
-  for (const b of openBlockers(d)) if (b.item && d.items[b.item] && !live.has(b.item) && !['delivery', 'commit', 'combined', 'whole', 'mutual-wait'].includes(b.source)) { Object.assign(b, { status: 'resolved', resolution: 'The task is finished or no longer exists', closedAt: nowIso(ctx.now()) }); if (d.items[b.item].hold?.blocker === b.id) d.items[b.item].hold = blockedBy(d, d.items[b.item]); emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` }); }
+  for (const b of openBlockers(d)) if (b.item && d.items[b.item] && !live.has(b.item) && !['delivery', 'commit', 'combined', 'whole', 'mutual-wait', 'commit-held'].includes(b.source)) { Object.assign(b, { status: 'resolved', resolution: 'The task is finished or no longer exists', closedAt: nowIso(ctx.now()) }); if (d.items[b.item].hold?.blocker === b.id) d.items[b.item].hold = blockedBy(d, d.items[b.item]); emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` }); }
 }

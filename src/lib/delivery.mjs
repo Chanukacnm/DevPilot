@@ -19,7 +19,7 @@ import { findSecrets } from './util.mjs';
 import { scanText } from './identity.mjs';
 import { closeCheckCopy, openCheckCopy, snapshotAuthor } from './workspace.mjs';
 import { askBranchApproval, branchAllowed, guardOf } from './branch-policy.mjs';
-import { registerForeign } from './commit.mjs';
+import { rangeCommits, recordCommits } from './commit.mjs';
 import { acceptedRisks, deliveryGate } from './security.mjs';
 import { ciHeld, closeCiFailures, followChecks } from './ci-failures.mjs';
 import { migrationDeliveryGate } from './migrations.mjs';
@@ -27,7 +27,9 @@ import { contractGate } from './api-changes.mjs';
 import { stageFindingsGate } from './stage-findings.mjs';
 
 export const deliveryEnabled = (ctx, d) => ctx.config.mode !== 'advisory' && ctx.config.delivery.authorized && ctx.config.delivery.provider !== 'none' && ctx.config.delivery.routes.length > 0 && scopeApproval(ctx, d).current.length > 0;
-const DELIVERABLE = new Set(['verified', 'accepted']);
+// Only content bound to reviewed content is delivered: a task's exact commit, or commits that passed their own checks and
+// review after the user asked to include them (T11-a). An approval alone (the older `accepted`) never is.
+const DELIVERABLE = new Set(['verified', 'included']);
 const routeState = (d, id) => (d.routes[id] ??= { id, active: null, seq: 0, failures: 0, nextTry: null, error: null, hold: null });
 const commitsInOrder = (d) => Object.values(d.commits).sort((a, b) => a.n - b.n);
 const on = (c, route) => c.routes?.[route]?.status ?? 'waiting';
@@ -112,13 +114,21 @@ export async function checkCombined(ctx, { base, head, purpose = 'delivery', sco
   } finally { clean(); }
 }
 
+/** How one commit of a pull request was verified, or that it was not (VAL-28). */
+function commitLine(d, c) {
+  if (c.item && c.status === 'verified') return `${c.item}: made by DevPilot with exactly its reviewed content`;
+  if (c.label === 'clean-merge') return `merge "${c.subject}": adds nothing beyond its parents`;
+  if (c.status === 'included') return `"${c.subject}": not made by DevPilot; its checks and an independent review passed after you asked to include it${c.evaluation ? ` (${c.evaluation})` : ''}`;
+  return `"${c.subject ?? ''}": not verified by DevPilot`;
+}
 function describe(ctx, d, commits, checks) {
   const items = commits.map((s) => d.commits[s]).filter((c) => c?.item).map((c) => d.items[c.item]).filter(Boolean);
   const other = commits.map((s) => d.commits[s]).filter((c) => c && !c.item);
   const title = items.length === 1 ? `${items[0].id}: ${items[0].title}` : items.length ? `${items[0].title} and ${items.length - 1} more` : other[0]?.subject ?? 'Verified changes';
   const body = [`## What changes\n\n${items.map((i) => `- **${i.id}** ${i.title}${i.objective ? `. ${clip(i.objective, 200)}` : ''}`).join('\n') || '- See the commits'}`,
-    other.length ? `## Included at your request\n\n${other.map((c) => `- ${c.sha.slice(0, 10)} ${c.subject}. Not reviewed by DevPilot`).join('\n')}` : '',
-    `## Checks\n\n- Each task passed ${ctx.config.review.minReviews === 1 ? 'at least one independent review' : `up to ${Math.max(0, ...items.map((i) => i.cycle))} independent review cycles`}, and all blocking findings are fixed\n- Combined result: ${checks ? `${checks.results.length} checks pass (${checks.executed} run for this pull request, ${checks.reused} with a result that is still valid)` : 'no checks are configured'}`,
+    // VAL-28: which commits were verified and how, and which were not. A claim about findings covers only the tasks named here.
+    `## Commits\n\n${commits.map((s) => d.commits[s]).filter(Boolean).map((c) => `- ${c.sha.slice(0, 10)} ${commitLine(d, c)}`).join('\n')}`,
+    `## Checks\n\n${items.length ? `- The tasks in this pull request (${items.map((i) => i.id).join(', ')}) each passed ${ctx.config.review.minReviews === 1 ? 'at least one independent review' : `up to ${Math.max(0, ...items.map((i) => i.cycle))} independent review cycles`}, and all of their blocking findings are fixed` : '- No DevPilot task is in this pull request'}\n- Combined result: ${checks ? `${checks.results.length} checks pass (${checks.executed} run for this pull request, ${checks.reused} with a result that is still valid)` : 'no checks are configured'}`,
     items.some((i) => i.activation === 'gated') ? `## Before production\n\n${items.filter((i) => i.activation === 'gated').map((i) => `- ${i.id} needs approval before it is used in production`).join('\n')}` : '',
     // Risks the user accepted are named, so the reviewers of the pull request see them too. The gate may have applied an
     // acceptance after `d` was read, so the saved state is read again.
@@ -128,7 +138,7 @@ function describe(ctx, d, commits, checks) {
 
 function setItems(d, shas, to, note, now) {
   for (const s of shas) {
-    const it = d.items[d.commits[s]?.item]; if (!it || it.delivery === to || it.commit !== s) continue; // an older commit of a reopened task does not decide its state
+    const it = d.items[d.commits[s]?.item ?? d.commits[s]?.evaluation]; if (!it || it.delivery === to || it.commit !== s) continue; // an older commit of a reopened task does not decide its state
     const path_ = { committed: ['queued', 'pr_open', 'merged'], queued: ['pr_open', 'merged'], held: ['queued', 'pr_open', 'merged'], pr_open: ['merged'], none: [] }[it.delivery] ?? [];
     if (to === 'queued' && ['pr_open', 'committed', 'held'].includes(it.delivery)) { move(it, 'delivery', 'queued', note, now); continue; }
     for (const step of path_) { move(it, 'delivery', step, note, now); if (step === to) break; }
@@ -249,6 +259,18 @@ async function open(ctx, provider, route) {
     if (!migrationDeliveryGate(ctx, route, { base: unfinished.base, head: unfinished.head }).ok) return { changed: false, what: 'held by migration governance' };
     if (!contractGate(ctx, route).ok) return { changed: false, what: 'held by an unapproved breaking API change' };
     if (!stageFindingsGate(ctx, route).ok) return { changed: false, what: 'held by open blocking review findings of planning stages' }; // DP-019
+    // Every commit the interrupted delivery would send is cleared for delivery or already in the target. An intention saved by
+    // an earlier version may hold commits that are now waiting for their checks and review (IR-1).
+    const uncleared = () => {
+      const t = ctx.git.resolve(`refs/devpilot/fetched/${unfinished.target}`) ?? ctx.git.resolve(`refs/remotes/${ctx.config.delivery.remote}/${unfinished.target}`) ?? (unfinished.base ? ctx.git.resolve(unfinished.base) : null);
+      if (!unfinished.head || !ctx.git.resolve(unfinished.head)) return [String(unfinished.head ?? 'the saved commit')];
+      return ctx.git.lines(['rev-list', '--reverse', unfinished.head, ...(t ? [`^${t}`] : [])]).filter((x) => !DELIVERABLE.has(d.commits[x]?.status));
+    };
+    const holdUnfinished = (bad) => {
+      const c = d.commits[bad[0]]; const why = `commit ${bad[0].slice(0, 10)} of the interrupted delivery ${unfinished.key} is ${c ? `${c.status}${c.label ? ` (${c.label})` : ''}` : 'not recorded'}, so it is not cleared for delivery`;
+      ctx.store.transact((x, emit) => emit('delivery.unfinished-held', { key: `unfinished-held:${unfinished.key}:${bad[0]}`, summary: `No pull request is opened for ${unfinished.key}: ${why}. It goes on by itself once that commit is cleared` }));
+      return { changed: false, what: `waiting: ${why}` };
+    };
     // Before anything leaves this computer: the same remote, the same branch, the exact commit that was approved.
     if (unfinished.pushes) {
       const { remote } = ctx.config.delivery; const url = ctx.git.run(['remote', 'get-url', remote], { ok: true });
@@ -271,10 +293,23 @@ async function open(ctx, provider, route) {
       if (seen.code !== 0 || !seen.out.trim()) fail('PROVIDER', `The remote could not be asked whether ${unfinished.branch} exists, so the interrupted delivery waits: ${(seen.err || `exit code ${seen.code}`).split('\n')[0]}`);
       const there = seen.out.trim().split(/\s+/)[0];
       if (there !== unfinished.head) fail('REMOTE_CHANGED', `${unfinished.branch} on the remote is at ${there.slice(0, 10)}, not at ${String(unfinished.head).slice(0, 10)}, the commit the interrupted delivery was approved for. No pull request is opened. Check the branch, then run: devpilot delivery retry ${route.id}`);
+      const bad = uncleared(); if (bad.length) return holdUnfinished(bad);
     } else if (unfinished.pushes) {
       if (!ctx.git.isAncestor(unfinished.head, ctx.git.head())) fail('REMOTE_CHANGED', `${unfinished.branch} no longer contains ${String(unfinished.head).slice(0, 10)}, the commit the interrupted delivery was approved for. Nothing is pushed. Check the branch, then run: devpilot delivery retry ${route.id}`);
+      const bad = uncleared();
+      if (bad.length) {
+        // Nothing of it was pushed while the remote branch is not at its commit: the intention is dropped, and delivery starts
+        // again from the queue, which stops at the commit that is not cleared. Pushed already: it is held, with the reason.
+        const seen = ctx.git.run(['ls-remote', '--exit-code', '--heads', ctx.config.delivery.remote, `refs/heads/${unfinished.branch}`], { ok: true });
+        if (seen.code !== 0 && seen.code !== 2) fail('PROVIDER', `The remote could not be asked whether ${unfinished.branch} was pushed, so the interrupted delivery waits: ${(seen.err || `exit code ${seen.code}`).split('\n')[0]}`);
+        // Pushed, or perhaps pushed: the remote branch is at its commit, past it, or at a commit this computer does not have.
+        const there = seen.code === 0 ? seen.out.trim().split(/\s+/)[0] : null;
+        if (there && (there === unfinished.head || !ctx.git.resolve(there) || ctx.git.isAncestor(unfinished.head, there))) return holdUnfinished(bad);
+        ctx.store.transact((x, emit) => { delete x.prs[unfinished.key]; emit('delivery.dropped', { summary: `An interrupted delivery of ${unfinished.branch}, saved by an earlier version, was dropped: the remote branch does not hold its commit, so nothing of it was pushed, and commit ${bad[0].slice(0, 10)} in it is not cleared for delivery` }); });
+        return open(ctx, provider, route);
+      }
       push(ctx, unfinished.head, unfinished.branch);
-    }
+    } else { const bad = uncleared(); if (bad.length) return holdUnfinished(bad); }
     const pr = await ensurePr(ctx, provider, unfinished); record(ctx, unfinished.key, pr); return { changed: true, what: `pull request ${pr.url || pr.id}` };
   }
   if (route.waitsFor.some((w) => d.routes[w]?.active)) return { changed: false, what: 'waiting for another route' };
@@ -407,11 +442,26 @@ function withConflicts(ctx, plan, target, route) {
 
 /** Push the checked-out branch itself, only up to the last commit that may go. Commits before the first are the user's to clear. */
 function frozen(ctx, route, queue, target) {
-  const head = ctx.git.head(); const old = ctx.git.lines(['rev-list', '--reverse', '--topo-order', `${target}..${ctx.state.meta.branch?.baseline ?? target}`]).filter((x) => !ctx.state.commits[x]);
-  // Commits from before DevPilot was started would be pushed along with the rest. That is for the user to decide.
-  if (old.length) ctx.store.transact((x, emit) => registerForeign(ctx, x, emit, old));
+  const head = ctx.git.head(); const range = ctx.git.lines(['rev-list', '--reverse', '--topo-order', `${target}..${head}`]);
+  const old = range.filter((x) => !ctx.state.commits[x]);
+  // A commit recorded as in the target that this target does not hold was in another target, or in this one under another
+  // name: it is asked about like any commit DevPilot did not make, before it goes here (IR-5).
+  const stale = range.filter((x) => ctx.state.commits[x]?.status === 'in-target');
+  // Every commit that would be pushed is recorded with what it is first: commits from before DevPilot started, and commits an
+  // adoption left out because another route's target holds them. Without a record, delivery would stop at them unexplained.
+  if (old.length || stale.length) {
+    const rows = old.length ? rangeCommits(ctx, [`${target}..${head}`]) : null;
+    ctx.store.transact((x, emit) => {
+      if (old.length) recordCommits(ctx, x, emit, old, rows);
+      for (const sha of stale) {
+        if (x.commits[sha]?.status !== 'in-target') continue;
+        Object.assign(x.commits[sha], { status: 'unexpected', asked: false });
+        emit('commit.not-in-target', { key: `not-in-target:${route.id}:${sha}`, summary: `Commit ${sha.slice(0, 10)} is not in ${route.target}, so it is asked about before it is delivered there` });
+      }
+    });
+  }
   const d = ctx.state; const ok = new Set(queue.map((c) => c.sha)); let tip = null; const taken = [];
-  for (const sha of ctx.git.lines(['rev-list', '--reverse', '--topo-order', `${target}..${head}`])) {
+  for (const sha of range) {
     const c = d.commits[sha];
     if (!c || on(c, route.id) === 'returned' || (!ok.has(sha) && !DELIVERABLE.has(c.status))) break;
     tip = sha; if (ok.has(sha)) { taken.push(sha); if (taken.length >= ctx.config.delivery.maxCommitsPerPr) break; }

@@ -178,7 +178,7 @@ export function namingViolations(ctx, d, naming) {
     }
   }
   if (m.length) {
-    const waiting = Object.values(d?.commits ?? {}).filter((c) => ['verified', 'accepted'].includes(c.status) && !Object.values(c.routes ?? {}).some((r) => r?.status === 'merged')).slice(-200)
+    const waiting = Object.values(d?.commits ?? {}).filter((c) => ['verified', 'included'].includes(c.status) && !Object.values(c.routes ?? {}).some((r) => r?.status === 'merged')).slice(-200)
       .map((c) => ({ c, s: subjectOf(d, c) })).filter((w) => w.s !== null).map((w) => ({ ...w, s: String(w.s) }));
     const results = misses(m, 'policy.naming.commit', uniq(waiting.map((w) => w.s).filter((s) => !long(s))), (s) => `the commit subject "${clip(s, 80)}"`);
     const remedy = (c) => (c.item ? `The subject is "<task ID>: <title>". Change the title of ${c.item} and commit again, or change the pattern` : 'Reword the commit, or leave it out of delivery');

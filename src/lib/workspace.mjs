@@ -195,6 +195,7 @@ export function openCheckCopy(ctx, commit) {
  */
 export function commitContent(ctx, item) {
   const snap = ctx.state.snapshots[item.snapshot]; const head = ctx.git.head();
+  if (item.inclusion) return { commit: snap.commit, tree: snap.tree }; // commits to include are checked exactly as they are (T11-a)
   if (head === snap.base) return { commit: snap.commit, tree: snap.tree };
   const blobs = ctx.git.blobs(snap.commit, snap.files); const gone = snap.files.filter((f) => !blobs.has(f));
   const tree = ctx.git.withIndex((env) => {

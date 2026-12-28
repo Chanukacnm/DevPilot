@@ -153,7 +153,7 @@ export function candidates(ctx, d) {
   const open = all.filter((i) => !workerFor(d, i));
   // A task whose file holds another task's edit that is not undone yet waits: a fixer or a review would take that edit in (DP-037c).
   const waits = (i) => foreignEdits(d, i).length > 0;
-  if (!restricted(d, 'edits')) for (const i of sort(open.filter((x) => x.verification === 'fixing'))) if (!held(i) && !waits(i)) out.push({ role: 'fixer', item: i });
+  if (!restricted(d, 'edits')) for (const i of sort(open.filter((x) => x.verification === 'fixing' && !x.inclusion))) if (!held(i) && !waits(i)) out.push({ role: 'fixer', item: i }); // commits DevPilot did not make are never changed by it (T11-a)
   for (const i of sort(open.filter((x) => x.verification === 'review' && !readyToVerify(ctx, d, x)))) if (!held(i) && !waits(i)) out.push({ role: 'reviewer', item: i });
   const build = sort(open.filter((x) => readiness(d, x, { approved, deps: effectiveDeps(d.items, x, all) }).ready)); const own = build.filter((x) => !isCapability(x)); const tools = build.filter(isCapability);
   // New tools are only worth making while project work is left, and they never push project work aside: second place at most.
@@ -668,7 +668,8 @@ export function recordTests(ctx, itemId, selection, results) {
       ...selection.missing.map((m) => ({ key: `missing:${m}`, severity: 'high', title: `Required test ${m} does not exist`, expected: `${m} exists and passes`, actual: 'No such test was found', evidence: 'Test discovery' })),
       ...(selection.outside?.own ?? []).map((f) => ({ key: `outside:${f}`, severity: 'high', title: `${f} is used by the change but is not part of it`, expected: 'Every new file the change needs is part of its commit', actual: 'It exists only in the working folder, so the commit would not work for anybody else', correction: 'Name it in the files of your result if it belongs to the task, or stop using it', evidence: 'Imports of the changed files' })),
       ...(selection.ignored ?? []).map((f) => ({ key: `ignored:${f}`, severity: 'high', title: `${f} is left out by an ignore rule`, expected: 'Every file the task needs is part of the commit', actual: 'Git ignores it, so it would be missing for everybody else', correction: 'Move it to a place that is not ignored, or add an exception to .gitignore. Delete it if it is not needed', evidence: 'git ls-files --ignored' })),
-      ...(!selection.selected.length && item.role !== 'documentation' && d.snapshots[item.snapshot].files.length ? [{ key: 'uncovered', severity: 'high', title: 'No test or check covers this change', expected: 'At least one automated check exercises the change', actual: 'Impact analysis found none', evidence: 'Test selection' }] : []),
+      // Commits DevPilot did not make that no check covers are judged by their review; the combined checks still run (T11-a).
+      ...(!selection.selected.length && item.role !== 'documentation' && !item.inclusion && d.snapshots[item.snapshot].files.length ? [{ key: 'uncovered', severity: 'high', title: 'No test or check covers this change', expected: 'At least one automated check exercises the change', actual: 'Impact analysis found none', evidence: 'Test selection' }] : []),
     ];
     // Files of the user that the change needs: the user commits them, then the task is checked again.
     // In a check copy another task's tracked change was not there. The commit does not need it when a check that passed there

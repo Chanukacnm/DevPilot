@@ -8,7 +8,7 @@ import path from 'node:path';
 import { clip, fail, matchesAny, nowIso, readJson, uniq } from './util.mjs';
 import { requestApproval } from './approvals.mjs';
 import { addBlocker, openBlockers, resolveBlocker } from './blockers.mjs';
-import { ownInterrupted, rangeCommits, registerForeign } from './commit.mjs';
+import { rangeCommits, recordCommits } from './commit.mjs';
 import { configFile, saveConfig } from './config.mjs';
 
 /** Always protected, whatever the configuration says. branch.protected adds names or patterns. */
@@ -206,7 +206,8 @@ function foreignOnBranch(ctx, d, head) {
   const range = adoptionRange(ctx, d);
   if (!range.ends.length || (!d.meta.branch?.lastSeen && !range.seen)) return { ...range, rows: new Map(), theirs: [] };
   const rows = rangeCommits(ctx, [head, ...range.ends.map((e) => `^${e}`)]);
-  return { ...range, rows, theirs: [...rows.values()].filter((c) => !d.commits?.[c.sha] && !ownInterrupted(ctx, d, c.sha, c.task)).map((c) => c.sha) };
+  // Every unrecorded commit is recorded with what it is (T11-a): DevPilot's own interrupted commit is adopted when it is exact.
+  return { ...range, rows, theirs: [...rows.values()].filter((c) => !d.commits?.[c.sha]).map((c) => c.sha) };
 }
 
 /**
@@ -276,7 +277,7 @@ export function applyAdoption(ctx, d, emit, a) {
   }
   const b = d.meta.branch; const { from, branch, head } = a.items; const at = nowIso(ctx.now());
   // Classified as findUnexpectedCommits does: DevPilot's own interrupted commit is not foreign.
-  if (found.theirs.length) registerForeign(ctx, d, emit, found.theirs, found.rows);
+  if (found.theirs.length) recordCommits(ctx, d, emit, found.theirs, found.rows);
   b.adoptions = [...(b.adoptions ?? []), { from, to: branch, head, lastSeen: b.lastSeen ?? null, approval: a.id, at }];
   Object.assign(b, { name: branch, lastSeen: head, hold: null, diverged: null });
   emit('branch.adopted', { key: `adopted:${a.id}`, summary: `Work continues on "${branch}" (was "${from}"), approved in ${a.id}. Verified work is checked again before its commit` });

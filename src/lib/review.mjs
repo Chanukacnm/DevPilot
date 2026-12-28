@@ -140,6 +140,7 @@ export function specialistsLeft(ctx, d, item) {
  * correction not reviewed yet.
  */
 export function reviewsNeeded(ctx, d, item) {
+  if (item.inclusion) return 1; // commits DevPilot did not make get one independent review of exactly their content (T11-a)
   const min = ctx.config.review.minReviews; if (min >= 3) return min;
   const left = specialistsLeft(ctx, d, item).length; const done = item.cycle ?? 0;
   if (!done) return Math.max(min, 1 + left);
@@ -360,7 +361,7 @@ export function verificationProblems(ctx, d, item) {
     const invalid = sel.selected.filter((s) => s.action !== 'reuse' && latestResult(d, s.unit, s.fingerprint)?.status !== 'PASSED');
     if (invalid.length) add('TESTS', `Checks have no valid passing result: ${invalid.slice(0, 5).map((s) => s.unit.id).join(', ')}`);
     if (sel.missing.length) add('MISSING_TESTS', `Required tests do not exist: ${sel.missing.join(', ')}`);
-    if (!sel.selected.length && item.role !== 'documentation') add('NO_CHECK', 'No check covers this change');
+    if (!sel.selected.length && item.role !== 'documentation' && !item.inclusion) add('NO_CHECK', 'No check covers this change');
   }
   return out;
 }

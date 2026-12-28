@@ -236,14 +236,16 @@ test("ext2 (iv): a file of the task that the user commits while it runs stays in
   assert.match(packet, /## Already in commits DevPilot did not make[\s\S]*package\.json: [0-9a-f]{10}/);
 });
 
-test('ext2 (iv): a verified task whose whole content the user committed is named so, and is neither committed again nor blocked', async (t) => {
+// T11-a: a commit of the user with exactly the reviewed content is the task's commit (exact adoption, which also closes FO-9).
+test('ext2 (iv): a verified task whose whole content the user committed counts as committed by that commit, and is neither committed again nor blocked', async (t) => {
   const { root, ctx } = makeProject(t, { settings: { commits: { auto: false } } }); start(ctx, [task('T1')]);
   await drive(ctx, {}, { until: (c) => c.state.items.T1.verification === 'verified' });
   git(root, 'add', 'src/t1.mjs', 'tests/t1.test.mjs'); git(root, 'commit', '-q', '-m', 'Commit the work myself');
   ctx.store.transact((d) => { d.items.T1.commitAnswer = { status: 'approved', snapshot: d.items.T1.snapshot }; }); // committing would be allowed
   await advance(ctx); await advance(ctx);
-  const i = ctx.state.items.T1;
-  assert.equal(i.delivery, 'none'); assert.match(effective(ctx.state, i).label, /its content is in commit [0-9a-f]{10}/);
+  const i = ctx.state.items.T1; const mine = git(root, 'rev-parse', 'HEAD');
+  assert.equal(i.delivery, 'committed'); assert.equal(i.commit, mine); assert.equal(ctx.state.commits[mine].label, 'exact'); assert.equal(effective(ctx.state, i).label, 'Committed');
+  assert.equal(git(root, 'log', '-1', '--format=%s'), 'Commit the work myself', 'not committed again');
   assert.ok(!Object.values(ctx.state.blockers).some((b) => b.item === 'T1' && /git commit failed|stopped moving/.test(b.title)));
 });
 
@@ -329,10 +331,10 @@ test("FO-1: another task's new test that fails does not hold a task back", async
 });
 
 // ---- FO-2: a verified task whose content the user committed counts as done ----
-test('FO-2: when the user commits exactly a task\'s files during its review, nothing is committed again, no blocker is made, and the next task starts', async (t) => {
+test('FO-2: when the user commits exactly a task\'s files during its review, that commit is the task\'s, no blocker is made, and the next task starts', async (t) => {
   const { root, ctx } = makeProject(t); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); let once = false;
   await drive(ctx, { reviewer(a) { if (a.item.id === 'T1' && !once) { once = true; git(root, 'add', 'src/t1.mjs', 'tests/t1.test.mjs'); git(root, 'commit', '-q', '-m', 'My own commit of the work'); } return defaults.reviewer(a); } });
-  assert.match(effective(ctx.state, ctx.state.items.T1).label, /its content is in commit/);
+  const mine = git(root, 'log', '--format=%H', '--grep=^My own commit of the work$'); assert.equal(ctx.state.items.T1.commit, mine); assert.equal(effective(ctx.state, ctx.state.items.T1).label, 'Committed');
   assert.deepEqual(Object.values(ctx.state.blockers).filter((b) => b.item === 'T1').map((b) => b.title), []);
   assert.equal(ctx.state.items.T2.delivery, 'committed');
 });

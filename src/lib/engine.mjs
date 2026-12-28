@@ -4,14 +4,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { clip, DevPilotError, fail, hashOf, nowIso, readJson, toPosix } from './util.mjs';
-import { leaves } from './plan.mjs';
+import { leaves, scopeHash } from './plan.mjs';
 import { heldBy, isVerified, move, openGates } from './lifecycle.mjs';
 import { UNCHECKED, acceptRisk, addFinding, findingsOf, foreignEdits, openBlocking, readyToVerify, verificationProblems } from './review.mjs';
 import { checkTogether, runChecks, taskSelection } from './testing.mjs';
-import { commitTask, findUnexpectedCommits, gitLock, rebaseOntoHead } from './commit.mjs';
+import { adoptCommit, cleanMerge, commitTask, findUnexpectedCommits, gitLock, heldBlocker, holdTask, parentsOf, rebaseOntoHead, routeTargets, sameContent, targetHolds } from './commit.mjs';
 import { closeWorkspace, committedElsewhere, dropDrafts, openTaskCopy, restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { addBlocker, applyDecision, askAboutGates, blockedBy, checkDecisions, clearGate, openBlockers, openDecidedGates, pruneBlockers, refreshContradictions, removeGate, repairGates, resolveBlocker, supersedeGateRequests } from './blockers.mjs';
-import { approvalCheck, requestApproval, scopeApproval } from './approvals.mjs';
+import { approvalCheck, closeRequest, requestApproval, scopeApproval } from './approvals.mjs';
 import { ACTIVE, activeWorkers, builderObstacle, candidates, capacity, checkWaitOf, togetherKey, closeStrays, completeWorker, dispatch, parseResult, reapWorkers, recordTests, workerLost } from './workers.mjs';
 import { claimCoordinator, hostId, processStart } from './context.mjs';
 import { PLANNING_STAGES, afterPlanning, applyRejected, applyStage, designGates, dispatchStages, importConfigured, prepareAnalysis, readyStages, useAnalysis } from './bootstrap.mjs';
@@ -45,7 +45,7 @@ function applyAnswers(ctx, d, emit) {
     if (a.kind === 'scope' && a.status === 'rejected') applyRejected(ctx, d, emit, a);
     if (a.kind === 'design') applyRejected(ctx, d, emit, a); // an approval is recorded on the design versions, a rejection starts a revision
     if (a.kind === 'commit-task' && d.items[a.item]) d.items[a.item].commitAnswer = { status: a.status, snapshot: a.binding };
-    if (a.kind === 'commit' && d.commits[a.decision]) d.commits[a.decision].status = a.status === 'approved' ? 'accepted' : 'excluded';
+    if (a.kind === 'commit') answerInclusion(ctx, d, emit, a); // T11-a: an approval starts checks and a review, never delivery
     if (a.kind === 'amend' && a.status === 'approved' && d.prs[a.item]) d.prs[a.item].amend = a.items;
     if (a.kind === 'isolation') applyBranchAnswer(ctx, d, emit, a); // task worktrees: written into the configuration
     if (a.kind === 'branch-adoption') applyAdoption(ctx, d, emit, a); // T9: checked again, then work continues on the checked-out branch
@@ -58,13 +58,140 @@ function applyAnswers(ctx, d, emit) {
   }
 }
 
+// ---- commits DevPilot did not make (T11-a) ---------------------------------------------------------------------------------
+// An approval to include such commits starts their checks and one independent review of exactly their content, with no
+// builder. Only a pass makes them deliverable. Commits a target already holds, and merges that add nothing, need neither.
+
 function askAboutCommits(ctx, d, emit) {
   if (!ctx.config.delivery.authorized) return;
-  for (const c of Object.values(d.commits)) {
-    if (c.status !== 'unexpected' || c.asked) continue;
-    c.asked = true;
-    requestApproval(ctx, d, emit, { kind: 'commit', title: `Include commit ${c.sha.slice(0, 10)} in delivery`, decision: c.sha, binding: c.sha, details: [`"${c.subject}" was not made by DevPilot, so it has not been reviewed`, `Files: ${c.files.slice(0, 10).join(', ')}`, 'Reject to leave it out of pull requests. It stays in your branch either way'] });
+  const waiting = Object.values(d.commits).filter((c) => c.status === 'unexpected' && !c.asked); if (!waiting.length) return;
+  let targets = []; try { targets = routeTargets(ctx); } catch { /* no target can be read: every commit is asked about */ }
+  const ask = [];
+  // A fixed number of Git commands, however many commits wait (BA-1): which of them exist, which of them the work branch
+  // holds, and which of those every route's fetched target holds (IR-5). The work branch is read by name, not as HEAD, so
+  // another branch checked out for a moment changes nothing.
+  const exists = new Set(ctx.git.lines(['cat-file', '--batch-check=%(objectname) %(objecttype)'], { input: `${waiting.map((c) => c.sha).join('\n')}\n` }).filter((l) => l.endsWith(' commit')).map((l) => l.split(' ')[0]));
+  let holds = { inTarget: new Set(), offWork: new Set() }; try { holds = targetHolds(ctx, d, waiting.map((c) => c.sha).filter((x) => exists.has(x))); } catch { /* asked about */ }
+  for (const c of waiting) {
+    // A commit the work branch no longer holds is not asked about: it is not delivered from it.
+    if (!exists.has(c.sha) || holds.offWork.has(c.sha)) continue;
+    // Already in every route's target: no change of this branch, so no question, test run or review of its own. It is
+    // decided again for the target of each delivery.
+    if (holds.inTarget.has(c.sha)) { Object.assign(c, { status: 'in-target', asked: true }); continue; }
+    if (c.merge && cleanMerge(ctx, c)) {
+      Object.assign(c, { status: 'included', label: 'clean-merge', asked: true });
+      emit('commit.clean-merge', { key: `clean-merge:${c.sha}`, summary: `Merge ${c.sha.slice(0, 10)} adds nothing beyond its parents, so it needs no review of its own. The combined checks still run before delivery` });
+      continue;
+    }
+    ask.push(c);
   }
+  // Contiguous commits are asked about together, and one test run and one independent review cover them.
+  const groups = [];
+  for (const c of ask.sort((a, b) => a.n - b.n)) { const g = groups.at(-1); const prev = g?.at(-1); if (prev && !c.merge && !prev.merge && parentsOf(ctx, c)[0] === prev.sha) g.push(c); else groups.push([c]); }
+  for (const group of groups) {
+    // Commits whose own checks or review found problems, and that this one may correct, are checked again with it.
+    // The walk goes back along first parents down to the targets, with one Git command for the group. Commits that are
+    // cleared already lie between them and are stepped over: DevPilot's own verified commits, included commits and clean
+    // merges are in the range's content and reviewed or checked already, and commits in the target are no change (IR-4).
+    const before = []; const p = group[0].merge ? null : parentsOf(ctx, group[0])[0];
+    const failedAt = (c) => c?.status === 'held' && c.label === 'evaluation-failed';
+    const clearedAt = (c) => !!c && ((c.item && c.status === 'verified') || c.status === 'included' || c.status === 'in-target');
+    const chain = p ? ctx.git.lines(['rev-list', '--first-parent', '-n', '1000', p, ...targets.flat().map((t) => `^${t}`)]) : [];
+    for (const x of chain) { const c = d.commits[x]; if (failedAt(c)) before.unshift(c); else if (!clearedAt(c)) break; }
+    const g = [...before, ...group]; for (const c of g) c.asked = true;
+    const shas = g.map((c) => c.sha); const first = shas[0]; const last = shas.at(-1); const tree = ctx.git.tree(last);
+    requestApproval(ctx, d, emit, {
+      kind: 'commit', title: shas.length === 1 ? `Include commit ${first.slice(0, 10)} in delivery` : `Include ${shas.length} commits, ${first.slice(0, 10)} to ${last.slice(0, 10)}, in delivery`,
+      decision: last, binding: `range:${first}:${last}:${tree}`, items: { shas, first, last, tree },
+      details: [...g.slice(0, 20).map((c) => `${c.sha.slice(0, 10)} "${c.subject}"${c.status === 'held' ? ' (held: its earlier checks or review found problems)' : ''}. Files: ${c.files.slice(0, 8).join(', ') || 'none'}`), ...(g.length > 20 ? [`And ${g.length - 20} more`] : []),
+        'DevPilot did not make these commits. Approving starts their checks and one independent review of exactly this content; they are delivered only if both pass', 'Reject to leave them out of pull requests. They stay in your branch either way'],
+    });
+  }
+}
+
+/** The answer to an "Include commit" request. It is bound to exactly the commits it lists. */
+function answerInclusion(ctx, d, emit, a) {
+  const shas = a.items?.shas ?? [a.decision]; const recs = shas.map((s) => d.commits[s]);
+  if (a.status !== 'approved') { for (const c of recs) if (c && (c.status === 'unexpected' || c.label === 'evaluation-failed')) Object.assign(c, { status: 'excluded' }); return; }
+  const head = ctx.git.head(); const waits = (c) => c && (c.status === 'unexpected' || (c.status === 'held' && c.label === 'evaluation-failed'));
+  if (recs.some((c) => !waits(c) || !ctx.git.resolve(c.sha) || !ctx.git.isAncestor(c.sha, head)) || (a.items?.tree && ctx.git.tree(shas.at(-1)) !== a.items.tree)) {
+    a.problem = 'The commits changed since the request, or are no longer on the branch, so nothing was started. The commits that are there now are asked about again';
+    for (const c of recs) if (c?.status === 'unexpected') c.asked = false;
+    return;
+  }
+  startEvaluation(ctx, d, emit, shas, a.id);
+}
+
+/** Checks and one independent review of exactly these commits, as a task with no builder (IN-n). */
+function startEvaluation(ctx, d, emit, shas, approval) {
+  const first = shas[0]; const last = shas.at(-1); const base = ctx.git.resolve(`${first}^1`); const at = nowIso(ctx.now());
+  if (!base) { for (const s of shas) if (d.commits[s]) d.commits[s].problem = 'It is the first commit of the repository, so there is nothing to compare it with'; return null; }
+  const n = (d.meta.inclusionSeq ?? 0) + 1; d.meta.inclusionSeq = n; const id = `IN-${n}`; const sid = `${id}-S1`;
+  const files = ctx.git.changedBetween(base, last).sort();
+  d.snapshots[sid] = { id: sid, item: id, n: 1, base, commit: last, tree: ctx.git.tree(last), files, outside: [], label: 'commits to include', at };
+  const listed = shas.map((s) => `${s.slice(0, 10)} "${d.commits[s]?.subject ?? ''}"`);
+  const item = {
+    id, kind: 'task', parent: null, dependsOn: [], requirements: [], files, planned: files, resources: [], tests: [], gates: [], priority: 'high', risk: 'normal', workstream: 'default', role: 'builder',
+    title: clip(shas.length === 1 ? `Check commit ${first.slice(0, 10)} before it is delivered` : `Check commits ${first.slice(0, 10)} to ${last.slice(0, 10)} before they are delivered`, 200),
+    objective: clip(`Commits DevPilot did not make, which the user asked to include in delivery in ${approval}: ${listed.join(', ')}.`, 2000),
+    description: 'Run the checks on exactly this content and review it independently. Nothing is built or changed here: a problem keeps the commits out of delivery until a correcting commit is checked and reviewed together with them.',
+    acceptance: [{ id: 'AC-1', text: 'The checks pass on exactly the content of these commits' }, { id: 'AC-2', text: 'An independent review finds no blocking problem in exactly this content' }],
+    impl: 'implemented', verification: 'testing', delivery: 'none', activation: 'not_applicable', hold: null, cycle: 0, base, snapshot: sid,
+    inclusion: { approval, shas }, history: [{ at, event: 'created', note: `checks and review of ${shas.length} commit(s), approved in ${approval}` }], createdAt: at, source: `inclusion ${approval}`,
+  };
+  item.scope = scopeHash(item); d.items[id] = item;
+  for (const s of shas) {
+    const c = d.commits[s]; const was = c.evaluation && d.items[c.evaluation];
+    if (was && was.id !== id && !was.inclusion.replacedBy) {
+      was.inclusion.replacedBy = id;
+      for (const b of openBlockers(d)) if (b.item === was.id) resolveBlocker(ctx, d, emit, b.id, { resolution: `Checked again together with the correction in ${id}`, by: 'engine' });
+      was.hold = { kind: 'deferred', reason: `Replaced by ${id}`, at };
+    }
+    Object.assign(c, { status: 'evaluating', evaluation: id }); delete c.label;
+  }
+  emit('inclusion.started', { item: id, summary: `${id}: checks and one independent review of ${shas.length} commit(s) DevPilot did not make start now, as approved in ${approval}. They are delivered only if both pass` });
+  return id;
+}
+
+/** The end of an evaluation: a pass makes the commits deliverable; a problem keeps them held, with one blocker. */
+function finishInclusions(ctx, d, emit) {
+  for (const i of Object.values(d.items)) {
+    if (!i.inclusion || i.inclusion.replacedBy) continue;
+    const recs = i.inclusion.shas.map((s) => d.commits[s]).filter((c) => c?.evaluation === i.id);
+    if (isVerified(i) && i.delivery === 'none') {
+      for (const c of recs) Object.assign(c, { status: 'included', label: 'reviewed' });
+      move(i, 'delivery', 'committed', 'its commits are on the branch', ctx.now()); i.commit = i.inclusion.shas.at(-1);
+      emit('inclusion.passed', { item: i.id, summary: `${i.id}: the checks and the independent review passed, so ${recs.length} commit(s) can be delivered` });
+    } else if (i.verification === 'fixing' && !i.inclusion.failed) {
+      i.inclusion.failed = nowIso(ctx.now());
+      for (const c of recs) Object.assign(c, { status: 'held', label: 'evaluation-failed' });
+      const open = findingsOf(d, i).filter((f) => ['OPEN', 'REOPENED'].includes(f.status));
+      addBlocker(ctx, d, emit, { item: i.id, kind: 'technical', source: 'inclusion', findings: open.map((f) => f.id),
+        title: `The checks or the review of ${recs.length === 1 ? `commit ${recs[0].sha.slice(0, 10)}` : `${recs.length} commits`} found ${open.length} problem(s)${open.length ? `: ${clip(open.slice(0, 3).map((f) => f.title).join('; '), 300)}` : ''}. They stay out of delivery`,
+        recommended: 'Add a commit that corrects them. DevPilot then asks to include the held commits and the correction together, and checks and reviews them again as one range; earlier results are not reused' });
+    }
+  }
+}
+
+/** Saved state of earlier versions: an approval alone made a commit deliverable there. Done once (T11-a criterion 9). */
+function migrateCommits(ctx, d, emit) {
+  if (d.meta.t11) return; d.meta.t11 = nowIso(ctx.now()); const touched = [];
+  for (const c of Object.values(d.commits)) {
+    if (c.item || !['accepted', 'unexpected'].includes(c.status)) continue;
+    if (Object.values(c.routes ?? {}).some((r) => r?.status === 'merged')) continue; // merged pull requests are left as they were
+    let trailer; try { trailer = ctx.git.text(['show', '-s', '--no-show-signature', '--format=%(trailers:key=DevPilot-Task,valueonly)', c.sha]).trim(); } catch { continue; }
+    if (trailer) {
+      Object.assign(c, { status: 'held', label: 'needs-review', why: 'lines', migrated: true }); touched.push(c.sha);
+      for (const a of Object.values(d.approvals)) if (a.status === 'pending' && a.kind === 'commit' && (a.decision === c.sha || a.items?.shas?.includes(c.sha))) closeRequest(ctx, a, 'superseded', { note: `${c.sha.slice(0, 10)} carries DevPilot lines, so it is held for review` });
+      heldBlocker(ctx, d, emit, c.sha);
+    } else if (c.status === 'accepted') {
+      const a = Object.values(d.approvals).filter((x) => x.kind === 'commit' && x.decision === c.sha && x.status === 'approved').at(-1);
+      Object.assign(c, { status: 'unexpected', migrated: true }); touched.push(c.sha); startEvaluation(ctx, d, emit, [c.sha], a?.id ?? 'an earlier approval');
+    }
+  }
+  if (!touched.length) return;
+  emit('commit.migrated', { summary: `${touched.length} commit(s) that an earlier version would deliver on an approval alone are checked again: commits with DevPilot lines are held for review, and approved ones are tested and reviewed before delivery` });
+  for (const p of Object.values(d.prs)) if (p.state === 'open' && (p.commits ?? []).some((s) => touched.includes(s))) emit('pr.notice', { key: `t11-notice:${p.key}`, summary: `The open pull request ${p.url || p.id} holds commit(s) delivered on an approval alone: ${p.commits.filter((s) => touched.includes(s)).map((s) => s.slice(0, 10)).join(', ')}. They are held or checked again now` });
 }
 
 /** When commits are not made automatically, each verified task asks for its commit. A commit the user made is recognized. */
@@ -110,6 +237,10 @@ function ownershipWaits(ctx, d, emit) {
   // is named so, and is not committed; what happens to those commits is decided where they are found.
   for (const i of leaves(d.items).filter((x) => isVerified(x) && x.delivery === 'none' && !x.workspace)) {
     const commits = contentInOf(ctx, d, i); const inside = commits.length > 0;
+    // One of them holds exactly the reviewed change: it is the task's commit, whoever made it (T11-a, exactuser).
+    const snap = inside ? d.snapshots[i.snapshot] : null;
+    const exact = inside && commits.find((sha) => { const c = d.commits[sha]; return (!c || (!c.item && ['unexpected', 'held'].includes(c.status) && c.label !== 'evaluation-failed')) && sameContent(ctx, snap, sha); });
+    if (exact) { adoptCommit(ctx, d, emit, i.id, exact, { how: 'its exact reviewed content, in a commit DevPilot did not make' }); continue; }
     if (inside && i.contentIn?.commits?.join() !== commits.join()) { i.contentIn = { commits, at: nowIso(ctx.now()) }; emit('task.content-in', { item: i.id, commits, summary: `${i.id} is verified, and all of its content is already in ${commits.map((c) => c.slice(0, 10)).join(', ')}, which DevPilot did not make. It is not committed again` }); }
     else if (!inside && i.contentIn) delete i.contentIn;
   }
@@ -204,7 +335,7 @@ export function reconcile(ctx) {
     ctx.assertCoordinator(d);
     d.meta.branch ??= { name: ctx.git.branch(), baseline: ctx.git.head(), lastSeen: ctx.git.head(), hold: null };
     d.meta.branch.name ??= ctx.git.branch();
-    reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); closeStrays(ctx, d, emit); ownershipWaits(ctx, d, emit); applyAnswers(ctx, d, emit); designGates(ctx, d, emit); repairGates(ctx, d, emit); supersedeGateRequests(ctx, d, emit); refreshContradictions(ctx, d, emit); openDecidedGates(ctx, d, emit); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
+    migrateCommits(ctx, d, emit); reapWorkers(ctx, d, emit); endWaits(ctx, d, emit); closeStrays(ctx, d, emit); ownershipWaits(ctx, d, emit); applyAnswers(ctx, d, emit); finishInclusions(ctx, d, emit); designGates(ctx, d, emit); repairGates(ctx, d, emit); supersedeGateRequests(ctx, d, emit); refreshContradictions(ctx, d, emit); openDecidedGates(ctx, d, emit); pruneBlockers(ctx, d, emit); heal(ctx, d, emit);
     importConfigured(ctx, d, emit);
     checkDecisions(ctx, d, emit); // decision conflicts that arise during execution get their blocker now, not at the next planning
     findUnexpectedCommits(ctx, d, emit); noticeBranch(ctx, d, emit); askAboutCommits(ctx, d, emit); askToCommit(ctx, d, emit);
@@ -272,7 +403,7 @@ const waitsFor = (ctx, d, i) => {
   });
 };
 /** Verified tasks that may be committed now. */
-export const toCommit = (ctx, d) => leaves(d.items).filter((i) => isVerified(i) && i.delivery === 'none' && mayCommit(ctx, i) && !heldBy(d, i) && !waitsFor(ctx, d, i).length && !foreignEdits(d, i).length && !i.contentIn);
+export const toCommit = (ctx, d) => leaves(d.items).filter((i) => isVerified(i) && i.delivery === 'none' && mayCommit(ctx, i) && !heldBy(d, i) && !waitsFor(ctx, d, i).length && !foreignEdits(d, i).length && !i.contentIn && !i.inCommit && !i.inclusion && i.mismatchSnapshot !== i.snapshot);
 export function commitVerified(ctx, { quick = false } = {}) {
   const made = []; if (restricted(ctx.state, 'commits')) return made; const wait = quick ? { timeoutMs: 3_000 } : {};
   // With Git busy, a quick pass leaves the commits to the background process, which waits for Git.
@@ -296,11 +427,23 @@ export function commitVerified(ctx, { quick = false } = {}) {
         branchHeld = true; // an earlier refusal may name an approval that was answered since: only the newest one stays open
         ctx.store.transact((d, emit) => { for (const b of openBlockers(d)) if (b.source === 'commit' && b.title !== clip(e.message, 500) && b.title.startsWith(`${b.item} is verified but not committed: `)) resolveQuietly(ctx, d, emit, b, 'Replaced by the newest state of the branch approval'); });
       }
+      // A commit that differs from the reviewed content is recorded and holds the task, or the task is verified again (T11-a).
+      if (e.code === 'COMMIT_HELD') { ctx.store.transact((d, emit) => { const i = d.items[it.id]; if (e.details?.sha && isVerified(i) && i.delivery === 'none') holdTask(d, emit, i, e.details.sha, e.details.label ?? 'needs-review', ctx.now()); }); continue; }
+      if (e.code === 'COMMIT_REVERIFY') continue;
       if (e.code === 'CONFLICT') { try { moveOntoHead(ctx, it.id, e.details, wait); } catch (x) { if (busy(x)) break; contained(ctx, it.id, 'commit', x); } continue; }
       // A commit hook that formats files is normal. What it made is reviewed like any other change, and then committed.
       if (e.code === 'NOT_VERIFIED' || (e.code === 'COMMIT_MISMATCH' && (it.hookRounds ?? 0) < 2)) {
         const why = e.code === 'NOT_VERIFIED' ? 'changed before commit' : 'changed by a commit hook';
-        ctx.store.transact((d) => { const item = d.items[it.id]; if (!isVerified(item)) return; takeSnapshot(scoped({ ...ctx, state: d }, item), d, item, why); if (e.code === 'COMMIT_MISMATCH') item.hookRounds = (item.hookRounds ?? 0) + 1; move(item, 'verification', 'testing', why, ctx.now()); });
+        ctx.store.transact((d, emit) => {
+          const item = d.items[it.id]; if (!isVerified(item)) return; const before = item.snapshot;
+          takeSnapshot(scoped({ ...ctx, state: d }, item), d, item, why);
+          if (e.code === 'COMMIT_MISMATCH') {
+            item.hookRounds = (item.hookRounds ?? 0) + 1;
+            // The task's files do not have what the hook changed: the same commit is not tried again until they change (T11-a).
+            if (item.snapshot === before) { item.mismatchSnapshot = item.snapshot; addBlocker(ctx, d, emit, { item: it.id, kind: 'technical', source: 'commit', code: 'COMMIT_MISMATCH', title: `${it.id} was not committed: a commit hook changed its commit, and the task's files do not have that change. Nothing was committed or undone`, recommended: 'Keep commit hooks from changing commits, or make the same change in the task files. The commit is not tried again until the files change' }); return; }
+          }
+          move(item, 'verification', 'testing', why, ctx.now());
+        });
         continue;
       }
       if (['SECRETS', 'IDENTITY'].includes(e.code)) ctx.store.transact((d, emit) => addBlocker(ctx, d, emit, { item: it.id, kind: 'security', title: e.message, source: 'commit' })); else contained(ctx, it.id, 'commit', e);
@@ -419,7 +562,8 @@ export async function testTask(ctx, id) {
     const copy = openTaskCopy(s, it);
     try {
       const selection = taskSelection(s, it, { complete: true, copy });
-      const results = await runChecks(s, { dir: copy.dir, selection, item: it });
+      // Commits DevPilot did not make get a fresh run: earlier results are not reused for them (T11-a).
+      const results = await runChecks(s, { dir: copy.dir, selection, item: it, force: !!it.inclusion });
       if (ctx.state.items[id].snapshot !== it.snapshot) return null;
       await checkTogether(s, it, selection, results); // two tasks that wait for each other (FO-4)
       if (ctx.state.items[id].snapshot !== it.snapshot) return null;
@@ -474,7 +618,7 @@ export async function advance(ctx, { takeover = false } = {}) {
 export function reportStalled(ctx) {
   const d0 = ctx.state;
   if (ctx.gitBusy || !running(d0) || ctx.config.mode === 'advisory' || restricted(d0, 'agents') || restricted(d0, 'commits') || activeWorkers(d0).length || pendingTests(d0).length || startable(ctx, d0).length || Object.values(d0.approvals).some((a) => a.status === 'pending')) return [];
-  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !heldBy(d0, i) && !waitsFor(ctx, d0, i).length && !checkWaitOf(d0, i).length && !i.contentIn && !openGates(d0, i).length && !openBlockers(d0).some((b) => b.item === i.id) && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
+  const approved = approvalCheck(ctx, d0); const stuck = leaves(d0.items).filter((i) => !heldBy(d0, i) && !waitsFor(ctx, d0, i).length && !checkWaitOf(d0, i).length && !i.contentIn && !i.inCommit && !i.inclusion?.failed && !i.inclusion?.replacedBy && !openGates(d0, i).length && !openBlockers(d0).some((b) => b.item === i.id) && (isVerified(i) ? i.delivery === 'none' && ctx.config.commits.auto && !i.inclusion : i.verification !== 'none' || ['implemented', 'assigned', 'in_progress'].includes(i.impl)) && approved(i));
   if (!stuck.length) return [];
   return ctx.store.transact((d, emit) => stuck.map((i) => {
     const why = isVerified(i) ? [waitsFor(ctx, d, i).length ? `it waits for ${waitsFor(ctx, d, i).join(', ')} to be committed, because it uses files of ${waitsFor(ctx, d, i).length > 1 ? 'them' : 'it'}` : 'it is verified but was not committed'] : verificationProblems(scoped(ctx, i), d, i).map((p) => p.text);

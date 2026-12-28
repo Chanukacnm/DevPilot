@@ -205,6 +205,8 @@ export function approvalCheck(ctx, d = ctx.state) {
   const held = designHold(ctx, d);
   const single = new Set(Object.values(d.approvals).filter((a) => a.kind === 'task' && a.status === 'approved').map((a) => `${a.item}:${a.binding}`));
   return (item) => {
+    // The checks and review of commits DevPilot did not make were approved on their own, in the user's "Include commit" answer.
+    if (item.inclusion) return true;
     // Improving its own tools is part of the approved policies. It never needs a separate approval and never adds scope.
     if (isCapability(item)) return ctx.config.capabilities.enabled && current.length > 0;
     if (held.length && item.verification !== 'verified' && ancestors(d.items, item).some((n) => held.some((k) => n[k]?.length))) return false;
