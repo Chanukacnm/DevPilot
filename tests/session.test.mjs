@@ -9,7 +9,7 @@ import { START_CACHE_MS, claimCoordinator, createContext, hostId, processStart, 
 import { capacity, touchWorker } from '../src/lib/workers.mjs';
 import { replan } from '../src/lib/bootstrap.mjs';
 import { nowIso } from '../src/lib/util.mjs';
-import { briefing, stopDecision } from '../src/lib/continuation.mjs';
+import { briefing, stopDecision, waitingFor } from '../src/lib/continuation.mjs';
 import { runnerAlive, statusText } from '../src/lib/report.mjs';
 import { commitTask } from '../src/lib/commit.mjs';
 import { activate } from '../src/lib/activation.mjs';
@@ -43,7 +43,11 @@ test('a late result of a replaced agent is refused', async (t) => { let time = D
 
 test('a turn cannot end while work could start, and it gives up without progress', async (t) => {
   const { ctx } = makeProject(t); start(ctx, [task('T1'), task('T2')]); assert.equal(stopDecision(ctx).block, true); assert.equal(stopDecision(ctx).block, true); assert.equal(stopDecision(ctx).block, false, 'no endless loop'); assert.equal(stopDecision(ctx).block, false);
-  const r = await advance(ctx); for (const w of r.started) launch(ctx, w); let s = stopDecision(ctx); assert.match(s.reason, /background process/, 'agents are watched by the background process'); for (let i = 0; i < 3 && s.block; i++) s = stopDecision(ctx); assert.equal(s.block, false, 'no endless loop'); const m = ctx.state.meta.metrics; assert.ok(m.continuations >= 2);
+  const r = await advance(ctx); for (const w of r.started) launch(ctx, w); assert.equal(r.runner, true);
+  // The runner just asked for counts as starting: no second request, from the stop hook or from "devpilot next" (DP-005).
+  assert.match(stopDecision(ctx).reason, /do not start another/, 'one reminder'); assert.equal(stopDecision(ctx).block, false, 'the runner was just asked for'); assert.equal((await advance(ctx)).runner, false); assert.match(waitingFor(ctx), /just started/);
+  ctx.store.transact((d) => { d.meta.runnerAsked = { at: new Date(Date.now() - 3 * 60_000).toISOString() }; });
+  let s = stopDecision(ctx); assert.match(s.reason, /background process/, 'without a record after two minutes, it is asked for again'); for (let i = 0; i < 3 && s.block; i++) s = stopDecision(ctx); assert.equal(s.block, false, 'no endless loop'); const m = ctx.state.meta.metrics; assert.ok(m.continuations >= 2);
   finish(ctx, r.started[0], Object.values(ctx.state.workers)[0].agentId, defaults.builder({ dir: path.join(ctx.root, ctx.state.items.T1.workspace), item: ctx.state.items.T1 })); assert.equal(stopDecision(ctx).block, true, 'progress resets the count: tests are waiting');
 });
 test('the turn may end while only the user is needed, after a pause and after everything is done', async (t) => {

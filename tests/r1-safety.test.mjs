@@ -15,6 +15,9 @@ const ROOT = path.resolve('.');
 // whole test run until CI stops it (once, on one macOS runner, this file printed nothing for 42 minutes).
 const hook = (event, input) => { const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), event], { input: JSON.stringify(input), encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: input.cwd, DEVPILOT_MANAGED_DIR: input.cwd } }); assert.ok(!r.error, `the hook (${event}) did not finish in 60 s for: ${String(input?.tool_input?.command ?? input?.prompt ?? '').slice(0, 200)}\n${r.error?.code ?? ''} ${r.stderr ?? ''}`); assert.equal(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
 const decision = (out) => out?.hookSpecificOutput?.permissionDecision ?? 'allowed';
+// The refusal of the watchdog, which stops a check of a long command after 8 seconds. A timing test must see the check's
+// own answer: a watchdog refusal is also "deny", and would otherwise hide that the check did not finish (main CI, macOS).
+const WATCHDOG = /could not be checked in time/;
 
 const CHANGES = ['git branch feature', 'git branch -c main copy', 'git branch -m main other', 'git branch -D main', 'git switch -c feature', 'git switch main', 'git checkout -b feature', 'git checkout main', 'git worktree add ../copy', 'git -C . worktree add ../copy', 'git update-ref refs/heads/feature HEAD', 'git update-ref --no-deref HEAD HEAD~1', 'git symbolic-ref HEAD refs/heads/feature', 'cd src && git branch feature'];
 const READS = ['git branch', 'git branch --show-current', 'git branch -a', 'git branch --list', 'git branch -vv | cat', 'git branch 2>/dev/null', 'git status', 'git log --oneline -3', 'git symbolic-ref --short HEAD', 'git worktree list', 'git diff main', 'git rev-parse --abbrev-ref HEAD'];
@@ -183,7 +186,7 @@ test('third re-review: unterminated here-documents and here-strings are read in 
   const { root, ctx } = makeProject(t); start(ctx, [task('T1')], { approve: false });
   for (const [tool, c] of [['Bash', 'cat <<A\n'.repeat(25000) + '\ngit push origin main'], ['PowerShell', "@'\n".repeat(66000) + 'git push']]) {
     const t0 = Date.now(); const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), 'pre-tool'], { input: JSON.stringify({ cwd: root, session_id: 'session-1', tool_name: tool, tool_input: { command: c } }), encoding: 'utf8', timeout: 20000, env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } });
-    const ms = Date.now() - t0; assert.equal(decision(r.stdout ? JSON.parse(r.stdout) : null), 'deny', `${tool} ${c.length} characters refused (took ${ms} ms)`); assert.ok(ms < 7500, `${tool} ${c.length} characters took ${ms} ms`);
+    const ms = Date.now() - t0; const out = r.stdout ? JSON.parse(r.stdout) : null; assert.equal(decision(out), 'deny', `${tool} ${c.length} characters refused (took ${ms} ms)`); assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, WATCHDOG, `${tool} ${c.length} characters: the check itself answered, not the watchdog (took ${ms} ms)`); assert.ok(ms < 7500, `${tool} ${c.length} characters took ${ms} ms`);
   }
 });
 
@@ -239,7 +242,7 @@ test('fourth re-review: repeated $\'...\' and $"..." in one word are read in lin
   for (const [tool, c] of [['Bash', `echo ${"$'a'".repeat(15000)}\ngit push`], ['Bash', `echo ${'$"a"'.repeat(15000)}\ngit push`], ['Bash', 'cat <<A\n'.repeat(7500) + '\ngit push origin main'], ['PowerShell', "@'\n".repeat(20000) + 'git push']]) {
     assert.ok(c.length < 65536 && c.length > 55000, `${c.length} characters`);
     const t0 = Date.now(); const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), 'pre-tool'], { input: JSON.stringify({ cwd: root, session_id: 'session-1', tool_name: tool, tool_input: { command: c } }), encoding: 'utf8', timeout: 20000, env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } });
-    const ms = Date.now() - t0; const out = r.stdout ? JSON.parse(r.stdout) : null; assert.equal(decision(out), 'deny', `${tool} ${c.length}`); assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, /too long/); assert.ok(ms < 7500, `${tool} ${c.length} characters took ${ms} ms`);
+    const ms = Date.now() - t0; const out = r.stdout ? JSON.parse(r.stdout) : null; assert.equal(decision(out), 'deny', `${tool} ${c.length}`); assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, /too long/); assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, WATCHDOG, `${tool} ${c.length} characters: the check itself answered, not the watchdog (took ${ms} ms)`); assert.ok(ms < 7500, `${tool} ${c.length} characters took ${ms} ms`);
   }
 });
 

@@ -347,7 +347,7 @@ export function securityReReview(ctx, d, it) {
   const authors = new Set(Object.values(d.workers).filter((w) => w.item === it.id && ['builder', 'fixer'].includes(w.role) && w.agentId).map((w) => w.agentId));
   const tree = d.snapshots?.[it.snapshot]?.tree;
   const sec = Object.values(d.reviews).filter((r) => r.item === it.id && r.round === (it.round ?? 0) && d.workers[r.worker]?.agent === 'security-reviewer');
-  if (!sec.length) return { problem: `${it.id} was verified without a review by the security reviewer (review.cycles below 3 has no security cycle)` };
+  if (!sec.length) return { problem: `${it.id} was verified without a review by the security reviewer (a security-sensitive task needs a review by the security reviewer)` };
   const independent = sec.filter((r) => r.agentId && !authors.has(r.agentId) && (r.runtime || !ctx.config.review.requireRuntimeEvidence));
   if (!independent.length) return { problem: `the security review of ${it.id} came from an agent that wrote the fix, or has no runtime evidence` };
   const current = independent.filter((r) => d.snapshots?.[r.snapshot]?.tree === tree);

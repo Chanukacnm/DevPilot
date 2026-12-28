@@ -494,6 +494,19 @@ test('Azure DevOps create: one POST with the right body', async (t) => {
   assert.deepEqual(requests.map((r) => [r.method, r.path, r.query, r.body]), [['POST', `${AZ_REPO}/pullrequests`, { 'api-version': '7.1' }, { sourceRefName: 'refs/heads/feature/a&b', targetRefName: 'refs/heads/main', title: 'Add a lid', description: 'Keeps the tea warm.', isDraft: true }]]);
 });
 
+test('description update: one PATCH of the title and description only, on GitHub and Azure DevOps', async (t) => {
+  const gh = await github(t, () => ({ body: ghPr(9, { title: 'Add a lid and 1 more' }) }));
+  const a = await gh.provider.updatePullRequest('9', { title: 'Add a lid and 1 more', body: 'Two tasks.' });
+  assert.deepEqual([a.id, a.title, a.state], ['9', 'Add a lid and 1 more', 'open']);
+  assert.deepEqual(gh.requests.map((r) => [r.method, r.path, r.body]), [['PATCH', `${REPO}/pulls/9`, { title: 'Add a lid and 1 more', body: 'Two tasks.' }]]);
+  const az = await azure(t, () => ({ body: azPr(9) }));
+  const b = await az.provider.updatePullRequest('9', { title: 'Add a lid and 1 more', body: 'x'.repeat(5000) });
+  assert.equal(b.id, '9'); assert.deepEqual(az.requests.map((r) => [r.method, r.path, r.query]), [['PATCH', `${AZ_REPO}/pullrequests/9`, { 'api-version': '7.1' }]]);
+  assert.deepEqual(Object.keys(az.requests[0].body).sort(), ['description', 'title']); assert.ok(az.requests[0].body.description.length <= 4000);
+  // A lost answer is not sent again.
+  const lost = await github(t, () => 'drop'); await rejects(lost.provider.updatePullRequest('9', { title: 'x', body: '' }), 'uncertain', lost.token); assert.equal(lost.requests.length, 1);
+});
+
 test('create: a lost answer is "uncertain" and exactly one POST is sent', async (t) => {
   for (const make of [github, azure]) {
     for (const [name, answer] of [['dropped', 'drop'], ['timeout', 'hang'], ['server error', { status: 503, body: { message: 'Unavailable' } }], ['unreadable', { status: 201, body: 'not json' }], ['incomplete', { status: 201, body: {} }]]) {

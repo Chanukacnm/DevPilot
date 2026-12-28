@@ -277,5 +277,7 @@ export function createClient({ label, base, headers = {}, credential, missing, i
     getLink: async (target, from) => request('GET', sameOrigin(target, from)),
     /** Sent once. A lost answer is reported as "uncertain" and never repeated here. */
     post: (route, query, body) => request('POST', hrefOf(route, query), body),
+    /** A change of a pull request's title and description. Sent once, like post. */
+    patch: (route, query, body) => request('PATCH', hrefOf(route, query), body),
   };
 }

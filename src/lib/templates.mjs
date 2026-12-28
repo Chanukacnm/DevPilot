@@ -40,7 +40,7 @@ function settingsOf(doc) {
   const design = DESIGN_GATES.filter((g) => gates.includes(g));
   if (design.length) out.push(['design.firstEnabled', true], ['design.gates', design]);
   if (gates.includes('task')) out.push(['mode', 'strict']);
-  if (doc.reviews?.cycles !== undefined) out.push(['review.cycles', doc.reviews.cycles]);
+  if (doc.reviews?.cycles !== undefined) out.push(['review.minReviews', doc.reviews.cycles]);
   if (doc.tests?.deliveryScope) out.push(['tests.deliveryScope', doc.tests.deliveryScope]);
   if (doc.delivery?.draft !== undefined) out.push(['delivery.draft', doc.delivery.draft]);
   return out;
@@ -55,7 +55,7 @@ export const baseConfig = (raw, name) => normaliseConfig(withWorkflow(raw, name)
 /** A setting of the template that is lower than the one it starts from, as a sentence, or null. */
 function lowered(key, value, base, name) {
   const now = (k) => `${JSON.stringify(valueAt(base, k))} (${k}) with the workflow "${name}". A template can only add to its workflow`;
-  if (key === 'review.cycles' && value < base.review.cycles) return `reviews.cycles: ${value} is fewer than this project's ${now('review.cycles')}`;
+  if (key === 'review.minReviews' && value < base.review.minReviews) return `reviews.cycles: ${value} is fewer than this project's ${now('review.minReviews')}`;
   if (key === 'tests.deliveryScope' && value === 'affected' && base.tests.deliveryScope === 'all') return `tests.deliveryScope: "affected" runs fewer checks before delivery than this project's ${now('tests.deliveryScope')}`;
   if (key === 'delivery.draft' && value === false && base.delivery.draft === true) return `delivery.draft: false drops the draft pull requests of this project's ${now('delivery.draft')}`;
   if (key === 'design.gates' && base.design.firstEnabled) { const gone = base.design.gates.filter((g) => !value.includes(g)); if (gone.length) return `gates: leaves out the ${gone.join(' and ')} gate${gone.length > 1 ? 's' : ''} of this project's ${now('design.gates')}`; }
@@ -82,7 +82,7 @@ export function checkTemplate(tpl, effective = {}, { base = null } = {}) {
   if (Array.isArray(doc.completion) && doc.extends !== 'audit' && !doc.completion.includes('verified')) errors.push('completion: a task is complete only when it is verified, so verified must stay');
   if (doc.extends === 'audit' && stage('build')) errors.push('stages: the "audit" workflow changes no code, so it has no build stage');
   // What the template sets must keep what its workflow needs, and must not lower what the project starts from.
-  const sets = settingsOf(doc).filter(([k, v]) => (k === 'review.cycles' ? Number.isInteger(v) : k === 'delivery.draft' ? typeof v === 'boolean' : true));
+  const sets = settingsOf(doc).filter(([k, v]) => (k === 'review.minReviews' ? Number.isInteger(v) : k === 'delivery.draft' ? typeof v === 'boolean' : true));
   for (const [k, v] of sets) for (const n of needs) if (n.key === k && !n.ok(v)) errors.push(`${k}: the workflow "${doc.extends}" needs ${k} ${n.text}, and this template would set ${JSON.stringify(v)}`);
   if (base && workflow) for (const [k, v] of sets) { const why = lowered(k, v, base, doc.extends); if (why) errors.push(why); }
   // The policy.

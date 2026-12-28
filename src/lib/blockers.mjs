@@ -2,9 +2,9 @@
 // The decision model (shown IDs, states, provenance and the conflict check) is in decisions.mjs; asking, answering through
 // approvals and opening what waited for an answer are here.
 import { clip, fail, hashOf, nowIso, similar, uniq } from './util.mjs';
-import { ancestors, dependencyMap, effectiveDeps, leaves } from './plan.mjs';
+import { ancestors, decisionOfGate, dependencyMap, effectiveDeps, leaves, MANDATORY_GATES, scopeHash } from './plan.mjs';
 import { heldBy, move, isVerified, openGates, readiness, satisfiesDependents } from './lifecycle.mjs';
-import { approvalCheck, requestApproval } from './approvals.mjs';
+import { approvalCheck, closeRequest, requestApproval } from './approvals.mjs';
 import { addFinding, findingsOf, isBlocking } from './review.mjs';
 import { currentDecision, decisionBasis, decisionConflicts, decisionRecord, decisionRef, decisionState, findDecision, withDecisionIndex } from './decisions.mjs';
 
@@ -112,12 +112,12 @@ export const blockerView = (ctx, b, d = ctx.state) => {
  * risk (high, medium or low). affected and alternatives are worked out here and again whenever the blocker is shown.
  * options keeps the plain option texts that the terminal and the dashboard show; choices holds them with pros and cons.
  */
-export function addBlocker(ctx, d, emit, { item = null, kind = 'technical', class: cls = '', title, evidence = '', rootCause = '', source = 'engine', options = [], recommended = '', findings = [], decision = null, codes = [], risks = [], risk = '', owner = '' }) {
+export function addBlocker(ctx, d, emit, { item = null, kind = 'technical', class: cls = '', title, evidence = '', rootCause = '', source = 'engine', options = [], recommended = '', findings = [], decision = null, codes = [], risks = [], risk = '', owner = '', code = '' }) {
   title = clip(title, 500); const same = openBlockers(d).find((b) => b.item === item && b.title === title);
   if (same) return same;
   const n = (d.meta.blockerSeq ?? 0) + 1; d.meta.blockerSeq = n;
   const at = nowIso(ctx.now()); const choices = optionChoices(options);
-  const b = { id: `B-${n}`, item, kind, title, evidence: clip(evidence, 2000), source, options: choices.map((o) => o.option), choices, recommended, findings, decision, codes, affects: item && d.items[item] ? dependantsOf(d.items, item) : [], status: 'open', at, history: [{ at, event: 'opened' }] };
+  const b = { id: `B-${n}`, item, kind, title, evidence: clip(evidence, 2000), source, options: choices.map((o) => o.option), choices, recommended, findings, decision, codes, affects: item && d.items[item] ? dependantsOf(d.items, item) : [], status: 'open', at, history: [{ at, event: 'opened' }], ...(code ? { code } : {}) };
   b.class = blockerClass({ ...b, class: cls }); b.rootCause = clip(rootCause || (cls && CAUSE[b.class]) || title, 1000);
   Object.assign(b, blockerImpact(ctx, d, b));
   Object.assign(b, { risks: risks.map((r) => clip(r, 500)), owner: ownerOf(owner) }); b.risks = blockerRisks(b); b.owner = suggestedOwner(b); b.risk = blockerRiskLevel({ ...b, risk }, b.affected);
@@ -140,7 +140,7 @@ export function resolveBlocker(ctx, d, emit, id, { resolution, evidence = '', by
   const item = d.items[b.item];
   if (item) {
     if (item.hold?.blocker === b.id) item.hold = blockedBy(d, item, at);
-    item.guidance = [...(item.guidance ?? []), { at, text: b.resolution, blocker: b.id }].slice(-10);
+    addGuidance(item, { at, text: b.resolution, blocker: b.id }, emit);
     Object.assign(item, { lost: 0, lostChecks: 0, failures: 0 });
     for (const f of b.findings) if (d.findings[f]) d.findings[f].attempts = 0;
     // An escalation leaves the task in review. Open findings mean the next step is a fix, not another review.
@@ -233,17 +233,20 @@ export function addDecision(ctx, d, emit, { id = null, question = '', context = 
     const s = decisionState(d, old); const ref = decisionRef(d, old);
     if (s === 'superseded') { const now = decisionRef(d, currentDecision(d, old.id)); fail('SUPERSEDED', `${ref} was replaced by ${now} already. Ask again with --supersedes ${now}.`); }
     if (s === 'pending') fail('NOT_DECIDED', `${ref} is not answered yet. Answer it instead: approve ${ref} <your answer>`);
-    const again = list.find((q) => q.supersedes === old.id && q.status === 'pending'); if (again) { addItems(ctx, d, again, items); return again; }
+    const again = list.find((q) => q.supersedes === old.id && q.status === 'pending');
+    if (again) { const given = { context, options, recommended, reason, risks, consequences, authority }; addItems(ctx, d, emit, again, items); return revised(again, given) ? revise(ctx, d, emit, again, given) : again; }
     question ||= old.question; context ||= old.context ?? ''; if (!options.length) options = old.options ?? [];
     if (!consequences.length) consequences = old.consequences ?? []; if (!risks.length) risks = old.risks ?? []; authority ||= old.authority ?? ''; recommended ||= old.recommended ?? '';
   }
   if (!question) fail('USAGE', 'The question is missing.');
   // The question asked again, still open or answered and not replaced, is the same decision. Asking again to change it is not.
-  const exact = !old && list.find((q) => q.question === question && ['pending', 'active'].includes(decisionState(d, q))); if (exact) { addItems(ctx, d, exact, items); return exact; }
+  const exact = !old && list.find((q) => q.question === question && ['pending', 'active'].includes(decisionState(d, q)));
+  if (exact && decisionState(d, exact) === 'pending' && revised(exact, { context, options, recommended, reason, risks, consequences, authority })) { addItems(ctx, d, emit, exact, items); return revise(ctx, d, emit, exact, { context, options, recommended, reason, risks, consequences, authority }); }
+  if (exact) { addItems(ctx, d, emit, exact, items); return exact; }
   // The same question in other words, still open and with the same choices, is asked once. Both wordings are shown, because the
   // answer counts for both. A question that was answered is never taken as the answer to another one.
   const twin = !old && list.find((q) => q.status === 'pending' && !q.supersedes && q.source !== 'registry' && source !== 'registry' && q.sensitive === sensitive && q.options.length > 0 && options.length > 0 && hashOf([...q.options].sort()) === hashOf([...options].sort()) && (q.recommended ?? '') === (recommended ?? '') && similar(q.question, question) > 0.7);
-  if (twin) { twin.also = uniq([...(twin.also ?? []), question]); addItems(ctx, d, twin, items); ask(ctx, d, emit, twin); return twin; }
+  if (twin) { twin.also = uniq([...(twin.also ?? []), question]); addItems(ctx, d, emit, twin, items); ask(ctx, d, emit, twin); return twin; }
   const n = (d.meta.decisionSeq ?? 0) + 1; d.meta.decisionSeq = n;
   const q = { id: id ?? `D-${n}`, question, context, options, recommended, reason, items, sensitive, source, risks: risks.map((r) => clip(r, 500)), consequences: consequencesOf(options, consequences), authority: clip(String(authority ?? '').trim(), 120) || 'user', status: 'pending', answer: null, at: nowIso(ctx.now()), ...(old ? { supersedes: old.id } : {}) };
   if (d.decisions[q.id]) fail('DUPLICATE_DECISION', `${q.id} already exists.`);
@@ -252,19 +255,69 @@ export function addDecision(ctx, d, emit, { id = null, question = '', context = 
   ask(ctx, d, emit, q);
   return q;
 }
-function addItems(ctx, d, q, items) {
-  const more = items.filter((i) => !q.items.includes(i)); q.items = uniq([...q.items, ...more]);
-  if (q.applied) for (const i of more) if (d.items[i]) advise(ctx, d.items[i], q);
+/**
+ * What a pending question asked again changes. Empty values keep what was asked (a shorter call is not a correction), except
+ * where they no longer fit: with new options, a recommendation that is not among them is dropped with its reason, and so is
+ * what was said of an option that was removed.
+ */
+const changesOf = (q, { context, options, recommended, reason, risks, consequences, authority }) => {
+  const newOptions = options.length && hashOf(options) !== hashOf(q.options ?? []) ? options : null; const opts = newOptions ?? q.options ?? [];
+  const c = {
+    ...(context && context !== q.context ? { context } : {}), ...(newOptions ? { options: newOptions } : {}),
+    ...(recommended && recommended !== q.recommended ? { recommended } : {}), ...(reason && reason !== q.reason ? { reason } : {}),
+    ...(risks.length && hashOf(risks) !== hashOf(q.risks ?? []) ? { risks: risks.map((r) => clip(r, 500)) } : {}),
+    ...(authority && clip(String(authority).trim(), 120) !== q.authority ? { authority: clip(String(authority).trim(), 120) } : {}),
+  };
+  if (newOptions && !recommended && q.recommended && !newOptions.includes(q.recommended)) Object.assign(c, { recommended: '', ...(reason ? {} : { reason: '' }) });
+  // A reason given for another recommendation does not go with a new one.
+  if (c.recommended && !reason && q.reason) c.reason = '';
+  if (consequences.length || newOptions) { const next = consequencesOf(opts, consequences.length ? consequences : (q.consequences ?? []).filter((x) => x && typeof x === 'object')); if (hashOf(next) !== hashOf(q.consequences ?? [])) c.consequences = next; }
+  for (const k of ['recommended', 'reason']) if (c[k] === '' && !q[k]) delete c[k];
+  return c;
+};
+const revised = (q, v) => Object.keys(changesOf(q, v)).length > 0;
+/**
+ * A pending question asked again with another context, recommendation, options, risks or authority (DP-027): the decision
+ * keeps its ID and gets a new version, and its request is superseded by one that shows the new text. Nothing was answered
+ * yet, so nothing that depends on the answer changes.
+ */
+function revise(ctx, d, emit, q, v) {
+  const change = changesOf(q, v); const at = nowIso(ctx.now());
+  q.history = [...(q.history ?? []), { at, version: q.version ?? 1, changed: Object.keys(change), before: Object.fromEntries(Object.keys(change).map((k) => [k, q[k] ?? null])) }].slice(-20);
+  Object.assign(q, change, { version: (q.version ?? 1) + 1, revisedAt: at }); q.basis = decisionBasis(d, q);
+  emit('decision.revised', { summary: `${decisionRef(d, q)} was asked again with a changed ${Object.keys(change).join(', ')} (version ${q.version})` });
+  const before = q.approval; ask(ctx, d, emit, { ...q, changed: { since: before, what: Object.keys(change) } });
+  return q;
 }
-const advise = (ctx, it, q) => { it.guidance = [...(it.guidance ?? []), { at: nowIso(ctx.now()), text: `${q.question} Answer: ${q.answer}`, decision: q.id }].slice(-10); };
+function addItems(ctx, d, emit, q, items) {
+  const more = items.filter((i) => !q.items.includes(i)); q.items = uniq([...q.items, ...more]);
+  if (q.applied) for (const i of more) if (d.items[i]) advise(ctx, d.items[i], q, emit);
+}
+const advise = (ctx, it, q, emit) => addGuidance(it, { at: nowIso(ctx.now()), text: `${q.question} Answer: ${q.answer}`, decision: q.id }, emit);
+
+// ---- guidance for a task (T10) -----------------------------------------------------------------------------------------
+/** How many guidance entries go to agents. Older ones are cut, and the cut is recorded: never silently. */
+export const GUIDANCE_KEPT = 10;
+/**
+ * Add one guidance entry to a task. Each entry raises the task's guidance revision, which a worker's packet is written
+ * against: a packet not started yet is written again at launch, and a running agent's next reviewer is told (T10).
+ */
+export function addGuidance(item, entry, emit = null) {
+  item.guidanceRev = (item.guidanceRev ?? 0) + 1;
+  const all = [...(item.guidance ?? []), { ...entry, rev: item.guidanceRev }];
+  const cut = all.slice(0, Math.max(0, all.length - GUIDANCE_KEPT)); item.guidance = all.slice(-GUIDANCE_KEPT);
+  if (!cut.length) return;
+  item.guidanceCut = (item.guidanceCut ?? 0) + cut.length;
+  emit?.('task.guidance-cut', { item: item.id, key: `guidance-cut:${item.id}:${item.guidanceRev}`, summary: `${item.id}: ${GUIDANCE_KEPT} guidance entries go to its agents, so the oldest no longer does: "${clip(cut.map((g) => g.text).join(' / '), 300)}". ${item.guidanceCut} cut in all` });
+}
 /** Asked through the approval mechanism, so that the answer always comes from the user. */
-function ask(ctx, d, emit, { id, question, context, options, recommended, reason, also = [], risks = [], consequences = [], authority = 'user', supersedes = null }) {
+function ask(ctx, d, emit, { id, question, context, options, recommended, reason, also = [], risks = [], consequences = [], authority = 'user', supersedes = null, version = 1, changed = null }) {
   // Only what was shown is bound. Questions of earlier versions without these fields keep the binding they had.
   const more = risks.length || consequences.some((c) => c.consequence) || authority !== 'user' ? [risks, consequences, authority] : [];
   const old = supersedes ? d.decisions[supersedes] : null;
   const a = requestApproval(ctx, d, emit, {
-    kind: 'decision', title: question, decision: id, binding: hashOf([question, options, recommended, ...also, ...more, ...(old ? [['supersedes', old.id, old.answer]] : [])]),
-    details: [context, ...(old ? [`This replaces ${decisionRef(d, old)} (answered: ${old.answer ?? 'no answer'}). That answer holds until this one is given`] : []), ...also.map((x) => `The answer also counts for: ${x}`), options.length ? `Options: ${options.join(' | ')}` : '', ...consequences.filter((c) => c.consequence).map((c) => `If ${c.option}: ${c.consequence}`), recommended ? `Recommended: ${recommended}${reason ? `. ${reason}` : ''}` : '', risks.length ? `Risks: ${risks.join('; ')}` : '', authority !== 'user' ? `Who may decide: ${authority}. Answer only if you speak for them` : ''].filter(Boolean),
+    kind: 'decision', title: question, decision: id, subject: { kind: 'decision', id, version }, binding: hashOf([question, options, recommended, ...also, ...more, ...(old ? [['supersedes', old.id, old.answer]] : []), ...(version > 1 ? [['version', version, context ?? '']] : [])]),
+    details: [...(changed?.what.length ? [`Changed since ${changed.since ?? 'the last version'}: ${changed.what.map((k) => ({ recommended: 'recommendation', authority: 'who may decide' }[k] ?? k)).join(', ')}`] : []), context, ...(old ? [`This replaces ${decisionRef(d, old)} (answered: ${old.answer ?? 'no answer'}). That answer holds until this one is given`] : []), ...also.map((x) => `The answer also counts for: ${x}`), options.length ? `Options: ${options.join(' | ')}` : '', ...consequences.filter((c) => c.consequence).map((c) => `If ${c.option}: ${c.consequence}`), recommended ? `Recommended: ${recommended}${reason ? `. ${reason}` : ''}` : '', risks.length ? `Risks: ${risks.join('; ')}` : '', authority !== 'user' ? `Who may decide: ${authority}. Answer only if you speak for them` : ''].filter(Boolean),
   });
   d.decisions[id].approval = a.id;
 }
@@ -275,18 +328,94 @@ export function applyDecision(ctx, d, emit, id) {
   if (!q || q.status !== 'approved' || q.applied) return;
   q.applied = nowIso(ctx.now());
   for (const it of Object.values(d.items)) {
-    if (q.items.includes(it.id)) advise(ctx, it, q);
+    if (q.items.includes(it.id)) advise(ctx, it, q, emit);
   }
-  openDecidedGates(ctx, d);
+  openDecidedGates(ctx, d, emit);
+  refreshContradictions(ctx, d, emit);
   for (const b of openBlockers(d)) if (b.decision && findDecision(d, b.decision)?.id === q.id) resolveBlocker(ctx, d, emit, b.id, { resolution: `${decisionRef(d, q)}: ${q.answer}`, by: 'user' });
+}
+
+/**
+ * Pending requests whose text names an option of a decision in force that was not chosen, and not the answer, are flagged
+ * (DP-027): the views show the contradiction next to the request. The notes are worked out again whenever a decision is
+ * answered or replaced and on each engine step, so a note goes once the request and the answer agree. They read words, not
+ * meaning, so a request that says the same in other words is not found. A request first asked after the answer is not
+ * flagged; one that replaces an earlier request counts from when the first was asked.
+ */
+export function refreshContradictions(ctx, d, emit) {
+  const answered = Object.values(d.decisions).filter((q) => decisionState(d, q) === 'active' && q.answer);
+  const firstAsked = (a) => { let x = a; for (let i = 0; i < 50 && x?.replaces && d.approvals[x.replaces]; i++) x = d.approvals[x.replaces]; return x?.requestedAt ?? a.requestedAt; };
+  for (const a of Object.values(d.approvals)) {
+    if (a.status !== 'pending' || a.kind === 'decision') continue;
+    const text = [a.title, ...(a.details ?? [])].join(' \n ').toLowerCase(); const since = firstAsked(a); let note = null;
+    for (const q of answered) {
+      if (since > (q.answeredAt ?? '9')) continue;
+      const answer = String(q.answer).toLowerCase(); if (text.includes(answer)) continue;
+      const hit = (q.options ?? []).find((o) => o.length >= 4 && !answer.includes(o.toLowerCase()) && !o.toLowerCase().includes(answer) && text.includes(o.toLowerCase()));
+      if (hit) { note = { decision: decisionRef(d, q), option: hit, answer: q.answer }; break; }
+    }
+    const was = a.contradicts; const same = was && note && was.decision === note.decision && was.option === note.option && was.answer === note.answer;
+    if (same || (!was && !note)) continue;
+    if (note) { a.contradicts = { ...note, at: nowIso(ctx.now()) }; emit('approval.contradiction', { summary: `${a.id} names "${clip(note.option, 60)}", but ${note.decision} was answered: ${clip(note.answer, 80)}` }); } else { delete a.contradicts; emit('approval.contradiction', { summary: `${a.id} no longer contradicts ${was.decision}` }); }
+  }
 }
 
 /**
  * A gate that waits for a decision opens when the decision was made, also when the gate was added later. The gate may name
  * the decision by its A-n or its D-n; a decision that was replaced counts with the answer of the one that replaced it.
+ * The gate remembers which decision and answer cleared it. When the question is asked again and answered differently, the
+ * gate reopens once: its earlier state goes to the gate history, and the new answer clears it (DP-026, DP-031). The same
+ * answer given again changes nothing, and nothing is ever asked as a separate gate approval.
  */
-export function openDecidedGates(ctx, d) {
-  for (const it of Object.values(d.items)) for (const g of it.gates ?? []) { if (g.kind !== 'decision' || g.status === 'cleared') continue; const q = currentDecision(d, g.decision); if (q && decisionState(d, q) === 'active') Object.assign(g, { status: 'cleared', evidence: `${decisionRef(d, q)}: ${q.answer ?? 'approved'}`, at: nowIso(ctx.now()) }); }
+export function openDecidedGates(ctx, d, emit = () => {}) {
+  for (const it of Object.values(d.items)) for (const g of it.gates ?? []) {
+    if (g.kind !== 'decision') continue;
+    const q = currentDecision(d, g.decision); if (!q) continue; // repairGates holds a gate whose decision cannot be found
+    const live = decisionState(d, q) === 'active'; const answer = q.answer ?? null;
+    if (g.status === 'cleared') {
+      if (g.clearedBy === undefined) {
+        // Cleared by an earlier version: the decision it was cleared with is the one it names, or the one its evidence names
+        // ("A-1: Redis"). If that one was replaced since, the gate reopens once with history and is cleared with the answer in
+        // force. If neither names a decision, nothing is guessed: the gate counts as cleared by the decision in force when it
+        // was first read, which only an answer changed after that reopens.
+        const named = findDecision(d, /^\s*([AD]-[\w-]+):/.exec(String(g.evidence ?? ''))?.[1]) ?? findDecision(d, g.decision);
+        if (!live) continue;
+        if (!named || named.id === q.id) { Object.assign(g, { clearedBy: q.id, answer }); continue; }
+        g.clearedBy = named.id; g.answer = named.answer ?? null;
+      }
+      if (!live || g.clearedBy === q.id) continue;
+      if ((g.answer ?? null) === answer) { g.clearedBy = q.id; continue; }
+      const at = nowIso(ctx.now());
+      it.gateHistory = [...(it.gateHistory ?? []), { ...g, status: 'superseded', reason: `${decisionRef(d, q)} changed the answer to: ${clip(answer ?? 'approved', 200)}`, source: 'decision', at }].slice(-100);
+      emit('gate.reopened', { item: it.id, summary: `${g.id} reopened: ${decisionRef(d, q)} changed the answer` });
+      Object.assign(g, { status: 'open', evidence: '' });
+    }
+    if (live) Object.assign(g, { status: 'cleared', evidence: `${decisionRef(d, q)}: ${answer ?? 'approved'}`, at: nowIso(ctx.now()), clearedBy: q.id, answer });
+  }
+}
+
+/**
+ * Decision gates saved by an earlier version may name their decision only in the title, or not at all (DP-031). Each is
+ * repaired once, with a journal event, when its title names exactly one answered decision. Otherwise one blocker holds it
+ * and says how to fix the plan; it is never asked as a separate gate approval. The blocker closes when the gate is fixed.
+ */
+export function repairGates(ctx, d, emit) {
+  const found = new Map();
+  for (const it of Object.values(d.items)) for (const g of it.gates ?? []) {
+    if (g.kind !== 'decision' || g.status === 'cleared') continue;
+    const key = `${it.id}:${g.id}`;
+    if (g.decision && findDecision(d, g.decision)) continue;
+    // A reference to a question not asked yet keeps the task waiting; it is named in one blocker until the question exists.
+    const r = g.decision ? { error: (id) => `${id} waits for ${clip(String(g.decision), 40)}, which has not been asked. The task waits until a decision with that ID is asked and answered. If the ID is wrong, only the user removes the gate: devpilot gate remove ${id} --reason "<why>"` } : decisionOfGate(d, { title: g.title });
+    if (r.decision) { for (const a of Object.values(d.approvals)) if (a.status === 'pending' && a.kind === 'gate' && a.gate === g.id) Object.assign(a, { status: 'superseded', closedAt: nowIso(ctx.now()), note: `${g.id} is cleared by the answer of ${r.decision}` }); g.decision = r.decision; emit('gate.repaired', { item: it.id, summary: `${g.id}: waits for ${r.decision}, which its title names` }); continue; }
+    found.set(key, true);
+    // A gate request an earlier version made for this gate would only confuse: the gate is answered by its decision.
+    for (const a of Object.values(d.approvals)) if (a.status === 'pending' && a.kind === 'gate' && a.gate === g.id) Object.assign(a, { status: 'superseded', closedAt: nowIso(ctx.now()), note: `${g.id} is a decision gate: it is cleared by the answer of its decision` });
+    if (Object.values(d.blockers).some((b) => b.gateRef === key && b.status === 'open')) continue;
+    const b = addBlocker(ctx, d, emit, { item: it.id, kind: 'decision', class: 'requirement', source: 'gate', owner: 'user', title: g.decision ? `${g.id} waits for ${clip(String(g.decision), 40)}, which has not been asked` : `${g.id} waits for a decision it does not name: ${clip(g.title ?? '', 200)}`, evidence: r.error(g.id), rootCause: 'A plan of an earlier version named the decision only in words', options: g.decision ? [`Ask the decision ${clip(String(g.decision), 40)} and answer it`, `If the ID is wrong: devpilot gate remove ${g.id} --reason "<why>" (only the user approves it)`] : [`Revise the plan so that ${g.id} keeps its title and has "decision": the D-n it waits for`, 'Ask the question with devpilot decision add, then revise the plan'] });
+    b.gateRef = key;
+  }
+  for (const b of openBlockers(d)) if (b.gateRef && !found.has(b.gateRef)) resolveBlocker(ctx, d, emit, b.id, { resolution: 'The gate names its decision now, or it is no longer in the plan', by: 'engine' });
 }
 
 /**
@@ -313,25 +442,33 @@ export function askAboutGates(ctx, d, emit) {
   for (const it of all) {
     if (isVerified(it) || heldBy(d, it) || !approved(it) || effectiveDeps(d.items, it, all).some((x) => !d.items[x] || !satisfiesDependents(d.items[x]))) continue;
     for (const g of openGates(d, it)) {
-      const q = g.kind === 'decision' ? currentDecision(d, g.decision) : null; if (q?.status === 'pending') continue;
+      // A decision gate waits for its decision and is never asked as a gate of its own (DP-026).
+      const q = g.kind === 'decision' ? currentDecision(d, g.decision) : null; if (g.kind === 'decision' && (!q || q.status === 'pending')) continue;
       const before = q ? d.approvals[q.approval] : Object.values(d.approvals).filter((a) => a.kind === 'gate' && a.gate === g.id && a.binding === gateBinding(d.items[g.item], g)).at(-1);
-      if (before?.status === 'rejected') { if (!before.reported) { before.reported = true; addBlocker(ctx, d, emit, { item: it.id, kind: 'external', title: `The user said no to: ${g.title}`, evidence: before.note || `Rejected in ${before.id}`, options: ['Change the plan so that this is not needed', 'Leave the task out'], source: 'gate' }); } } else if (before?.status !== 'pending') requestGate(ctx, d, emit, g.id);
+      if (before?.status === 'rejected') { if (!before.reported) { before.reported = true; addBlocker(ctx, d, emit, { item: it.id, kind: 'external', title: `The user said no to: ${g.title}`, evidence: before.note || `Rejected in ${before.id}`, options: ['Change the plan so that this is not needed', 'Leave the task out'], source: 'gate' }); } } else if (before?.status !== 'pending' && before?.status !== 'withdrawn') requestGate(ctx, d, emit, g.id);
     }
   }
 }
 
-/** Clear a gate that needs outside evidence. Security, acceptance, release and production gates can only be cleared by a user approval. */
+/**
+ * Clear a gate that needs outside evidence. Security, acceptance, release and production gates can only be cleared by a user
+ * approval. An approval, whatever the kind of gate, counts only when it is approved and was asked for this gate as it is now:
+ * the request of a gate that was renamed or changed since clears nothing (DP-027).
+ */
 export function clearGate(ctx, d, emit, gateId, { evidence, approval = null }) {
   for (const it of Object.values(d.items)) {
     const g = it.gates?.find((x) => x.id === gateId);
     if (!g) continue;
     if (g.status === 'cleared') return g;
-    if (BY_USER.has(g.kind)) {
-      const a = d.approvals[approval];
-      if (!a || a.status !== 'approved' || a.binding !== gateBinding(it, g)) fail('NEEDS_USER', `${gateId} can only be cleared by the user. Ask with: devpilot gate request ${gateId}`);
-    } else if (!evidence) fail('NO_EVIDENCE', `Give the evidence that ${gateId} is met.`);
+    if (approval !== null && approval !== undefined && approval !== '') {
+      if (g.kind === 'decision') fail('DECISION_GATE', `${gateId} is cleared by the answer of its decision, not by a gate approval.`);
+      const a = Object.hasOwn(d.approvals, approval) ? d.approvals[approval] : null;
+      const why = !a ? `there is no approval ${clip(String(approval), 40)}` : a.status !== 'approved' ? `${a.id} is ${a.status}, not approved` : a.kind !== 'gate' || a.gate !== gateId ? `${a.id} was not asked for ${gateId}` : a.binding !== gateBinding(it, g) ? `${a.id} was asked for ${gateId} as it was before ("${clip(a.title ?? '', 120)}"); the gate is now "${clip(g.title ?? '', 120)}"` : '';
+      if (why) fail('STALE_APPROVAL', `${gateId} stays open: ${why}. Ask again with: devpilot gate request ${gateId}`);
+    } else if (BY_USER.has(g.kind)) fail('NEEDS_USER', `${gateId} can only be cleared by the user. Ask with: devpilot gate request ${gateId}`);
+    else if (!evidence) fail('NO_EVIDENCE', `Give the evidence that ${gateId} is met.`);
+    if (g.kind === 'production' && it.activation === 'gated' && !it.gates.some((x) => x.id !== g.id && x.kind === 'production' && x.status !== 'cleared')) move(it, 'activation', 'approved', gateId, ctx.now());
     Object.assign(g, { status: 'cleared', evidence: clip(evidence ?? `Approved in ${approval}`, 1000), at: nowIso(ctx.now()) });
-    if (g.kind === 'production' && it.activation === 'gated' && !it.gates.some((x) => x.kind === 'production' && x.status !== 'cleared')) move(it, 'activation', 'approved', gateId, ctx.now());
     emit('gate.cleared', { item: it.id, summary: `${gateId}: ${g.title}` });
     return g;
   }
@@ -339,20 +476,78 @@ export function clearGate(ctx, d, emit, gateId, { evidence, approval = null }) {
 }
 const BY_USER = new Set(['security-approval', 'uat', 'release', 'production', 'decision']);
 export const gateBinding = (it, g) => hashOf(['gate', g.id, g.kind, g.title, it.scope]);
+/**
+ * A pending gate or gate removal request whose gate changed (it was renamed, retyped or its task changed) or no longer exists
+ * is superseded (DP-027): no orphan request stays, and an answer to it would clear nothing anyway (T2-a). Run on each tick.
+ */
+export function supersedeGateRequests(ctx, d, emit) {
+  for (const a of Object.values(d.approvals)) {
+    if (a.status !== 'pending' || !['gate', 'gate-removal'].includes(a.kind) || !a.gate) continue;
+    const it = Object.values(d.items).find((x) => x.gates?.some((g) => g.id === a.gate)); const g = it?.gates.find((x) => x.id === a.gate);
+    if (g && a.kind === 'gate' && g.status === 'cleared') { closeRequest(ctx, a, 'superseded', { note: `${a.gate} was cleared another way: ${clip(g.evidence ?? '', 200)}` }); emit('approval.superseded', { summary: `${a.id} is superseded: ${a.gate} was cleared another way` }); continue; }
+    const then = a.subject?.binding ?? (a.kind === 'gate' ? a.binding : null); if (g && (then === null || then === gateBinding(it, g))) continue;
+    closeRequest(ctx, a, 'superseded', { note: g ? `${a.gate} changed after ${a.id} was asked` : `${a.gate} no longer exists` });
+    emit('approval.superseded', { summary: `${a.id} is superseded: ${g ? `${a.gate} changed after it was asked. Ask again if it is still needed: devpilot gate ${a.kind === 'gate' ? 'request' : 'remove'} ${a.gate}` : `${a.gate} no longer exists`}` });
+  }
+}
+
 export function requestGate(ctx, d, emit, gateId) {
   const it = Object.values(d.items).find((x) => x.gates?.some((g) => g.id === gateId));
   if (!it) fail('UNKNOWN_GATE', `There is no gate ${gateId}.`);
   const g = it.gates.find((x) => x.id === gateId);
-  const a = requestApproval(ctx, d, emit, { kind: 'gate', title: g.title, details: [`${it.id}: ${it.title}`, `Type: ${g.kind}`], binding: gateBinding(it, g), item: it.id });
-  a.gate = gateId;
+  if (g.kind === 'decision') { const q = currentDecision(d, g.decision); fail('DECISION_GATE', `${gateId} waits for ${q ? decisionRef(d, q) : 'a decision'} and clears when it is answered${q?.status === 'pending' ? `: approve ${q.approval} <your answer>` : ''}.`); }
+  return requestApproval(ctx, d, emit, { kind: 'gate', title: g.title, details: [`${it.id}: ${it.title}`, `Type: ${g.kind}`], binding: gateBinding(it, g), item: it.id, gate: gateId, subject: { kind: 'gate', id: gateId, binding: gateBinding(it, g) } });
+}
+
+/**
+ * Ask the user to remove a gate (DP-032). Only the user's typed approval of this request removes it: a plan approval never
+ * removes a gate that only the user clears. The request names the gate as it is now and the reason, so a gate that changes
+ * afterwards is not removed by it.
+ */
+export function requestGateRemoval(ctx, d, emit, gateId, { reason = '' } = {}) {
+  const it = Object.values(d.items).find((x) => x.gates?.some((g) => g.id === gateId));
+  if (!it) fail('UNKNOWN_GATE', `There is no gate ${gateId}.`);
+  const g = it.gates.find((x) => x.id === gateId); const why = clip(String(reason ?? '').trim(), 500);
+  if (!why) fail('USAGE', `Say why ${gateId} is removed: devpilot gate remove ${gateId} --reason "<why>"`);
+  const a = requestApproval(ctx, d, emit, { kind: 'gate-removal', title: `Remove gate ${gateId} of ${it.id}: ${g.title}`, binding: removalBinding(it, g, why), item: it.id, gate: gateId, subject: { kind: 'gate', id: gateId, binding: gateBinding(it, g) }, details: [`${it.id}: ${it.title}`, `Type: ${g.kind}`, `${MANDATORY_GATES.has(g.kind) ? 'Only you clear this gate. ' : ''}It is ${g.status} now`, `Reason: ${why}`, 'Approving removes the gate. It stays in the gate history. The task changes, so its scope is approved again, and any other removal for this task that was asked before this one is answered must be asked again'] });
+  Object.assign(a, { gate: gateId, reason: why });
   return a;
+}
+const removalBinding = (it, g, why) => hashOf(['gate-removal', g.id, gateBinding(it, g), why]);
+/** Carry out an approved gate removal. A request for the gate as it was before clears nothing and says why. */
+export function removeGate(ctx, d, emit, a) {
+  const it = Object.values(d.items).find((x) => x.gates?.some((g) => g.id === a.gate)); const g = it?.gates.find((x) => x.id === a.gate);
+  if (!g) fail('UNKNOWN_GATE', `${a.gate} is no longer in the plan, so ${a.id} removed nothing.`);
+  if (a.status !== 'approved' || a.binding !== removalBinding(it, g, a.reason ?? '')) fail('STALE_APPROVAL', `${a.gate} changed after ${a.id} was asked, so it was not removed. Ask again with: devpilot gate remove ${a.gate} --reason "<why>"`);
+  const at = nowIso(ctx.now());
+  // Activation follows the production gates that remain: none, all cleared, or one still open. A task already active stays
+  // so. Changed first: nothing is half done if it is refused.
+  if (g.kind === 'production' && it.activation !== 'active') {
+    const left = it.gates.filter((x) => x.kind === 'production' && x.id !== g.id);
+    const to = !left.length ? 'not_applicable' : left.every((x) => x.status === 'cleared') ? 'approved' : 'gated';
+    if (it.activation !== to && !(it.activation === 'not_applicable' && to === 'approved')) move(it, 'activation', to, `${g.id} removed in ${a.id}`, ctx.now());
+  }
+  it.gates = it.gates.filter((x) => x.id !== g.id);
+  it.gateHistory = [...(it.gateHistory ?? []), { ...g, status: 'obsolete', reason: a.reason, source: `Removed by the user in ${a.id}`, at }].slice(-100);
+  it.scope = scopeHash(it); it.history = [...(it.history ?? []), { at, event: 'gate removed', note: `${g.id} in ${a.id}` }];
+  emit('gate.removed', { item: it.id, summary: `${g.id} removed in ${a.id}: ${clip(a.reason ?? '', 200)}` });
+  return g;
+}
+/** A gate as every view shows it: its state, and the decision or approval that answers it. */
+export function gateView(d, g) {
+  if (g.kind === 'decision') { const q = currentDecision(d, g.decision); return { id: g.id, kind: g.kind, title: g.title, status: g.status, decision: q ? decisionRef(d, q) : null, approval: q?.approval ?? null }; }
+  const asked = Object.values(d.approvals).filter((a) => a.kind === 'gate' && a.gate === g.id).at(-1);
+  return { id: g.id, kind: g.kind, title: g.title, status: g.status, decision: null, approval: asked?.id ?? null };
 }
 
 /** A blocker is worth attention only while something still waits for it. */
 export function pruneBlockers(ctx, d, emit) {
   // A file of the user that a task needs: once it is committed, the task is checked again.
   for (const b of openBlockers(d)) if (b.source === 'outside' && b.files?.length && ctx.git && b.files.every((f) => { try { return ctx.git.text(['ls-tree', '--name-only', 'HEAD', '--', f]) !== ''; } catch { return false; } })) resolveBlocker(ctx, d, emit, b.id, { resolution: `${b.files.join(', ')} is committed now`, by: 'engine' });
-  // A story, or a task that was split, is live as long as one of its parts is.
+  // A change the result named that the content did not hold: once a later snapshot of the task holds it, the task goes on (ext2 iii).
+  for (const b of openBlockers(d)) if (b.source === 'missing-change' && b.files?.length && b.files.every((f) => d.snapshots[d.items[b.item]?.snapshot]?.files?.includes(f))) resolveBlocker(ctx, d, emit, b.id, { resolution: `${b.files.join(', ')} ${b.files.length === 1 ? 'is' : 'are'} part of the task now` });
+  // A story, or a task that was split, is live as long as one of its parts is. A verified task's blocker about what holds
+  // its commit (a wait for another task, a held commit) is closed where that is decided (FO-10).
   const live = new Set(leaves(d.items).filter((i) => !isVerified(i)).flatMap((i) => ancestors(d.items, i).map((n) => n.id)));
-  for (const b of openBlockers(d)) if (b.item && d.items[b.item] && !live.has(b.item) && !['delivery', 'commit', 'combined', 'whole'].includes(b.source)) { Object.assign(b, { status: 'resolved', resolution: 'The task is finished or no longer exists', closedAt: nowIso(ctx.now()) }); if (d.items[b.item].hold?.blocker === b.id) d.items[b.item].hold = blockedBy(d, d.items[b.item]); emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` }); }
+  for (const b of openBlockers(d)) if (b.item && d.items[b.item] && !live.has(b.item) && !['delivery', 'commit', 'combined', 'whole', 'mutual-wait', 'commit-held'].includes(b.source)) { Object.assign(b, { status: 'resolved', resolution: 'The task is finished or no longer exists', closedAt: nowIso(ctx.now()) }); if (d.items[b.item].hold?.blocker === b.id) d.items[b.item].hold = blockedBy(d, d.items[b.item]); emit('blocker.resolved', { item: b.item, summary: `${b.id} no longer applies` }); }
 }

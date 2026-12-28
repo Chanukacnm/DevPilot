@@ -21,7 +21,8 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 /** The fingerprint as it was computed before the design settings counted, when an unset workspace.strategy meant worktree. */
 function earlier(c) {
   const { pollSeconds, backoffSeconds, retries, simulatedStore, ...delivery } = c.delivery; const workflow = activeWorkflow(c);
-  return hashOf({ mode: c.mode, review: c.review, workspace: c.workspace.strategySet ? c.workspace.strategy : 'worktree', maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests: c.tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities, ...(workflow !== 'auto' ? { workflow } : {}) });
+  const { minReviews, maxRounds, ...review } = c.review; /* the review policy in the words it had then */
+  return hashOf({ mode: c.mode, review, workspace: c.workspace.strategySet ? c.workspace.strategy : 'worktree', maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests: c.tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities, ...(workflow !== 'auto' ? { workflow } : {}) });
 }
 
 test('the design settings count in the scope approval only with design first or design stages; other projects keep their fingerprint (review finding 1)', () => {

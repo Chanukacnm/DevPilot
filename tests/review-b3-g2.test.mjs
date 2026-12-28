@@ -170,12 +170,12 @@ test('C2-1: the team template needs the Git remote, as mode set does, and nothin
 // ---- C2-2, C2-10: a project template never lowers its workflow, and every reason is given -------------------------
 
 test('C2-2: a project template that lowers what its workflow and the project give is refused with every reason', (t) => {
-  const { root, ctx } = makeProject(t, { settings: { delivery: { draft: true } } });
+  const { root, ctx } = makeProject(t, { settings: { delivery: { draft: true }, review: { minReviews: 5 } } });
   write(root, '.devpilot/templates/light.json', JSON.stringify({ version: 1, name: 'light', summary: 'Lighter features', extends: 'feature', stages: ['requirements', 'plan', 'build', 'review', 'test', 'delivery'], gates: ['requirements', 'scope'], completion: ['verified'], reviews: { cycles: 1 }, tests: { deliveryScope: 'affected' }, delivery: { draft: false } }));
   write(root, '.devpilot/templates/quick-design.json', JSON.stringify({ version: 1, name: 'quick-design', summary: 'x', extends: 'quick-fix', stages: ['requirements', 'plan', 'build', 'review', 'test'], gates: ['requirements', 'scope'], completion: ['verified'] }));
   const all = listTemplates(ctx, { env: NO_ORG });
   const light = all.project.find((x) => x.name === 'light').errors.join('\n');
-  for (const re of [/reviews\.cycles: 1 is fewer than this project's 5 \(review\.cycles\)/, /tests\.deliveryScope: "affected" runs fewer checks/, /delivery\.draft: false drops the draft pull requests/, /gates: leaves out the design and architecture gates/]) assert.match(light, re);
+  for (const re of [/reviews\.cycles: 1 is fewer than this project's 5 \(review\.minReviews\)/, /tests\.deliveryScope: "affected" runs fewer checks/, /delivery\.draft: false drops the draft pull requests/, /gates: leaves out the design and architecture gates/]) assert.match(light, re);
   assert.match(all.project.find((x) => x.name === 'quick-design').errors.join('\n'), /the workflow "quick-fix" needs design\.firstEnabled off/);
   const r = useTemplate(ctx, 'light', { env: NO_ORG }); assert.ok(r.errors.length >= 4);
   const c = createContext(root).config; assert.equal(c.review.cycles, 5); assert.equal(c.workflow, 'auto');

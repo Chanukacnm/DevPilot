@@ -8,16 +8,30 @@ export const configFile = (root) => path.join(root, '.devpilot', 'config.json');
 
 export function normaliseConfig(raw = {}) {
   raw = migrateConfig(raw).raw; // an older format is read as the current one; the file changes only with config migrate --write
+  raw = explicitReviews(raw);
   const schema = loadSchema('config');
   const errors = validate(schema, raw);
   const config = errors.length ? null : withDefaults(schema, workflowDefaults(raw));
   if (config) errors.push(...crossChecks(config));
   if (errors.length) fail('BAD_CONFIG', `The configuration has ${errors.length} problem(s):\n- ${errors.join('\n- ')}`, errors);
+  // The older names say the same as the newer ones, for anything that still reads them.
+  Object.assign(config.review, { cycles: config.review.minReviews, extraCycles: config.review.maxRounds - config.review.minReviews });
   return config;
+}
+
+/** A file that sets review.cycles or review.extraCycles but not the newer names keeps what it set (a stricter policy stays), and a minimum without a limit keeps room for corrections. */
+function explicitReviews(raw) {
+  const r = raw?.review; if (!r || typeof r !== 'object' || Array.isArray(r)) return raw;
+  // Without a limit of its own, a set minimum keeps the rounds an escalation allowed before: three more (extraCycles).
+  const min = r.minReviews ?? r.cycles; const extra = Number.isInteger(r.extraCycles) ? r.extraCycles : 3;
+  // The newer minReviews alone keeps at least the default limit of eight rounds (AR-4); the older names keep what they meant.
+  const max = r.maxRounds ?? (r.minReviews !== undefined && r.cycles === undefined && r.extraCycles === undefined ? Math.min(30, Math.max(8, r.minReviews + 3)) : Number.isInteger(min) || Number.isInteger(r.extraCycles) ? Math.min(30, (Number.isInteger(min) ? min : 1) + extra) : undefined);
+  return min === r.minReviews && max === r.maxRounds ? raw : { ...raw, review: { ...r, ...(min !== undefined ? { minReviews: min } : {}), ...(max !== undefined ? { maxRounds: max } : {}) } };
 }
 
 function crossChecks(c) {
   const errors = [];
+  if (c.review.maxRounds < c.review.minReviews) errors.push('review.maxRounds: cannot be lower than review.minReviews');
   const units = new Set();
   if (c.concurrency.reviewers > c.concurrency.maxWorkers) errors.push('concurrency.reviewers: cannot be higher than maxWorkers');
   for (const u of c.tests.units) {
@@ -85,7 +99,9 @@ export function policyFingerprint(c, d = null) {
   // no policy and always counts as that value: approving worktrees, or writing down the default, keeps the scope approval. The protected branches the user added
   // count once set: removing one (or adding one) needs a new typed scope approval, so the protection cannot be dropped quietly.
   const protectedSet = c.branch?.protected?.length ? { protectedBranches: [...new Set(c.branch.protected)].sort() } : {};
-  const base = hashOf({ mode: c.mode, review: c.review, workspace: 'worktree', maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests: c.tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities, ...(workflow !== 'auto' ? { workflow } : {}), ...protectedSet });
+  // The review policy counts in the words it had before minReviews and maxRounds, so an unchanged policy keeps its approval.
+  const { minReviews, maxRounds, ...review } = c.review; review.cycles = minReviews; review.extraCycles = maxRounds - minReviews;
+  const base = hashOf({ mode: c.mode, review, workspace: 'worktree', maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests: c.tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities, ...(workflow !== 'auto' ? { workflow } : {}), ...protectedSet });
   const design = designPolicy(c, d);
   return design ? hashOf({ policy: base, design }) : base;
 }

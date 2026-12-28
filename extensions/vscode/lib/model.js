@@ -74,9 +74,9 @@ function workNodes(o) {
   const order = ['active', 'ready', 'waiting', 'blocked', 'failed', 'verified', 'completed', 'deferred'];
   const tasks = [...list(o.tasks)].sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group)).map((t) => node(`task/${t.id}`, `${t.id} ${t.title}`, {
     description: t.status, icon: taskIcon(t.group), command: { id: 'devpilot.showDetails', args: [t.id] },
-    tooltip: [t.detail, t.testing ? `Checks: ${t.testing.run} run, ${t.testing.reused} reused` : '', t.cycle ? `Review ${t.cycle} of ${t.cycles}` : '', t.commit ? `Commit ${t.commit}` : ''].filter(Boolean).join('\n'),
+    tooltip: [t.detail, t.testing ? `Checks: ${t.testing.run} run, ${t.testing.reused} reused` : '', t.cycle ? `Review ${t.cycle}${t.cycles > 1 ? ` (minimum ${t.cycles})` : ''}${t.rounds ? `, escalation after ${t.rounds}` : ''}` : '', t.commit ? `Commit ${t.commit}` : '', ...list(t.gates).map((g) => `Gate ${clip(g.id, 30)} (${clip(g.kind, 30)}): ${clip(g.title, 120)}, ${clip(g.status, 20)}${g.approval ? `, ${clip(g.approval, 20)}` : ''}`)].filter(Boolean).join('\n'),
   }));
-  const reviews = list(o.tasks).filter((t) => t.cycle && !['completed', 'verified'].includes(t.group)).map((t) => node(`review/${t.id}`, `${t.id} review ${t.cycle} of ${t.cycles}`, {
+  const reviews = list(o.tasks).filter((t) => t.cycle && !['completed', 'verified'].includes(t.group)).map((t) => node(`review/${t.id}`, `${t.id} review ${t.cycle}${t.cycles > 1 ? ` (minimum ${t.cycles})` : ''}${t.rounds ? `, escalation after ${t.rounds}` : ''}`, {
     description: `${t.findings?.open ?? 0} open · ${t.findings?.fixed ?? 0} fixed · ${t.findings?.verified ?? 0} checked`, icon: 'checklist', command: { id: 'devpilot.showDetails', args: [t.id] },
   }));
   const m = o.metrics ?? {}; const ts = o.tests ?? {};
@@ -92,9 +92,11 @@ function workNodes(o) {
 }
 
 /** What waits for the user: approvals and decisions, and blockers. Approving is never done here: the item copies the text to type. */
+/** What the views say about a request that replaces another one or names an option a decision did not choose (DP-027). */
+const noteOf = (a) => `${typeof a?.replaces === 'string' ? `\nReplaces ${clip(a.replaces, 20)}` : ''}${a?.contradicts?.option ? `\nNote: it names "${clip(a.contradicts.option, 80)}", but ${clip(a.contradicts.decision, 20)} was answered: ${clip(a.contradicts.answer, 120)}` : ''}`;
 function attentionNodes(o) {
   const asks = list(o.approvals).map((a) => node(`approval/${a.id}`, `${a.id} ${a.title}`, {
-    description: `type: approve ${a.id}`, icon: 'bell-dot', tooltip: `${list(a.details).join('\n')}\n\nApprove by typing "approve ${a.id}" in Claude Code. Click to copy it.`, command: { id: 'devpilot.copyApproval', args: [a.id] }, contextValue: 'approval',
+    description: `type: approve ${a.id}`, icon: 'bell-dot', tooltip: `${list(a.details).join('\n')}${noteOf(a)}\n\nApprove by typing "approve ${a.id}" in Claude Code. Click to copy it.`, command: { id: 'devpilot.copyApproval', args: [a.id] }, contextValue: 'approval',
   }));
   const blockers = list(o.blockers).map((b) => node(`blocker/${b.id}`, `${b.id}${b.item ? ` (${b.item})` : ''} ${b.title}`, {
     description: b.stale ? 'stale' : words(b.owner), icon: 'error', tooltip: [b.recommended ? `Recommended: ${b.recommended}` : '', list(b.risks).length ? `Risks: ${list(b.risks).join('; ')}` : '', b.owner ? `Who has to act: ${b.owner}` : ''].filter(Boolean).join('\n'), command: { id: 'devpilot.showDetails', args: [b.id] },
@@ -253,9 +255,9 @@ function changeText(v) {
 // send in Claude Code, and every other command only shows or asks.
 
 /** The approval kinds that count only when the user types the answer. The service's own list wins when it gives one. */
-const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension', 'accept-stage-findings', 'isolation', 'protected-branch'];
+const TYPED_KINDS = ['scope', 'design', 'deployment', 'policy-change', 'accept-security-risk', 'migration', 'breaking-api-change', 'extension', 'accept-stage-findings', 'isolation', 'protected-branch', 'gate-removal', 'release-restriction', 'branch-adoption', 'delivery-config'];
 /** How the help text names each typed-only kind. A kind it does not know is shown by its name. */
-const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations, migration history changes and runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions', 'accept-stage-findings': 'accepted review findings of planning stages', isolation: 'task worktrees for parallel agents', 'protected-branch': 'commits and pushes on a protected branch' };
+const KIND_WORDS = { scope: 'the scope', design: 'designs', deployment: 'deployments', 'policy-change': 'weaker policies', 'accept-security-risk': 'accepted security risks', migration: 'destructive migrations, migration history changes and runs outside development', 'breaking-api-change': 'breaking API changes', extension: 'extensions', 'accept-stage-findings': 'accepted review findings of planning stages', isolation: 'task worktrees for parallel agents', 'protected-branch': 'commits and pushes on a protected branch', 'gate-removal': 'removals of gates', 'release-restriction': 'releases of restrictions you set', 'branch-adoption': 'adoptions of the checked-out branch', 'delivery-config': 'the delivery configuration' };
 const kindWords = (k) => (Object.hasOwn(KIND_WORDS, k) ? KIND_WORDS[k] : words(k).replaceAll('-', ' '));
 /** "a, b and c" */
 const joinWords = (xs) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
@@ -268,7 +270,7 @@ function approvalNodes(o, _design, v) {
   const asks = list(o?.approvals).filter((a) => typeof a?.id === 'string').map((a) => {
     const only = typed.has(a.kind);
     return node(`approvals/${a.id}`, `${clip(a.id, 20)} ${clip(a.title)}`, { description: `${words(a.kind) || 'question'}${only ? ' · typed answer only' : ''}`, icon: only ? 'shield' : 'bell-dot', contextValue: 'approval', command: { id: 'devpilot.copyApproval', args: [a.id] },
-      tooltip: [...list(a.details).slice(0, 12).map((x) => clip(x, 300)), only ? `Only an answer you type in Claude Code counts: "approve ${clip(a.id, 20)}". A dialog or an agent cannot give it.` : `Answer in Claude Code: "approve ${clip(a.id, 20)}" or "reject ${clip(a.id, 20)}".`, 'Click to copy the text. The extension never sends an answer.'].join('\n') });
+      tooltip: [...list(a.details).slice(0, 12).map((x) => clip(x, 300)), ...(noteOf(a) ? [noteOf(a).trim()] : []), only ? `Only an answer you type in Claude Code counts: "approve ${clip(a.id, 20)}". A dialog or an agent cannot give it.` : `Answer in Claude Code: "approve ${clip(a.id, 20)}" or "reject ${clip(a.id, 20)}".`, 'Click to copy the text. The extension never sends an answer.'].join('\n') });
   });
   const n = asks.filter((x) => x.icon === 'shield').length;
   return [section('approvals/pending', `Waiting for your answer (${asks.length})`, asks, 'bell', 'Nothing waits for an approval'), ...(n ? [node('approvals/typed', `${plural(n, 'approval')} need a typed answer`, { icon: 'shield', tooltip: `Approvals of ${joinWords([...typed].map((k) => clip(kindWords(k), 80)))} count only when you type the answer yourself.` })] : []), ...decisionNodes(o)];

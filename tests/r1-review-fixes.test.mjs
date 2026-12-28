@@ -18,7 +18,8 @@ test('in the shared working tree the report still names the criteria and finding
   });
   const d = ctx.state; const f = Object.values(d.findings).find((x) => x.key === 'test:tests/t1.test.mjs'); assert.ok(f);
   const newest = Object.values(d.evidence).filter((e) => e.unit === 'tests/t1.test.mjs').sort((a, b) => a.n - b.n).at(-1);
-  assert.equal(newest.item, null, 'the newest run is the one for the whole branch, which belongs to no task');
+  // The task's checks ran on exactly the content of its commit (T8, ext2 ii), so the branch check reuses that run.
+  assert.equal(newest.item, 'T1', 'the branch check reused the run on the committed content');
   assert.match(finalReport(ctx), new RegExp(`tests/t1\\.test\\.mjs: passed[^\\n]*for T1 AC-1, AC-2, findings ${f.id}`));
 });
 

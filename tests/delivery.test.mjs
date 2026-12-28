@@ -74,10 +74,11 @@ test('repeated failures stop with a clear blocker after a limited number of atte
 });
 
 // The branch is pushed as it is, so a commit of someone else before the verified ones holds delivery until the user decides.
-test('a commit made by someone else is kept out until the user includes it', async (t) => {
+// T11-a: including it starts its checks and one independent review; only a pass delivers it.
+test('a commit made by someone else is kept out until the user includes it and its checks and review pass', async (t) => {
   const { root, ctx, people, later } = setup(t); start(ctx, [task('T1')]); write(root, 'extra.txt', 'by hand\n'); git(root, 'add', 'extra.txt'); git(root, 'commit', '-q', '-m', 'By hand'); await drive(ctx);
   assert.equal(prs(ctx).length, 0, 'nothing is pushed while it is not cleared'); assert.equal(git(root, 'ls-remote', 'origin', 'feature'), ''); const ask = Object.values(ctx.state.approvals).find((a) => a.kind === 'commit'); assert.equal(ask.status, 'pending');
-  approveAll(ctx); later(); await drive(ctx); assert.equal(git(root, 'ls-tree', '-r', '--name-only', prs(ctx)[0].head).includes('extra.txt'), true); assert.match(people.list()[0].body, /Not reviewed by DevPilot/); assert.ok(prs(ctx)[0].items.includes('T1'));
+  approveAll(ctx); later(); await drive(ctx); assert.equal(git(root, 'ls-tree', '-r', '--name-only', prs(ctx)[0].head).includes('extra.txt'), true); assert.match(people.list()[0].body, /not made by DevPilot; its checks and an independent review passed/); assert.ok(prs(ctx)[0].items.includes('T1'));
 });
 
 test('changed branch history holds delivery and changes nothing', async (t) => {

@@ -237,3 +237,18 @@ test('"devpilot config set design.lifecycle" sets the stages again while plannin
   await advance(ctx); assert.equal(ctx.state.stages.requirements.status, 'running');
   assert.equal(cli('config', 'set', 'design.lifecycle', 'sequential').status, 0); assert.ok(stageList(ctx.state).some((s) => s.id === 'api-design'), 'once planning began, the stages stay');
 });
+
+// WS-A2 T2, TS-3: a design asked again keeps the user's words when it is rejected before the next engine step.
+test('TS-3: a design asked again and rejected with words before the next step is revised with those words', async (t) => {
+  const { reaskApproval } = await import('../src/lib/approvals.mjs');
+  const { root, ctx } = deps(t); const roles = agent(root);
+  await drive(ctx, roles); approveAll(ctx); await drive(ctx, roles);
+  const a = pending(ctx).find((x) => x.kind === 'design'); assert.ok(a, 'a design waits for the user');
+  const b = ctx.store.transact((d, emit) => reaskApproval(ctx, d, emit, a.id));
+  const stage = Object.values(ctx.state.stages).find((s) => s.id === a.items.stage); assert.equal(stage.approval, b.id, 'the stage names the request asked now');
+  const m = readManifest(root); const [id, v] = Object.entries(a.items.artifacts)[0]; assert.equal(m.artifacts[id].versions.find((x) => x.v === v).approval, b.id, 'so does the design manifest');
+  ctx.store.transact((d, emit) => resolveApproval(ctx, d, emit, b.id, 'rejected', { source: 'user-prompt', text: `reject ${b.id} Call it my leave`, note: 'Call it my leave' }));
+  await advance(ctx);
+  assert.ok(Object.values(ctx.state.stages).some((s) => /Call it my leave/.test(s.guidance ?? '')), 'a stage got the words');
+  assert.ok(!pending(ctx).some((x) => x.kind === 'design' && x.binding === a.binding), 'the same design is not asked again unchanged');
+});

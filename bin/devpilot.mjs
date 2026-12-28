@@ -6,11 +6,11 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DevPilotError, clip, fail, hashOf, insideRoot, nowIso, readJson, redact, redactDeep, writeJson } from '../src/lib/util.mjs';
-import { FOREIGN, claimCoordinator, createContext, findRoot, foreignState, releaseCoordinator } from '../src/lib/context.mjs';
+import { CHANGED, FOREIGN, claimCoordinator, copyOf, createContext, findRoot, foreignState, markPlace, projectRoot, releaseCoordinator, settingsMissing } from '../src/lib/context.mjs';
 import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages, workflowStages } from '../src/lib/bootstrap.mjs';
-import { activate, deactivate, inspectPlugins, restrict, unrestrict } from '../src/lib/activation.mjs';
+import { activate, deactivate, inspectPlugins, requestRestrictionRelease, restrict, unrestrict } from '../src/lib/activation.mjs';
 import { advance, reconcile, run, saveCheckpoint, setRun } from '../src/lib/engine.mjs';
-import { addBlocker, addDecision, analyseBlocker, blockedBy, blockerView, decisionViews, openBlockers, requestGate, resolveBlocker } from '../src/lib/blockers.mjs';
+import { addBlocker, addDecision, addGuidance, analyseBlocker, blockedBy, blockerView, decisionViews, openBlockers, requestGate, requestGateRemoval, resolveBlocker } from '../src/lib/blockers.mjs';
 import { briefing, waitingFor } from '../src/lib/continuation.mjs';
 import { finalReport, metrics, overview, progress, statusText } from '../src/lib/report.mjs';
 import { WORKFLOWS, WORKFLOW_NAMES, configFile, normaliseConfig, recommendWorkflow, requestedModel, saveConfig, withWorkflow } from '../src/lib/config.mjs';
@@ -19,15 +19,16 @@ import { Git } from '../src/lib/git.mjs';
 import { ancestors, leaves } from '../src/lib/plan.mjs';
 import { phases } from '../src/lib/lifecycle.mjs';
 import { checkAmend, finishMerge, retryRoute } from '../src/lib/delivery.mjs';
-import { askBranchApproval, branchText, branchView, guardOf, requestIsolation } from '../src/lib/branch-policy.mjs';
-import { requestApproval } from '../src/lib/approvals.mjs';
+import { requestDeliveryConfig } from '../src/lib/delivery-config.mjs';
+import { askBranchApproval, branchText, branchView, guardOf, requestIsolation, requestAdoption } from '../src/lib/branch-policy.mjs';
+import { reaskApproval, requestApproval, withdrawApproval } from '../src/lib/approvals.mjs';
 import { exportCapability, rollback, runScript, unpublish } from '../src/lib/capabilities.mjs';
 import { coverage, importSource } from '../src/lib/registry.mjs';
 import { handOff, syncTeam } from '../src/lib/team.mjs';
 import { scanRepository } from '../src/lib/identity.mjs';
 import { askToAcceptRisk, findingsOf, reviewsOf } from '../src/lib/review.mjs';
 import { askToAcceptStageFindings, carryStageFindings, resolveStageFinding, stageFinding, stageFindings, stageFindingsText, stageFindingsView } from '../src/lib/stage-findings.mjs';
-import { GIT_BUSY } from '../src/lib/workers.mjs';
+import { GIT_BUSY, fileLocks, guidanceOutcome, reassignFiles } from '../src/lib/workers.mjs';
 import { writeDocuments } from '../src/lib/documents.mjs';
 import { exportProfile, loadProfile, shippedProfiles } from '../src/lib/profiles.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
@@ -66,7 +67,7 @@ const write = (s) => process.stdout.write(`${s}\n`);
 const print = (s) => write(redact(s));
 const json = (v) => write(JSON.stringify(redactDeep(v), null, 2));
 const show = (v, text) => (flags.json ? json(v) : print(text));
-const project = () => { const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet. Run /devpilot:start or /devpilot:init.'); const ctx = createContext(root); if (!ctx.store.exists) fail('NOT_INITIALISED', 'This folder has settings but is not set up on this computer yet. Run /devpilot:start or /devpilot:init.'); if (foreignState(ctx)) fail('FOREIGN_STATE', FOREIGN); return ctx; };
+const project = () => { const orphan = projectRoot(process.cwd()); if (orphan?.noSettings) fail('SETTINGS_MISSING', settingsMissing(orphan.root)); const root = findRoot(process.env.CLAUDE_PROJECT_DIR && !findRoot(process.cwd()) ? process.env.CLAUDE_PROJECT_DIR : process.cwd()); if (!root) fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet. Run /devpilot:start or /devpilot:init.'); const ctx = createContext(root); if (!ctx.store.exists) fail('NOT_INITIALISED', 'This folder has settings but is not set up on this computer yet. Run /devpilot:start or /devpilot:init.'); const copy = copyOf(ctx); if (copy === 'changed') fail('COPY_CHANGED', CHANGED); if (copy !== 'own') fail('FOREIGN_STATE', FOREIGN); markPlace(ctx); return ctx; };
 /** Active by itself only the first time. What the user turned off stays off until they turn it on. */
 const ensureActive = (ctx) => { const a = ctx.state.meta.activation; if (a?.status === 'INACTIVE') fail('INACTIVE', 'DevPilot was turned off for this project. The user can turn it on with /devpilot:activate.'); if (a?.status !== 'ACTIVE') activate(ctx); };
 const need = (v, what) => v || fail('USAGE', `${what} is missing. See: devpilot help`);
@@ -97,8 +98,10 @@ function nextText(ctx, r) {
     out.push(`START THESE ${r.started.length} AGENT(S) NOW, all in one message, in the background. Use exactly this type for each, and as the prompt exactly the text between <prompt> and </prompt>.`);
     for (const w of r.started) out.push(`--- ${w.id}: ${w.item ?? w.stage}${w.cycle ? `, review ${w.cycle} (${w.mode})` : ''}\nsubagent_type: devpilot:${w.agent}${requestedModel(w.model) ? `\nmodel: ${requestedModel(w.model)}${w.model?.tier ? `\nwhy this model: ${w.model.tier} tier, ${w.model.reason}` : ''}` : ''}\n<prompt>\n${w.prompt}\n</prompt>`);
   }
-  if (r.runner) out.push('START THE RUNNER: run "devpilot run" with Bash in the background (run_in_background). It tests, verifies, commits and delivers, and ends when you are needed.');
-  if (r.approvals.length) out.push(`THE USER HAS TO ANSWER. Show this and how to answer, then do not ask again:\n${r.approvals.map((a) => `${a.id}: ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}\n  Answer: approve ${a.id}   or: reject ${a.id}`).join('\n')}`);
+  if (r.runner) out.push('START THE RUNNER: run "devpilot run" with Bash in the background (run_in_background). It tests, verifies, commits and delivers, and ends when you are needed and no agent works. Start it once: it is starting even before "devpilot status" shows it.');
+  const fresh = r.unseen ? r.approvals.filter((a) => r.unseen.includes(a.id)) : r.approvals; const shown = r.approvals.filter((a) => !fresh.includes(a));
+  if (shown.length) out.push(`STILL WAITING FOR THE USER, shown before (do not show or ask again): ${shown.map((a) => `${a.id} (${a.title})`).join('; ')}`);
+  if (fresh.length) out.push(`THE USER HAS TO ANSWER. Show this and how to answer, then do not ask again:\n${fresh.map((a) => `${a.id}: ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}\n  Answer: approve ${a.id}   or: reject ${a.id}`).join('\n')}`);
   if (r.blockers.length) out.push(`BLOCKERS (other work goes on):\n${r.blockers.map((b) => `${b.id}${b.item ? ` ${b.item}` : ''}: ${b.title}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}`).join('\n')}`);
   const p = progress(ctx);
   if (!r.started.length && !r.runner) out.push(p.finished ? 'ALL APPROVED WORK IS FINISHED. Run "devpilot report" and tell the user the result.' : r.skipped?.some((s) => s.why === GIT_BUSY) ? 'Git work of DevPilot is running (a commit or fetch), so the next agents start after it. You can end the turn: the runner or a finished agent wakes you.' : `Nothing to start now. Waiting for: ${waitingFor(ctx)}. You can end the turn: a finished agent or the runner wakes you.`);
@@ -112,6 +115,8 @@ const commands = {
     if (!idea && flags['idea-stdin']) idea = fs.readFileSync(0, 'utf8');
     const workflow = str(flags.workflow); if (workflow === 'recovery') fail('USAGE', 'A new setup has nothing to recover. Choose another workflow, or use: devpilot mode set recovery');
     const settings = workflow ? (({ schema, ...x }) => x)(withWorkflow({ schema: 1 }, workflow).raw) : {};
+    // SS-13, SS-14: a session does not set up a project below another one, however the command is written; the user's own terminal can.
+    const above = process.env.CLAUDE_CODE_SESSION_ID ? projectRoot(path.dirname(root)) : null; if (above && createContext(above.root).store.exists && !createContext(root).store.exists) fail('NESTED_INIT', `This folder is inside the DevPilot project in ${above.root}. A project of its own is not set up here from a session, because it would stand outside that project's restrictions: the user runs "devpilot init" in their own terminal.`);
     const r = initProject(root, { name: str(flags.name), idea, type: str(flags.type) || null, requirements: many(flags.requirements), instructions: many(flags.instructions), mode: str(flags.mode) || null, compact: !!flags.compact, profile: flags.profile ? loadProfile(str(flags.profile)) : null, design: !flags['no-design'], settings });
     const ctx = createContext(root); const a = activate(ctx, { disable: many(flags.disable) });
     claimCoordinator(ctx, {});
@@ -145,11 +150,18 @@ const commands = {
     let ctx = project(); ensureActive(ctx);
     // Recovery ends with the resume: the workflow from before comes back, and with it the policy that was approved.
     if (ctx.config.workflow === 'recovery') { const back = ctx.config.recoveryFrom; saveConfig(ctx.root, withWorkflow(readJson(configFile(ctx.root)), back).raw); ctx = createContext(ctx.root); ctx.store.transact((d, emit) => emit('config.changed', { summary: `Recovery ended. The workflow is ${back} again` })); }
-    claimCoordinator(ctx, { takeover: !!flags.takeover }); setRun(ctx, 'running'); print(`${briefing(ctx, 'resume')}\n\nRun: devpilot next`); },
+    claimCoordinator(ctx, { takeover: !!flags.takeover }); ctx.store.transact((d) => { delete d.meta.shown; }); setRun(ctx, 'running'); print(`${briefing(ctx, 'resume')}\n\nRun: devpilot next`); },
   activate() { const ctx = project(); const a = activate(ctx, { disable: [...many(flags.disable), ...(words[0] === 'disable' ? words.slice(1) : [])] }); show(a, `Active. Mode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}`); },
   deactivate() { const ctx = project(); const r = deactivate(ctx, { restore: !flags['keep-settings'] }); print(`DevPilot is off for this project. All data is kept.${r.restored.length ? ` Restored: ${r.restored.join(', ')}. They load again in the next session.` : ''}${r.kept.length ? ` Left as they are, because someone changed them since: ${r.kept.join(', ')}.` : ''}`); },
   plugins() { const ctx = project(); const r = inspectPlugins(ctx); show(r, r.plugins.map((p) => `${p.id}: ${p.enabled ? 'on' : 'off'} (${p.managed ? 'set by your organization' : p.scope}), ${p.relation}: ${p.basis}`).join('\n') || 'No other plugins are configured'); },
-  restrict() { const ctx = project(); if (words[0] === 'clear') { unrestrict(ctx, need(words[1], 'An operation')); return print('Available again'); } restrict(ctx, { operation: words[0], evidence: str(flags.evidence) || words.slice(1).join(' ') }); return print('Recorded. Other work continues'); },
+  restrict() {
+    const ctx = project(); const list = () => ctx.state.meta.activation?.restrictions ?? [];
+    if (!words[0] || words[0] === 'list') { const l = list(); return show(l, l.map((r) => `${r.id ?? r.operation} ${r.operation} ${r.owner === 'user' ? `set by the user: ${r.reason}` : `observed: ${r.evidence}`}${r.version ? ` (version ${r.version})` : ''}`).join('\n') || 'No restriction'); }
+    if (words[0] === 'clear') { unrestrict(ctx, need(words[1], 'A restriction ID or operation'), { evidence: str(flags.evidence) || words.slice(2).join(' ') }); return print('Available again'); }
+    if (words[0] === 'release') { const a = ctx.store.transact((d, emit) => requestRestrictionRelease(ctx, d, emit, need(words[1], 'A restriction ID or operation'), { reason: str(flags.reason) || words.slice(2).join(' ') })); return print(`Asked as ${a.id}. Only the user releases it, by typing "approve ${a.id}" in Claude Code.`); }
+    const byUser = !!flags['by-user']; restrict(ctx, { operation: words[0], owner: byUser ? 'user' : 'observed', reason: str(flags.reason), evidence: str(flags.evidence) || (byUser ? '' : words.slice(1).join(' ')) });
+    const r = list().find((x) => x.operation === words[0]); return print(`Recorded as ${r?.id ?? words[0]}${r?.owner === 'user' ? ', set by the user' : ''}. Other work continues`);
+  },
   blockers() { const ctx = project(); const l = openBlockers(ctx.state).map((b) => blockerView(ctx, b)); show(l, l.map((b) => `${b.id} ${b.item ?? ''} [${b.kind}]${b.stale ? ' STALE' : ''} ${b.title}${b.evidence ? `\n  Evidence: ${clip(b.evidence, 300)}` : ''}${b.options?.length ? `\n  Options: ${b.options.join(' | ')}` : ''}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}${b.risks.length ? `\n  Risks: ${b.risks.join('; ')}` : ''}\n  Who has to act: ${b.owner}${b.stale ? `\n  Nothing happened since ${b.touchedAt.slice(0, 16).replace('T', ' ')}. Look at it again` : ''}${b.affects?.length ? `\n  Also waiting: ${b.affects.join(', ')}` : ''}`).join('\n') || 'No blockers'); },
   blocker() {
     const ctx = project(); const [sub, id] = words;
@@ -176,7 +188,16 @@ const commands = {
   // The checked-out branch, the pull request targets and the branch policy. DevPilot never creates or switches a branch;
   // these only ask for the user's typed approval of committing or pushing on a protected branch, or of task worktrees.
   branch() {
-    const ctx = project(); const sub = words[0] ?? 'status'; need(['status', 'allow-protected', 'allow-worktrees'].includes(sub), '"status", "allow-protected [commit|push]" or "allow-worktrees"');
+    const ctx = project(); const sub = words[0] ?? 'status'; need(['status', 'allow-protected', 'allow-worktrees', 'adopt'].includes(sub), '"status", "adopt", "allow-protected [commit|push]" or "allow-worktrees"');
+    if (sub === 'adopt') return (async () => {
+      // Pull requests already open on the service from this branch are named in the request (BA-5). They are looked up
+      // before the state is locked, and a failed lookup is named instead of stopping the request.
+      let service = null; const branch = ctx.git.branch(); const targets = [...new Set(ctx.config.delivery.routes.map((r) => r.target))];
+      if (branch && targets.length && ctx.config.delivery.authorized && ctx.config.delivery.provider !== 'none') {
+        try { const { createProvider } = await import('../src/providers/index.mjs'); const p = await createProvider(ctx.config.delivery, { git: ctx.git, root: ctx.root }); service = { prs: (await Promise.all(targets.map(async (target) => (await p.findPullRequests({ source: branch, target, state: 'open' })).map((x) => ({ id: x.id ?? x.number, target }))))).flat() }; } catch (e) { service = { error: String(e?.message ?? e).slice(0, 200) }; }
+      }
+      const a = ctx.store.transact((d, emit) => requestAdoption(ctx, d, emit, { service })); return show({ approval: a.id, status: a.status, items: a.items }, a.status === 'approved' ? `Adopted already (${a.id}).` : `${a.title}\n${a.details.map((x) => `- ${x}`).join('\n')}\nWaiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer counts`);
+    })();
     if (sub === 'status') { const v = branchView(ctx); return show(v, [...branchText(v), `Protected: ${v.protected.join(', ')}`, `Tasks run: ${v.worktrees.allowed ? `in separate working copies (${v.worktrees.approval ?? 'capability repository'})` : 'in the project folder; tasks whose files overlap run one after the other'}${v.worktrees.existing.length ? `. Still in a working copy of their own: ${v.worktrees.existing.join(', ')}` : ''}`].join('\n')); }
     if (sub === 'allow-worktrees') { const a = ctx.store.transact((d, emit) => requestIsolation(ctx, d, emit)); return print(a.status === 'approved' ? `Task worktrees are allowed already (${a.id}).` : `Waiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer counts`); }
     const action = words[1] ?? 'commit'; need(['commit', 'push'].includes(action), '"commit" or "push"'); const branch = ctx.git.branch();
@@ -185,13 +206,32 @@ const commands = {
     const a = ctx.store.transact((d, emit) => askBranchApproval(ctx, d, emit, action, branch, { force: true }));
     return print(a ? `Waiting for the user: ${a.id}. Answer: approve ${a.id}. Only a typed answer counts` : `${action === 'push' ? 'Pushing' : 'Committing on'} "${branch}" is allowed already.`);
   },
-  approvals() { const ctx = project(); const l = Object.values(ctx.state.approvals).filter((a) => flags.all || a.status === 'pending'); show(l, l.map((a) => `${a.id} [${a.status}] ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}`).join('\n') || 'Nothing is waiting for an answer'); },
-  gate() { const ctx = project(); need(words[0] === 'request', '"request <gate ID>"'); const a = ctx.store.transact((d, emit) => requestGate(ctx, d, emit, need(words[1], 'A gate ID'))); print(`Waiting for the user: ${a.id}`); },
+  files() {
+    const ctx = project(); const sub = words[0] ?? 'list'; need(['list', 'reassign'].includes(sub), '"list" or "reassign <file...> --from <task> --to <task> --reason <why>"');
+    if (sub === 'list') { const l = fileLocks(ctx.state); return show(l, l.map((x) => `${x.task}: ${x.files.join(', ') || 'no files'}`).join('\n') || 'No task holds files now'); }
+    claimCoordinator(ctx);
+    const r = ctx.store.transact((d, emit) => reassignFiles(ctx, d, emit, { files: words.slice(1), from: need(str(flags.from), '--from <task>'), to: need(str(flags.to), '--to <task>'), reason: need(str(flags.reason), '--reason <why>') }));
+    return show(r, `Moved ${r.files.join(', ')} from ${r.from} to ${r.to}.${r.again ? ` ${r.from} is tested and reviewed again without them.` : ''}`);
+  },
+  approvals() { const ctx = project(); const l = Object.values(ctx.state.approvals).filter((a) => flags.all || a.status === 'pending'); show(l, l.map((a) => `${a.id} [${a.status}${a.supersededBy ? ` by ${a.supersededBy}` : ''}] ${a.title}${a.replaces ? ` (replaces ${a.replaces})` : ''}\n${a.details.map((x) => `  - ${x}`).join('\n')}${a.contradicts ? `\n  ! It names "${a.contradicts.option}", but ${a.contradicts.decision} was answered: ${a.contradicts.answer}` : ''}`).join('\n') || 'Nothing is waiting for an answer'); },
+  // A pending request is withdrawn (it allows nothing) or asked again as a new request; both keep the history (DP-027).
+  approval() {
+    const ctx = project(); const id = need(words[1], 'An approval ID'); need(['withdraw', 'reask'].includes(words[0]), '"withdraw <A-n> --reason <why>" or "reask <A-n>"');
+    const a = ctx.store.transact((d, emit) => (words[0] === 'withdraw' ? withdrawApproval(ctx, d, emit, id, { reason: str(flags.reason) }) : reaskApproval(ctx, d, emit, id)));
+    return show(a, words[0] === 'withdraw' ? `${a.id} is withdrawn. It allows nothing; its history is kept` : `${a.id} asks again (it replaces ${a.replaces}). Answer: approve ${a.id}`);
+  },
+  gate() {
+    const ctx = project(); need(['request', 'remove'].includes(words[0]), '"request <gate ID>" or "remove <gate ID> --reason <why>"');
+    if (words[0] === 'remove') { const a = ctx.store.transact((d, emit) => requestGateRemoval(ctx, d, emit, need(words[1], 'A gate ID'), { reason: typeof flags.reason === 'string' ? flags.reason : '' })); return print(`Waiting for the user: ${a.id}. Only a typed "approve ${a.id}" removes the gate`); }
+    const a = ctx.store.transact((d, emit) => requestGate(ctx, d, emit, need(words[1], 'A gate ID'))); return print(`Waiting for the user: ${a.id}`);
+  },
   hold() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); if (flags.release) { if (i.hold?.kind !== 'on_hold') fail('NOT_HELD', i.hold?.kind === 'blocked' ? `${i.id} is blocked by ${i.hold.blocker}. Resolve that instead.` : `${i.id} is not on hold.`); i.hold = blockedBy(d, i); } else i.hold = { kind: 'on_hold', reason: words.slice(1).join(' ') || 'On hold', at: nowIso() }; emit('task.hold', { item: i.id, summary: `${i.id} ${i.hold ? 'is on hold' : 'continues'}` }); }); print('Done'); },
   urgent() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); for (const x of below(d, i)) x.priority = 'urgent'; emit('task.priority', { item: i.id, summary: `${i.id} is urgent and starts next` }); }); print('Done. Run: devpilot next'); },
-  guide() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); const text = need(words.slice(1).join(' '), 'The guidance'); for (const x of below(d, i)) x.guidance = [...(x.guidance ?? []), { at: nowIso(), text, blocker: 'note' }].slice(-10); emit('task.guidance', { item: i.id, summary: `Guidance added to ${i.id}` }); }); print('The next agent on this task gets it'); },
+  guide() { const ctx = project(); const said = ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); const text = need(words.slice(1).join(' '), 'The guidance'); const tasks = below(d, i); for (const x of tasks) addGuidance(x, { at: nowIso(), text, blocker: 'note' }, emit); emit('task.guidance', { item: i.id, summary: `Guidance added to ${i.id}` }); return guidanceOutcome(d, tasks); }); print(said || 'The next agent on this task gets it'); },
   delivery() {
     const ctx = project(); const [sub, id] = words; const o = overview(ctx).delivery;
+    // One typed approval of the repository, remote, checked-out branch and target. DevPilot asks; only the user approves.
+    if (sub === 'setup') { if (flags.target === true || flags.remote === true) fail('USAGE', 'Usage: devpilot delivery setup [--target <branch>] [--remote <name>]'); const r = ctx.store.transact((d, emit) => requestDeliveryConfig(ctx, d, emit, { target: str(flags.target) || null, remote: str(flags.remote) || null })); const v = r.approval.items; return print(r.already ? `Delivery of "${v.source}" to "${v.target}" on ${v.remote} is approved already (${r.approval.id}). Nothing is asked again` : `Waiting for the user: ${r.approval.id}, to deliver "${v.source}" to "${v.target}" on ${v.remote} automatically. Answer: approve ${r.approval.id}`); }
     if (sub === 'retry') { ctx.assertCoordinator(ctx.state); for (const r of id ? [id] : ctx.config.delivery.routes.map((x) => x.id)) retryRoute(ctx, r); return print('Tried again with the next run'); }
     if (sub === 'amend') { const pr = ctx.state.prs[id] ?? fail('UNKNOWN_PR', `There is no pull request ${id}.`); const items = words.slice(2); need(items.length, 'The task IDs to add'); checkAmend(ctx, id, items); const a = ctx.store.transact((d, emit) => { const x = requestApproval(ctx, d, emit, { kind: 'amend', title: `Add ${items.join(', ')} to the open pull request ${pr.url || pr.id}`, item: id, binding: hashOf([id, pr.head, items]), details: ['Reviewers will see additional commits. Existing commits do not change'] }); x.items = items; return x; }); return print(`Waiting for the user: ${a.id}`); }
     if (sub === 'accept') { const pr = ctx.state.prs[id]; if (!pr?.mismatch) fail('NOT_NEEDED', 'That pull request has no open difference.'); ctx.assertCoordinator(ctx.state); finishMerge(ctx, ctx.config.delivery.routes.find((r) => r.id === pr.route), id); return print('Recorded as delivered'); }
@@ -211,7 +251,7 @@ const commands = {
     // Migration of an older configuration format: a dry run unless --write. The result is validated before anything is saved.
     if (words[0] === 'migrate') { const root = findRoot(process.cwd()) ?? fail('NOT_INITIALISED', 'This project is not set up for DevPilot yet.'); const m = migrateConfig(readJson(configFile(root))); if (m.steps.length) normaliseConfig(m.raw); if (flags.write && m.steps.length) { writeJson(configFile(root), m.raw); const c = createContext(root); if (c.store.exists) c.store.transact((d, emit) => emit('config.migrated', { summary: `The configuration was migrated from format ${m.from} to ${m.to}`, steps: m.steps })); } return show(m, `${migrationText(m)}${m.steps.length ? (flags.write ? '\nSaved, and recorded in the journal.' : '\nDry run: nothing was changed. Save it with: devpilot config migrate --write') : ''}`); }
     const ctx = project(); const raw = readJson(configFile(ctx.root)); if (!words.length) return print(JSON.stringify(flags.effective ? ctx.config : raw, null, 2));
-    const [key, ...v] = words; if (key === 'set') { const [k, ...val] = v; const parts = need(k, 'A setting').split('.'); if (parts.some((p) => ['__proto__', 'constructor', 'prototype'].includes(p))) fail('BAD_CONFIG', 'That is not a setting.'); let t = raw; for (const p of parts.slice(0, -1)) t = t[p] ??= {}; let value = val.join(' '); try { value = JSON.parse(value); } catch { /* plain text */ } t[parts.at(-1)] = value; saveConfig(ctx.root, raw); let kept = false; ctx.store.transact((d, emit) => { emit('config.changed', { summary: `${k} was changed` }); if (k === 'design.lifecycle') kept = !workflowStages(createContext(ctx.root), d, emit); afterPlanning(createContext(ctx.root), d, emit); });
+    const [key, ...v] = words; if (key === 'set') { const [named, ...val] = v; if (named === 'review.extraCycles') fail('BAD_CONFIG', 'review.extraCycles is an older name. Set the limit itself: devpilot config set review.maxRounds <rounds>'); const k = named === 'review.cycles' ? 'review.minReviews' : named; /* the older name sets the newer one, which a file read later goes by (AR-2) */ const parts = need(k, 'A setting').split('.'); if (parts.some((p) => ['__proto__', 'constructor', 'prototype'].includes(p))) fail('BAD_CONFIG', 'That is not a setting.'); let t = raw; for (const p of parts.slice(0, -1)) t = t[p] ??= {}; let value = val.join(' '); try { value = JSON.parse(value); } catch { /* plain text */ } t[parts.at(-1)] = value; saveConfig(ctx.root, raw); let kept = false; ctx.store.transact((d, emit) => { emit('config.changed', { summary: `${k} was changed` }); if (k === 'design.lifecycle') kept = !workflowStages(createContext(ctx.root), d, emit); afterPlanning(createContext(ctx.root), d, emit); });
       // The lifecycle shapes the planning stages, which are made once: after planning began they stay as they are.
       return print(`${k} = ${JSON.stringify(value)}.${kept ? ' Planning had begun, so its stages stay as they are: the new lifecycle takes effect only for a new plan ("devpilot plan again").' : ''} If this changes an approved policy, a new approval is requested.`); }
     return print(JSON.stringify(key.split('.').reduce((o, k) => o?.[k], ctx.config), null, 2));
@@ -307,7 +347,7 @@ const commands = {
     if (sub === 'export') { const r = exportAudit(ctx, { since: str(flags.since) || null, out: str(flags.out) || null }); show(r, `${r.records} action(s)${r.since ? ` since ${r.since}` : ''} written to ${r.file}${r.retentionDays ? ` (audit.retentionDays: ${r.retentionDays})` : ''}\nChain: ${r.chain.ok ? 'intact' : `${r.chain.breaks} break(s). See: devpilot audit verify`}. Head hash: ${r.chain.head ?? 'none yet'}`); return; }
     fail('USAGE', 'Use: devpilot audit verify [--anchor <hash>]   or: devpilot audit export [--since <ISO time>] [--out <file>]');
   },
-  async doctor() { const root = findRoot(process.cwd()); const r = await doctor(root ? createContext(root) : null, { repair: !!flags.repair, restore: !!flags['restore-snapshot'] }); show(r, r.map((c) => `${c.ok === true ? 'ok     ' : c.ok === false ? 'PROBLEM' : 'note   '} ${c.name}: ${c.text}`).join('\n')); if (r.some((c) => c.ok === false)) process.exitCode = 1; },
+  async doctor() { const found = projectRoot(process.cwd()); const root = found && !found.noSettings ? found.root : null; const r = await doctor(root ? createContext(root) : null, { orphan: found?.noSettings ? found.root : null, repair: !!flags.repair, restore: !!flags['restore-snapshot'] }); show(r, r.map((c) => `${c.ok === true ? 'ok     ' : c.ok === false ? 'PROBLEM' : 'note   '} ${c.name}: ${c.text}`).join('\n')); if (r.some((c) => c.ok === false)) process.exitCode = 1; },
   scan() { const ctx = project(); const r = scanRepository(ctx); print(JSON.stringify(r, null, 2)); if (!r.ok) process.exitCode = 1; },
   checkpoint() { const ctx = project(); const v = ctx.store.verify(); saveCheckpoint(ctx, 'saved with "devpilot checkpoint"', 'Checkpoint saved'); writeDocuments(ctx); print(v.ok ? `Saved. ${v.entries} entries, all intact.` : `Saved, with problems: ${v.problems.join('; ')}`); },
   // CI/CD for the project in this folder, which need not be set up for DevPilot. A dry run unless --write, which only creates new files.
@@ -386,11 +426,17 @@ Setup       init [--idea "..."] [--requirements file] [--profile name] [--no-des
 Planning    plan [apply <file> | again], registry, stage retry|accept (accept asks for your typed approval)
             findings [list | carry [SF-n ...] [--to <stage>] | resolve <SF-n> --evidence "..." | accept <SF-n ...> --reason "..."]: review findings of the planning stages
 Workflow    mode [show], mode recommend [--goal "..."], mode set auto|quick-fix|feature|full|enterprise|team|audit|recovery
-Control     pause, stop, resume [--takeover], activate [disable <plugin>], deactivate, plugins, restrict, checkpoint
-Questions   approvals, decisions, decision add, gate request <ID>, blockers, blocker add|analyse|resolve
+Control     pause, stop, resume [--takeover], activate [disable <plugin>], deactivate, plugins, checkpoint
+            restrict [list] | <operation> --evidence "<seen>" | <operation> --by-user --reason "<why>"
+            restrict clear <R-n> --evidence "<seen>" | restrict release <R-n> --reason "<why>" (the user types the approval)
+Questions   approvals, decisions, decision add, gate request|remove <ID>, blockers, blocker add|analyse|resolve
 Tasks       urgent <ID>, hold <ID> [--release], guide <ID> <text>
+            files [list], files reassign <file>... --from <task> --to <task> --reason "<why>" (only while the task holding them has no running agent)
 Delivery    delivery [check | retry | amend | accept]
-Branch      branch [status], branch allow-protected [commit|push], branch allow-worktrees (each asks for your typed approval; DevPilot never creates or switches branches)
+            delivery setup [--target <branch>] [--remote <name>]: asks once for your typed approval of the repository, remote, checked-out branch and target.
+            After it, verified commits are pushed and added to the pull request, its description is updated, CI failures get corrective tasks,
+            and you are told when it is ready for a person to review and merge. Asked again only when one of the four changes. DevPilot never approves or merges
+Branch      branch [status], branch adopt (continue on the checked-out branch), branch allow-protected [commit|push], branch allow-worktrees (each asks for your typed approval; DevPilot never creates or switches branches)
 Own tools   capabilities, capability run|rollback|off|export
 Monitoring  dashboard [stop], team [sync | handoff <task> <developer>]
 Knowledge   knowledge [refresh], graph [trace <requirement>], impact <ID or file>... (experimental; an unmapped file widens the answer)

@@ -17,7 +17,7 @@ The security gate knew three scans: dependencies, licences and secrets. A findin
 ## Consequences
 
 - Stricter, never weaker: `fix-review` still blocks delivery, and a required code scan that is out of date holds delivery until it runs again. A finding without a fix task (no plan) closes on scan evidence as before.
-- A project with `review.cycles` below 3 has no security cycle, so its fix tasks cannot close findings; DevPilot adds up to three attempts and then leaves the finding to a person.
+- A fix task is high risk, so it gets a review by the security reviewer: with one or two reviews (`review.minReviews`, 1 by default) after the first review, and again after a correction of a finding it reported or a change to a sensitive area; with three or more in its security cycle. Without that review its finding is not closed; DevPilot adds up to three attempts and then leaves the finding to a person.
 - At most 500 findings of one scan are stored; a scan with more is incomplete and fixes nothing.
 - The built-in rules are line-based. They miss problems spread over several lines and can report false positives; both are documented in docs/security-scanning.md, which marks all of this as experimental.
 

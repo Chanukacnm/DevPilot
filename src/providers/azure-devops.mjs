@@ -218,6 +218,14 @@ export function createAzureDevOps(config, { git, env, fetch, sleep, now, baseUrl
       return toPr(data);
     },
 
+    /** A new title and description of an open pull request after DevPilot added commits to it. Nothing else changes. */
+    async updatePullRequest(id, { title, body = '' }) {
+      requireText({ title });
+      const { data } = await client.patch(`${root}/pullrequests/${pullId(id)}`, V, { title: title.slice(0, 400), description: body.length > 4000 ? `${body.slice(0, 3940)}\n\nThe rest was left out because of the size limit.` : body });
+      if (!data?.pullRequestId || !data.sourceRefName) throw new ProviderError('uncertain', 'Azure DevOps accepted the change but the answer was incomplete.');
+      return toPr(data);
+    },
+
     async getPolicies(target) {
       requireText({ target });
       const found = []; const notes = []; const checks = []; const other = [];

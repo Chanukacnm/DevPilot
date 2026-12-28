@@ -62,7 +62,7 @@ test('an allowed list only shrinks, and turning off what DevPilot never does is 
 test('the project configuration is checked against the merged policy, with a remedy for each problem', () => {
   const c = normaliseConfig({ schema: 1, review: { cycles: 3 }, concurrency: { maxWorkers: 8, reviewers: 2 } });
   const v = complianceOf(c, mergePolicies(ORG, {}).effective);
-  const cycles = v.find((x) => x.field === 'policy.review.minCycles'); assert.equal(cycles.actual, 3); assert.equal(cycles.remediation, 'devpilot config set review.cycles 5');
+  const cycles = v.find((x) => x.field === 'policy.review.minCycles'); assert.equal(cycles.actual, 3); assert.equal(cycles.remediation, 'devpilot config set review.minReviews 5');
   assert.ok(v.some((x) => x.field === 'policy.agents.maxWorkers' && /concurrency\.maxWorkers 4/.test(x.remediation)));
   assert.ok(!v.some((x) => x.field === 'policy.review.blocking'), 'the default blocking severities include critical and high');
   const data = mergePolicies({ version: 1, data: { classification: 'confidential' } }, {}).effective; assert.deepEqual(requiredScans(data), ['secrets']);

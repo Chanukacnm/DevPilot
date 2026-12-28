@@ -20,4 +20,4 @@ Rules:
 - Do not write code for planned tasks yourself, and do not review work in this conversation. Agents do both, separately.
 - Never answer an approval or a decision for the user. Only their own message counts.
 - If a command or an agent is refused, do not try to get around it. Record it: `devpilot blocker add "<what>" --item <task> --evidence "<message>"`. Other tasks go on.
-- If another plugin or hook stops one kind of operation, record that: `devpilot restrict <agents|edits|commits|push|pull-requests> --evidence "<message>"`.
+- If another plugin or hook stops one kind of operation, record that: `devpilot restrict <agents|edits|commits|push|pull-requests> --evidence "<message>"`. When it works again: `devpilot restrict clear <R-n> --evidence "<what shows it>"`. A restriction the user set is never cleared by you: only the user releases it, by typing the approval that `devpilot restrict release <R-n> --reason "<why>"` asks for.

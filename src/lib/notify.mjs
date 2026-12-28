@@ -22,6 +22,8 @@ export function notices(ctx, d = ctx.state) {
   for (const p of Object.values(d.prs)) if (p.id) {
     add(`pr:${p.key}:created`, `Pull request created for ${p.target}: ${p.title}${p.url ? ` (${p.url})` : ''}`);
     if (p.state === 'merged') add(`pr:${p.key}:merged`, `Pull request merged into ${p.target}: ${p.title}`);
+    // Once for each head (delivery.mjs): DevPilot never approves or merges, so a person is told.
+    if (p.state === 'open' && p.ready?.head && p.ready.head === p.head) add(`pr:${p.key}:ready:${p.ready.head}`, `Pull request ready for a person to review and merge: ${p.title}${p.url ? ` (${p.url})` : ''}. Its checks pass and no changes are requested`);
   }
   const p = progress(ctx, d); if (p.finished) add(`finished:${Object.keys(d.approvals).length}:${p.total}`, `All ${p.total} approved task(s) are finished`);
   return out;

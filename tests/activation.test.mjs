@@ -23,7 +23,7 @@ test('standalone when no competing plugin is present', (t) => { const w = world(
 
 test('an optional competitor that the user did not release stays on, and work goes on beside it', async (t) => {
   const w = world(t); const a = activate(w.ctx, w); assert.equal(a.mode, 'INDEPENDENT_COEXISTENCE'); assert.equal(fs.existsSync(w.local), false); assert.match(a.notes[0].text, /disable flow-maker/);
-  start(w.ctx, [task('T1')], { env: w.env }); await drive(w.ctx); assert.equal(w.ctx.state.items.T1.delivery, 'committed'); assert.equal(w.ctx.state.items.T1.cycle, 5); assert.match(briefing(w.ctx, 'compact'), /Do not run the other plugin's steps/);
+  start(w.ctx, [task('T1')], { env: w.env }); await drive(w.ctx); assert.equal(w.ctx.state.items.T1.delivery, 'committed'); assert.equal(w.ctx.state.items.T1.cycle, w.ctx.config.review.minReviews, 'the reviews any task gets'); assert.match(briefing(w.ctx, 'compact'), /Do not run the other plugin's steps/);
 });
 
 test('a released competitor is turned off for this project only, and exclusive needs a new session', (t) => {
@@ -45,6 +45,6 @@ test('a plugin that keeps coming back is not fought over', (t) => { const w = wo
 
 test('a real conflict stops one operation only', async (t) => {
   const w = world(t); start(w.ctx, [task('T1')], { env: w.env }); restrict(w.ctx, { operation: 'commits', evidence: 'A hook refused: no commits today' }); assert.equal(w.ctx.state.meta.activation.mode, 'CONFLICT_RESTRICTED'); await drive(w.ctx); const i = w.ctx.state.items.T1; assert.equal(i.verification, 'verified'); assert.equal(i.delivery, 'none');
-  unrestrict(w.ctx, 'commits'); await advance(w.ctx); assert.equal(w.ctx.state.items.T1.delivery, 'committed');
+  unrestrict(w.ctx, 'commits', { evidence: 'The hook allows commits again' }); await advance(w.ctx); assert.equal(w.ctx.state.items.T1.delivery, 'committed');
 });
 test('unreadable settings are reported and never rewritten', (t) => { const w = world(t, { authorized: true }); write(w.root, '.claude/settings.local.json', '{broken'); const a = activate(w.ctx, w); assert.equal(a.status, 'ACTIVE'); assert.equal(fs.readFileSync(w.local, 'utf8'), '{broken'); assert.ok(a.unreadable.length); });

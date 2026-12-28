@@ -1,7 +1,8 @@
 // The implementation plan: epic > story > task > micro-task. This module checks structure and dependencies, and merges
 // changes into existing state without losing stable IDs or history.
-import { asArray, clip, fail, globsOverlap, hashOf, nowIso, uniq } from './util.mjs';
+import { asArray, clip, fail, globsOverlap, hashOf, normal, nowIso, uniq } from './util.mjs';
 import { loadSchema, validate } from './schema.mjs';
+import { currentDecision, decisionState, findDecision } from './decisions.mjs';
 
 const PARENT_KIND = { epic: [], story: ['epic'], task: ['story', 'epic'], micro: ['task'] };
 export const PRIORITY = { urgent: 0, high: 1, normal: 2, low: 3 };
@@ -80,8 +81,83 @@ export function featureLayers(items, feature, all = leaves(items)) {
   return { tasks, layers: uniq(asArray(feature.layers)).map((layer) => ({ layer, tasks: tasks.filter((l) => taskLayers(l).includes(layer)).map((l) => l.id) })) };
 }
 
-/** `known`: the IDs of the current design, by kind. When it is given, every design ID a task names must be in it. */
-export function checkPlan(plan, existing = {}, { known = null } = {}) {
+/** Gates that only the user clears. A plan cannot remove one: only the user's approval that names it does (DP-032). */
+export const MANDATORY_GATES = new Set(['security-approval', 'uat', 'release', 'production', 'decision']);
+const gateNo = (id) => Number(/-G(\d+)$/.exec(String(id ?? ''))?.[1] ?? 0);
+const DECISION_IDS = /\b[AD]-\d{1,6}\b/g;
+
+/**
+ * The decision a decision gate waits for (DP-031). A gate names it in "decision" (a D-n or A-n). A gate of an earlier plan
+ * that names it only in its title is repaired when the title names exactly one decision and that decision is answered;
+ * authorization is never inferred from words. Returns { decision } or { error(gateId) }, and a warning for a repair.
+ * Without the state (`d`), nothing can be looked up and the gate is taken as written.
+ */
+export function decisionOfGate(d, g) {
+  if (!d) return { decision: g.decision ?? null };
+  // A plan may name a decision that is asked with it or later: the gate keeps the task waiting until it is asked and answered.
+  if (g.decision) { const q = findDecision(d, g.decision); return q ? { decision: q.id } : { decision: g.decision, warning: (id) => `${id}: waits for ${clip(String(g.decision), 40)}, which has not been asked yet. The task waits until it is asked and answered` }; }
+  const refs = uniq(String(g.title ?? '').match(DECISION_IDS) ?? []);
+  if (!refs.length) return { error: (id) => `${id}: the decision gate names no decision. Give "decision": the D-n or A-n it waits for` };
+  const found = refs.map((r) => [r, findDecision(d, r)]); const unknown = found.filter(([, q]) => !q).map(([r]) => r);
+  if (unknown.length) return { error: (id) => `${id}: its title names ${unknown.join(', ')}, which is not a decision. Give "decision": the D-n or A-n it waits for` };
+  const ids = uniq(found.map(([, q]) => q.id));
+  if (ids.length > 1) return { error: (id) => `${id}: its title names more than one decision (${refs.join(', ')}). Give "decision": the one it waits for` };
+  const now = currentDecision(d, ids[0]);
+  if (!now || decisionState(d, now) !== 'active') return { error: (id) => `${id}: its title names ${refs[0]}, which is not answered yet. Give "decision": "${refs[0]}" to wait for its answer` };
+  return { decision: ids[0], warning: (id) => `${id}: the decision was named only in the title, so "decision": "${ids[0]}" was filled in` };
+}
+
+/**
+ * The gates of an item after a plan (DP-032). A revised item that leaves "gates" out keeps its gates. Otherwise each gate
+ * of the plan is matched to an existing one by kind and decision (or kind and title), so reordering a list or repeating it
+ * changes nothing: IDs, states and order stay. A gate that only the user clears (MANDATORY_GATES) is matched only exactly:
+ * a plan never rewords it, points it at another decision or drops it, open or cleared; it stays, with a warning, and a
+ * differing gate of the plan is added beside it as a new one. The user removes such a gate with devpilot gate remove. One
+ * exception repairs what an earlier version saved: a decision gate with no reference takes the decision a plan gives a
+ * gate with the same title. Other gates whose wording changed keep their ID and open again, the earlier version going to
+ * the history as superseded; one the plan leaves out goes to the history as obsolete. New gates take the next unused
+ * number, so an ID is never given to a second gate.
+ */
+export function mergeGates(itemId, old, rawGates, d = null, { source = 'plan', now = Date.now() } = {}) {
+  const before = asArray(old?.gates); const history = [...asArray(old?.gateHistory)]; const errors = []; const warnings = [];
+  let seq = Math.max(0, old?.gateSeq ?? 0, ...before.map((g) => gateNo(g.id)), ...history.map((h) => gateNo(h.id)));
+  if (rawGates === undefined && old) return { gates: before, history, seq, errors, warnings };
+  const ref = (g) => (d && g.decision ? findDecision(d, g.decision)?.id : null) ?? g.decision ?? '';
+  const key = (g) => (g.kind === 'decision' && (g.decision || d) ? `decision|${ref(g)}` : `${g.kind}|${normal(String(g.title ?? ''))}`);
+  const sameTitle = (o, g) => normal(String(o.title ?? '')) === normal(String(g.title ?? ''));
+  const incoming = asArray(rawGates).map((g) => { const r = g.kind === 'decision' ? decisionOfGate(d, g) : {}; return { g: { ...g, ...(r.decision ? { decision: r.decision } : {}) }, r, match: -1 }; });
+  const taken = new Set(); const at = nowIso(now);
+  const pick = (x, test, how) => { const j = before.findIndex((o, k) => !taken.has(k) && test(o)); if (j >= 0) { taken.add(j); x.match = j; x.how = how; } };
+  // A decision gate saved by an earlier version without a usable reference, repeated unchanged, stays as it is: the plan
+  // can still be revised, and an open one keeps the task waiting (held by one blocker) until it names its decision.
+  for (const x of incoming) if (x.r.error) pick(x, (o) => o.kind === 'decision' && !(o.decision && findDecision(d, o.decision)) && sameTitle(o, x.g), 'kept');
+  // The repair its blocker asks for: the same title, now with a decision that exists. A gate with a reference is never matched so.
+  for (const x of incoming) if (x.match < 0 && x.g.kind === 'decision' && d && x.g.decision && findDecision(d, x.g.decision)) pick(x, (o) => o.kind === 'decision' && !o.decision && sameTitle(o, x.g), 'repaired');
+  for (const x of incoming) if (x.match < 0) pick(x, (o) => key(o) === key(x.g) && (x.g.kind !== 'decision' || ref(x.g)), 'exact');
+  for (const x of incoming) if (x.match < 0 && !MANDATORY_GATES.has(x.g.kind)) pick(x, (o) => o.kind === x.g.kind && !MANDATORY_GATES.has(o.kind), 'renamed');
+  const out = [];
+  before.forEach((o, k) => {
+    const x = incoming.find((y) => y.match === k);
+    if (x?.how === 'kept') {
+      x.id = o.id; out.push(o); const why = x.r.error;
+      x.r = { warning: (id) => `${why(id)}. It is kept as it was saved${o.status === 'cleared' ? ' (cleared)' : ', and the task waits until it does'}` }; return;
+    }
+    if (x?.how === 'repaired') { x.id = o.id; history.push({ ...o, status: 'superseded', reason: `The plan named its decision: ${x.g.decision}`, source, at }); const { evidence, clearedBy, answer, at: when, ...rest } = o; out.push({ ...rest, ...x.g, status: 'open', id: o.id }); return; }
+    if (x?.how === 'exact') { x.id = o.id; out.push({ status: 'open', ...o, ...x.g, id: o.id }); return; }
+    if (x) { x.id = o.id; history.push({ ...o, status: 'superseded', reason: 'Changed in the plan', source, at }); out.push({ ...x.g, status: 'open', id: o.id }); return; }
+    if (MANDATORY_GATES.has(o.kind)) { out.push(o); warnings.push(`${o.id} (${o.kind}, ${o.status}: ${clip(o.title ?? '', 120)}) stays. A plan does not change or remove a gate that only the user clears; the user removes it with: devpilot gate remove ${o.id} --reason "<why>"`); return; }
+    history.push({ ...o, status: 'obsolete', reason: 'It was left out of the plan', source, at });
+  });
+  for (const x of incoming) if (x.match < 0) { x.id = `${itemId}-G${++seq}`; out.push({ status: 'open', ...x.g, id: x.id }); }
+  for (const x of incoming) { if (x.r.error) errors.push(x.r.error(x.id)); if (x.r.warning) warnings.push(x.r.warning(x.id)); }
+  return { gates: out, history, seq, errors, warnings };
+}
+
+/**
+ * `known`: the IDs of the current design, by kind. When it is given, every design ID a task names must be in it.
+ * `decisions`: the project state, to check the decisions that decision gates name (DP-031).
+ */
+export function checkPlan(plan, existing = {}, { known = null, decisions = null } = {}) {
   const errors = validate(loadSchema('plan'), plan);
   const warnings = [];
   if (errors.length) return { errors, warnings };
@@ -105,6 +181,7 @@ export function checkPlan(plan, existing = {}, { known = null } = {}) {
     else if (it.parent && !PARENT_KIND[it.kind].includes(items[it.parent].kind)) errors.push(`${it.id}: a ${it.kind} cannot belong to a ${items[it.parent].kind}`);
     if (it.kind === 'micro' && !merged.parent) errors.push(`${it.id}: a micro-task needs a parent task`);
     if (known) for (const k of DESIGN_REFS) for (const x of asArray(it[k])) if (!(known[k] ?? []).includes(x)) errors.push(`${it.id}: ${x} is not in the current design (${k})`);
+    if (it.gates !== undefined) { const m = mergeGates(it.id, existing[it.id], it.gates, decisions); errors.push(...m.errors); warnings.push(...m.warnings); }
     if (it.feature && it.kind !== 'story') errors.push(`${it.id}: only a story can be a feature`);
     if (it.feature && !asArray(it.layers).length) errors.push(`${it.id}: a feature names its layers, for example ["ui", "api", "data"]`);
     for (const d of asArray(it.dependsOn)) {
@@ -147,7 +224,7 @@ const designRefs = (it) => { const r = Object.fromEntries(DESIGN_REFS.filter((k)
 export const planHash = (items) => hashOf(Object.values(items).map((i) => [i.id, scopeHash(i)]).sort((a, b) => (a[0] < b[0] ? -1 : 1)));
 
 export function applyPlan(state, plan, { now = Date.now(), source = 'plan' } = {}) {
-  const { errors, warnings } = checkPlan(plan, state.items);
+  const { errors, warnings } = checkPlan(plan, state.items, { decisions: state });
   if (errors.length) fail('BAD_PLAN', `The plan has ${errors.length} problem(s):\n- ${errors.slice(0, 40).join('\n- ')}`, errors);
   const added = []; const changed = []; const reopened = [];
   for (const raw of plan.items) {
@@ -158,10 +235,9 @@ export function applyPlan(state, plan, { now = Date.now(), source = 'plan' } = {
       impl: 'proposed', verification: 'none', delivery: 'none', activation: 'not_applicable', hold: null, cycle: 0, history: [], createdAt: nowIso(now), source,
       ...old, ...raw, acceptance,
     };
-    next.gates = asArray(next.gates).map((g, i) => {
-      const before = old?.gates?.find((x) => x.title === g.title && x.kind === g.kind);
-      return { status: 'open', ...before, ...g, id: `${raw.id}-G${i + 1}` };
-    });
+    const merged = mergeGates(raw.id, old, raw.gates, state, { source, now });
+    next.gates = merged.gates; next.gateSeq = merged.seq;
+    if (merged.history.length) next.gateHistory = merged.history.slice(-100);
     if (next.gates.some((g) => g.kind === 'production') && next.activation === 'not_applicable') next.activation = 'gated';
     if (next.deferred) next.hold = { kind: 'deferred', reason: next.hold?.reason ?? 'Deferred in the plan', at: nowIso(now) };
     else if (next.hold?.kind === 'deferred') next.hold = null;
@@ -176,7 +252,7 @@ export function applyPlan(state, plan, { now = Date.now(), source = 'plan' } = {
       changed.push(raw.id);
       // A yes to a risk was given for the task as it was. The user is asked again for the new one.
       for (const g of next.gates) if (['security-approval', 'uat', 'release', 'production'].includes(g.kind) && g.status === 'cleared') Object.assign(g, { status: 'open', evidence: '' });
-      if (next.activation !== 'not_applicable') next.activation = 'gated';
+      if (next.activation !== 'not_applicable') next.activation = next.gates.some((g) => g.kind === 'production') ? 'gated' : next.activation === 'active' ? 'active' : 'not_applicable';
       next.history = [...old.history, { at: nowIso(now), event: 'scope changed', note: clip(source, 120) }];
       // Work that has begun gets a new round of reviews for the new scope. Committed work starts from the newest commit,
       // and unfinished work keeps its working copy. A running agent still has the old assignment, so its result no longer counts.

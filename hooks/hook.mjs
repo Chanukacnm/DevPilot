@@ -8,31 +8,66 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { clip, matchesAny, nowIso, redact, toPosix } from '../src/lib/util.mjs';
-import { continueSession, createContext, findRoot, foreignState, isCoordinator, leaseHeld, releaseCoordinator } from '../src/lib/context.mjs';
+import { continueSession, copyOf, createContext, isCoordinator, leaseHeld, markPlace, projectRoot, releaseCoordinator } from '../src/lib/context.mjs';
 import { fullPath, reachesState, startsSession } from '../src/lib/guard.mjs';
+import { PR_PATH, WEB_PROGRAMS, webRequestChange } from '../src/lib/webrequest.mjs';
 import { shellAfter, shellBefore } from '../src/lib/workspace.mjs';
-import { activate } from '../src/lib/activation.mjs';
-import { TYPED_ONLY, looksLikeAnswer, parseAnswer, resolveApproval, typed, typedOnly, unclear } from '../src/lib/approvals.mjs';
-import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
+import { activate, deliveryRestriction, releaseRestriction, restricted, restrictionText, userDeliveryRestriction } from '../src/lib/activation.mjs';
+import { TYPED_ONLY, closedText, looksLikeAnswer, parseAnswer, resolveApproval, typed, typedOnly, unclear } from '../src/lib/approvals.mjs';
+import { agentLaunched, agentStarted, completeWorker, interruptSession, launchDecision, launchFailed, ownerOf, parseResult, settleAgent, touchWorker, workerLost } from '../src/lib/workers.mjs';
 import { applyStage } from '../src/lib/bootstrap.mjs';
 import { applyInbox, recordWakeups, saveCheckpoint } from '../src/lib/engine.mjs';
 import { desktopNotices, takeNotices } from '../src/lib/notify.mjs';
 import { briefing, isContinuePrompt, stopDecision } from '../src/lib/continuation.mjs';
 import { autoRefreshKnowledge } from '../src/lib/knowledge.mjs';
 
-const out = (v) => { process.stdout.write(JSON.stringify(v)); };
+let said = false; const out = (v) => { said = true; process.stdout.write(JSON.stringify(v)); };
 const context = (event, text) => { if (text) out({ hookSpecificOutput: { hookEventName: event, additionalContext: text } }); };
 const deny = (reason) => out({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
 
 const plain = (s) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 const active = (ctx) => ctx.state.meta.activation?.status === 'ACTIVE';
+/** While DevPilot is turned off, an answer is taken only as offRelease says, so a session started from a command cannot give one. */
+const offRelease = (ctx, d, id) => {
+  const q = d.approvals[id]; const a = d.meta.activation; if (a?.status !== 'INACTIVE' || q?.status !== 'pending' || q.kind === 'plugin') return null;
+  // A session started from a command while DevPilot is off holds no lock that keeps it out (W4-11). Only the release of a
+  // restriction is taken then, and only in the session that turned DevPilot off; a terminal does not count, because any
+  // command can make itself look like one.
+  if (q.kind === 'release-restriction' && a.offBy && a.offBy !== 'terminal' && a.offBy === ctx.session) return null;
+  return `${id} was not recorded: DevPilot is off for this project. While it is off, only the release of a restriction is taken, in the session that turned DevPilot off. Turn DevPilot on (devpilot activate), then answer ${id} in the coordinating session`;
+};
+/** A release the user typed takes effect at once, also while DevPilot is off and no engine runs; the engine skips it then. */
+const releaseNow = (ctx, d, emit, q) => { q.applied = nowIso(ctx.now()); try { releaseRestriction(ctx, d, emit, q); } catch (x) { q.problem = x.message; } };
 // Every text in a tool's input, keys too, however deeply nested. In JSON a line break or tab between "approve" and the ID
 // shows as \n or \t, so the JSON text alone would hide such an answer. A break written out as \n in the text counts as one.
 const texts = (v, all = [], depth = 0) => { if (typeof v === 'string') all.push(v); else if (v && typeof v === 'object' && depth < 32) for (const [k, x] of Object.entries(v)) { all.push(k); texts(x, all, depth + 1); } return all; };
 const sendsAnswer = (input) => looksLikeAnswer(JSON.stringify(input)) || texts(input).some((s) => looksLikeAnswer(s) || looksLikeAnswer(s.replace(/\\[nrt]/g, ' ').replace(/\s+/g, ' ')));
+/** Typed-only answers recorded by another session, each named once to this coordinating session (W4-14). */
+function answeredElsewhere(ctx) {
+  const c = ctx.state.meta.coordinator; const mine = new Set([ctx.session, ...(c?.earlier ?? [])]);
+  // Only what was answered since this session first coordinated: a new session is not told about the user's older answers (PS-2).
+  const since = ctx.state.meta.coordinatedSince?.[ctx.session] ?? c?.since ?? '';
+  const list = Object.values(ctx.state.approvals ?? {}).filter((q) => typedOnly(q.kind) && ['approved', 'rejected'].includes(q.status) && q.evidence?.session && !mine.has(q.evidence.session) && String(q.closedAt ?? '') > since && !ctx.state.meta.keys?.[`elsewhere:${q.id}:${ctx.session}`]);
+  if (!list.length) return [];
+  return ctx.store.transact((d, emit) => list.filter((q) => emit('approval.answered-elsewhere', { key: `elsewhere:${q.id}:${ctx.session}`, summary: `${q.id} was ${q.status} in another session` })).map((q) => `${q.id} (${q.title}) ${q.status} at ${q.closedAt}`));
+}
+/**
+ * Why an answer given in this session is not taken, or null; the same for a typed answer and a question dialog (PS-1).
+ * While a session coordinates the project, answers are taken only there: a session started from a command inside it is
+ * another session. With no session holding the lock (after stop, or a lease that ran out), an answer of any kind counts
+ * only in the session that coordinated last, also after it stepped back, or in one that resumed the project, as W4-11
+ * does while DevPilot is off (PV-18). A session started from a command has another session ID.
+ */
+function notHere(ctx, ids, again) {
+  if (leaseHeld(ctx, ctx.state) && !isCoordinator(ctx) && !continueSession(ctx)) return { text: `Not recorded: another session coordinates this project, so ${ids.join(', ')} can only be answered there.` };
+  if (active(ctx) && !leaseHeld(ctx, ctx.state) && ctx.state.meta.coordinator?.session !== ctx.session && !continueSession(ctx)) return { block: true, text: `Not recorded: no session coordinates this project now, and this session has not resumed it. Nothing was approved or rejected. Resume the project in this session first (/devpilot:resume), then ${again}` };
+  return null;
+}
 const bump = (ctx, key) => ctx.store.transact((d) => { d.meta.metrics = { ...d.meta.metrics, [key]: (d.meta.metrics?.[key] ?? 0) + 1 }; });
 
 const STATE = /(^|\/)\.devpilot\/(?!docs\/)/i;
+/** The copy ID in the Git folder (context.mjs). It decides whose the saved state is, so no tool writes it. */
+const ID_FILE = /(^|\/)devpilot-id(?::.*)?$/i; // also a Windows stream name of it (devpilot-id::$DATA)
 // Branch continuity (BR-1): while DevPilot runs, no session or agent creates, switches, renames, copies or deletes a branch
 // (here or on a remote), makes or moves a worktree, writes a branch ref or HEAD by command (update-ref, symbolic-ref, a
 // fetch into a local branch, branch -f, rebase --update-refs), starts a bisect, or pushes, and no EnterWorktree or agent with
@@ -212,7 +247,7 @@ const CMD_KEY = /^(?:core\.(?:pager|editor|fsmonitor|askpass)|pager\..+|sequence
 function configChange(key, value, depth, evals, agent) {
   const k = key.trim();
   if (RUN_ANY.test(k) || (/^credential(?:\..+)?\.helper$/i.test(k) && value.trim().startsWith('!'))) return 'command';
-  if (/^rebase\.updaterefs$/i.test(k)) return /^(?:false|no|off|0)$/i.test(value.trim()) ? null : 'branch';
+  if (/^rebase\.updaterefs$/i.test(k)) return /^(?:false|no|off|0)$/i.test(value.trim()) ? null : local('branch');
   return CMD_KEY.test(k) ? (depth < 4 ? branchChange(value, depth + 1, evals, agent) : 'branch') : null;
 }
 // Environment variables whose value is a command that git runs.
@@ -271,12 +306,12 @@ function gitInvocation(ws, i, added, depth, evals, agent) {
     const [key = '', value = ''] = p[0] === 'set' ? p.slice(1) : p; return { kind: configChange(key, value, depth, evals, agent) ?? null, sub };
   }
   if (!BRANCH_SUBS.has(sub)) return { kind: null, sub };
-  if (sub === 'push' || sub === 'send-pack' || sub === 'http-push') return { kind: 'push', sub };
+  if (sub === 'push' || sub === 'send-pack' || sub === 'http-push') return { kind: pushed(), sub };
   if (ws.paren) return { kind: 'unclear', sub }; // PowerShell: git fetch origin (Get-Content spec.txt)
   if (ws.length - j > 257) return { kind: 'branch', sub }; // more than 256 words after such a subcommand are not read one by one
   const args = ws.slice(j + 1); if (added) args.push('\0');
   const first = positional(args, [])[0];
-  if ((sub === 'subtree' || sub === 'lfs') && first === 'push') return { kind: 'push', sub };
+  if ((sub === 'subtree' || sub === 'lfs') && first === 'push') return { kind: pushed(), sub };
   let change = false;
   if (['switch', 'checkout', 'filter-branch'].includes(sub)) change = true;
   else if (sub === 'branch') change = !branchReads(args);
@@ -291,7 +326,7 @@ function gitInvocation(ws, i, added, depth, evals, agent) {
   else if (sub === 'symbolic-ref') { const p = positional(args, ['-m']); change = /^(?:head$|refs\/heads\/)/i.test(p[0] ?? '') && (p.length >= 2 || args.some((a) => a === '-d' || a === '--delete')); }
   // Words that xargs adds are not known, so they may name what the command changes.
   if (added && (['subtree', 'update-ref', 'symbolic-ref', 'fetch', 'pull', 'bisect', 'flow', 'lfs'].includes(sub) || (['worktree', 'stash'].includes(sub) && first === '\0'))) change = true;
-  return { kind: change ? 'branch' : null, sub };
+  return { kind: change ? local('branch') : null, sub };
 }
 const GH_VALUE = ['-X', '--method', '-f', '-F', '--field', '--raw-field', '--input', '-H', '--header', '-q', '--jq', '-t', '--template', '-p', '--preview', '--hostname', '--cache', '-R', '--repo'];
 /**
@@ -300,16 +335,32 @@ const GH_VALUE = ['-X', '--method', '-f', '-F', '--field', '--raw-field', '--inp
  * gh pr create pushes the branch when it is not pushed yet, unless --head names it (gh's manual: "Use --head to explicitly
  * skip any forking or pushing behavior"; --dry-run "may still push"). glab mr create --fill pushes unless --push=false.
  */
+// Set only for the second reading the hook makes while pushing or pull requests are restricted (DP-028): then making,
+// merging or reopening a pull request is 'pr'. The first reading never returns it, so a 'pr' word cannot hide a push after it.
+let prKinds = false;
+// In that reading, whether a push ends it (pushing is restricted) or is read past (only pull requests are). A branch change
+// made here never ends it, so a command after it is read too (git switch f && git push). Changes to a branch on the remote
+// count as pushes. What is too long or deep to read stays 'branch', and is refused while DevPilot is off.
+let pushStops = true;
+const local = (k) => (prKinds ? null : k);
+const remote = () => (prKinds ? (pushStops ? 'push' : null) : 'branch');
+const pushed = () => (prKinds && !pushStops ? null : 'push');
+const PR_WRITES = { gh: ['create', 'new', 'merge', 'ready', 'reopen', 'edit'], glab: ['create', 'new', 'merge', 'accept', 'update', 'for', 'reopen'] };
+// Whether the command being read is read as PowerShell, and whether the lexer was unsure of its words (a PowerShell
+// expression in parentheses, for one): web requests are read with both in mind (webRequestChange).
+let psReading = false; let unsureReading = false;
 function forgeChange(p, rest) {
   const [a = '', b = ''] = positional(rest, GH_VALUE).map((x) => x.toLowerCase()); const has = (re) => rest.some((x) => re.test(x));
   if (/[$`]|^@/.test(a) || (a !== 'api' && /[$`]|^@/.test(b))) return 'unclear'; // gh api's target is checked below
+  if (prKinds && ((p === 'gh' && a === 'pr') || (p === 'glab' && a === 'mr')) && PR_WRITES[p].includes(b)) return 'pr';
   if (a === 'alias' && ['set', 'import'].includes(b)) return 'command';
   if (p === 'gh' && a === 'pr' && ['create', 'new'].includes(b) && !has(/^(?:-H|--head)(?:=|$)|^-H./)) return 'push';
-  if (((p === 'gh' && a === 'repo') || (p === 'glab' && (a === 'repo' || a === 'mr'))) && b === 'create' && (has(/^--push(?:=(?!false\b).*)?$/) || (p === 'glab' && a === 'mr' && has(/^(?:--fill|-f)$/) && !has(/^--push=false$/)))) return 'push';
-  if ((p === 'gh' && a === 'co') || ((a === 'pr' || a === 'mr') && b === 'checkout') || (p === 'gh' && a === 'repo' && (b === 'set-default' || b === 'sync'))) return 'branch';
+  if (((p === 'gh' && a === 'repo') || (p === 'glab' && (a === 'repo' || a === 'mr'))) && b === 'create' && (has(/^--push(?:=(?!false\b).*)?$/) || (p === 'glab' && a === 'mr' && has(/^(?:--fill|-f)$/) && !has(/^--push=false$/)))) return pushed();
+  if ((p === 'gh' && a === 'co') || ((a === 'pr' || a === 'mr') && b === 'checkout') || (p === 'gh' && a === 'repo' && b === 'set-default')) return local('branch');
+  if (p === 'gh' && a === 'repo' && b === 'sync') return prKinds ? remote() ?? local('branch') : 'branch';
   if (((p === 'gh' && a === 'pr') || (p === 'glab' && a === 'mr')) && b === 'merge' && has(/^(?:-[mrs]*d[mrsd]*|--(?:delete-branch|remove-source-branch)(?:=(?!false\b).*)?)$/)) return 'branch';
-  if (p === 'gh' && a === 'pr' && b === 'update-branch') return 'branch';
-  if (p === 'gh' && a === 'issue' && b === 'develop' && !has(/^(?:-l|--list)$/)) return 'branch';
+  if (p === 'gh' && a === 'pr' && b === 'update-branch') return prKinds ? 'pr' : 'branch';
+  if (p === 'gh' && a === 'issue' && b === 'develop' && !has(/^(?:-l|--list)$/)) return remote();
   if (a !== 'api') return null;
   let method = null; let fields = false; let target = null;
   for (let k = 0; k < rest.length; k++) {
@@ -319,9 +370,12 @@ function forgeChange(p, rest) {
     else if (GH_VALUE.includes(x)) k++; else if (!x.startsWith('-') && x.toLowerCase() !== 'api' && target === null) target = x;
   }
   const writes = !/^(?:GET|HEAD)$/i.test(method ?? (fields ? 'POST' : 'GET'));
-  if (writes && /git\/refs|\/branches\/[^/?]+\/rename|\/merges(?:$|[/?])|merge-upstream|repository\/branches/i.test(target ?? '')) return 'branch';
+  if (writes && /git\/refs|\/branches\/[^/?]+\/rename|\/merges(?:$|[/?])|merge-upstream|repository\/branches/i.test(target ?? '')) return remote();
   if (writes && /[$`]/.test(target ?? '')) return 'unclear';
-  return /^graphql$/i.test(target ?? '') && rest.some((x) => /\b(?:createRef|deleteRef|updateRefs?|createCommitOnBranch|mergeBranch)\b/.test(x)) ? 'branch' : null;
+  // A graphql request whose query comes from a file, or that holds any mutation, is not read further while delivery is restricted.
+  if (prKinds && /^graphql$/i.test(target ?? '') && rest.some((x, j) => /\bmutation\b|\b(?:createPullRequest|mergePullRequest|markPullRequestReadyForReview|reopenPullRequest|enablePullRequestAutoMerge|enqueuePullRequest)\b/i.test(x) || /^(?:--input)(?:=|$)/.test(x) || (/^(?:-[fF]|--field|--raw-field)$/.test(rest[j - 1] ?? '') && /^query=@/.test(x)) || /^(?:-[fF]|--field=|--raw-field=)query=@/.test(x))) return 'pr';
+  if (prKinds && writes && PR_PATH.test(target ?? '')) return 'pr';
+  return /^graphql$/i.test(target ?? '') && rest.some((x) => /\b(?:createRef|deleteRef|updateRefs?|createCommitOnBranch|mergeBranch)\b/.test(x)) ? remote() : null;
 }
 const TEXT = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'ag', 'ack', 'findstr', 'select-string', 'sls', 'write-output', 'write-host', 'write-verbose', 'gh', 'glab']);
 const EVAL = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh', 'pwsh', 'powershell', 'cmd', 'eval', 'iex', 'invoke-expression', 'source', 'xargs', 'parallel', 'ssh', 'wsl', 'busybox']);
@@ -362,6 +416,7 @@ function segmentChange(ws, depth, evals, agent, anyEval = evals) {
     }
     if (p === 'git' || alone) { const r = p === 'git' ? gitInvocation(ws, i + 1, added, depth, evals, agent) : gitInvocation([p.slice(4), ...ws.slice(i + 1, i + 300)], 0, added, depth, evals, agent); if (r.kind) return r.kind; if (i === h && !evals && TEXT_GIT.has(r.sub)) text = true; }
     else if (p === 'gh' || p === 'glab') { const v = forgeChange(p, ws.slice(i + 1, i + 65)); if (v) return v; }
+    else if (prKinds && (p === 'az' || WEB_PROGRAMS.has(p))) { const v = webRequestChange(p, [...(ws.more && ws.at(-1) === '@' ? ws.slice(i + 1, -1) : ws.slice(i + 1)).slice(0, 64), ...(ws.more ?? [])], { powershell: psReading, unsure: unsureReading, fed: added }); if (v) return v; }
     else if (p === 'xargs' || p === 'parallel') added = true;
     if (text) return null;
     if (depth < 4 && !(ws.data?.has(i) && !anyEval) && /[\s;|&()`<>{}]/.test(ws[i]) && /g/i.test(ws[i])) { const v = branchChange(ws[i], depth + 1, evals, agent); if (v) return v; }
@@ -396,12 +451,38 @@ function xargsPlaceholder(seg) {
   }
   return false;
 }
+/**
+ * PowerShell: the lexer ends a segment at a group, ( ) or @{ }, so the parameters after it (-Method Post -Uri ...) stand in
+ * segments of their own. For a web request, the segments after it that start with a parameter, or with an address right
+ * after a group, are joined to it again (seg.more), each group before them standing as one unreadable value; a group with
+ * nothing joined after it is left out. A segment that starts with a command (Get-ChildItem -Path x) or an assignment
+ * ($r = irm ...) stays apart.
+ */
+const ADDRESS_START = /^(?:https?:\/\/|\$|`|%\w+%)/i;
+/** An assignment of a web request ($r = irm ...). "$u=1" right after a group is an address, not an assignment, so only a request counts. */
+const ASSIGNED = /^\$(?:\{[^}]*\}|[\w:]+)(?:\.\w+|\[[^\]]*\])*\s*(?:[-+*\/%]|\?\?)?=\s*(\S+)/;
+const assigns = (seg) => { const m = ASSIGNED.exec(seg.slice(0, 3).join(' ')); return !!m && WEB_PROGRAMS.has(prog(bare(m[1]))); };
+function joinGroups(segs) {
+  segs.forEach((seg, at) => {
+    if (!seg.some((w) => WEB_PROGRAMS.has(prog(bare(w))))) return;
+    const more = []; let group = /^@$/.test(seg.at(-1) ?? '');
+    for (const next of segs.slice(at + 1)) {
+      const first = next[0] ?? '';
+      if (assigns(next) || (!/^-[A-Za-z]/.test(first) && !(group && (ADDRESS_START.test(first) || PR_PATH.test(first))))) { group = true; continue; }
+      if (group) more.push('$(group)');
+      more.push(...next); group = false;
+    }
+    if (more.length) seg.more = more;
+  });
+}
 /** What a read command does, with its substituted commands and, where a shell runs, the text it is given. */
 function scriptChange(r, depth, evals, agent) {
   if (r.deep) return 'branch';
   const ev = shells(r, evals); const any = evals || [...ev.values()].some(Boolean);
   const env = envConfig(r.segs, depth, any, agent); if (env) return env;
-  for (const seg of r.segs) { const v = segmentChange(seg, depth, ev.get(seg), agent, any); if (v) return v; } // here-string text is data unless the command runs a shell
+  const wasUnsure = unsureReading; unsureReading = wasUnsure || !!r.unsure;
+  if (prKinds && psReading && r.unsure) joinGroups(r.segs);
+  try { for (const seg of r.segs) { const v = segmentChange(seg, depth, ev.get(seg), agent, any); if (v) return v; } } finally { unsureReading = wasUnsure; } // here-string text is data unless the command runs a shell
   // echo {sw,}itch | xargs git, or through a file (> f; xargs git < f): the expanded words may become git's subcommand or arguments
   if (r.segs.some((seg) => seg.brace)) for (const seg of r.segs) if (xargsBrace(seg) || xargsPlaceholder(seg)) return 'brace';
   for (const x of r.subs) { const v = scriptChange(x, depth, any, agent); if (v) return v; }
@@ -426,11 +507,14 @@ const readings = (s, tool) => (tool === 'PowerShell' ? [true] : !/[\\`^]/.test(s
 // PowerShell takes Unicode spaces as spaces and typographic quotes as quotes.
 const literalText = (s) => s.replace(/[`^]\r?\n/g, '').replace(/[`^]/g, '').replace(/[\f\v\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/g, ' ').replace(/[\u2018\u2019\u201a\u201b]/g, "'").replace(/[\u201c\u201d\u201e]/g, '"');
 function branchChange(command, depth = 0, evals = false, agent = false, tool = null) {
-  const s = String(command ?? ''); if (!s.includes("$'") && !/\s[-/]e/i.test(s) && (!/g/i.test(s) || !/git|gh|glab/i.test(names(s).replace(/[{},]/g, '')))) return null;
+  // While delivery is restricted (prKinds) Azure DevOps' az and web request programs are read too.
+  const s = String(command ?? ''); if (!s.includes("$'") && !/\s[-/]e/i.test(s) && ((!prKinds && !/g/i.test(s)) || !(prKinds ? /git|gh|glab|az|curl|wget|http|irm|iwr|invoke-(?:rest|web)/i : /git|gh|glab/i).test(names(s).replace(/[{},]/g, '')))) return null;
   if (depth === 0) reading = 0;
   for (const literal of readings(s, tool)) {
     if ((reading += s.length) > 2_000_000) return 'branch';
-    const v = scriptChange(lex(literal ? literalText(s) : s, literal), depth, evals, agent); if (v) return v;
+    const was = psReading; psReading = literal;
+    let v; try { v = scriptChange(lex(literal ? literalText(s) : s, literal), depth, evals, agent); } finally { psReading = was; }
+    if (v) return v;
   }
   return null;
 }
@@ -647,6 +731,8 @@ const handlers = {
     activate(ctx, { sessionStarted: e.source !== 'compact' });
     if (['startup', 'resume'].includes(e.source) && !same && isCoordinator(ctx)) ctx.store.transact((d, emit) => interruptSession(ctx, d, emit));
     if (isCoordinator(ctx)) recordWakeups(ctx); // interrupted agents no longer count as awaited
+    // A new, resumed or shortened conversation has not seen the questions: "devpilot next" shows each in full again (CG-2).
+    if (isCoordinator(ctx) && ctx.state.meta.shown) ctx.store.transact((d) => { delete d.meta.shown; });
     context('SessionStart', briefing(ctx, e.source));
     // The knowledge model is brought up to date within a second; a refresh already running is not waited for. Never fails the start.
     if (e.source !== 'compact') autoRefreshKnowledge(ctx, { trigger: `session ${e.source ?? 'start'}`, budgetMs: 1000 });
@@ -656,14 +742,18 @@ const handlers = {
     const text = typed(e.prompt); const a = parseAnswer(text);
     // While a session coordinates the project, answers are taken only there. A session started from a command inside it
     // (claude -p "approve ...") is another session and cannot answer for the user.
-    if (a && leaseHeld(ctx, ctx.state) && !isCoordinator(ctx) && !continueSession(ctx)) return context('UserPromptSubmit', `Not recorded: another session coordinates this project, so ${a.ids.join(', ')} can only be answered there.`);
+    const away = a ? notHere(ctx, a.ids, `type the answer again: ${a.answer === 'approved' ? 'approve' : 'reject'} ${a.ids.join(' ')}`) : null;
+    if (away) return away.block ? out({ decision: 'block', reason: away.text }) : context('UserPromptSubmit', away.text);
+    // W4-14: typed answers recorded in another session since this one last looked are named once, with the way back.
+    const elsewhere = a || !isCoordinator(ctx) ? [] : answeredElsewhere(ctx);
+    const notice = elsewhere.length ? `Answered in another session: ${elsewhere.join('; ')}. If you did not give these answers, run "devpilot stop" now; what they allowed may have happened already. ` : '';
     if (a) {
       const done = []; const bad = [];
-      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})${r.waiting ? `, which still needs ${r.waiting} before it counts` : ''}` : `${id} was already ${r.approval.status}`); } catch (x) { bad.push(x.message); } } });
+      ctx.store.transact((d, emit) => { for (const id of a.ids) { try { const off = offRelease(ctx, d, id); if (off) { bad.push(off); continue; } const doubt = a.answer === 'approved' && d.approvals[id]?.status === 'pending' ? unclear(d.approvals[id], a.note, d.decisions?.[d.approvals[id].decision]?.options) : null; if (doubt) { bad.push(doubt); continue; } const r = resolveApproval(ctx, d, emit, id, a.answer, { source: 'user-prompt', session: ctx.session, text, note: a.note }); if (r.changed && r.approval.kind === 'release-restriction' && r.approval.status === 'approved') releaseNow(ctx, d, emit, r.approval); (r.changed ? done : bad).push(r.changed ? `${id} (${r.approval.title})${r.waiting ? `, which still needs ${r.waiting} before it counts` : ''}` : closedText(r.approval)); } catch (x) { bad.push(x.message); } } });
       if (a.answer === 'approved' && a.ids.some((id) => ctx.state.approvals[id]?.kind === 'plugin' && ctx.state.approvals[id].status === 'approved')) activate(ctx);
       return context('UserPromptSubmit', `${done.length ? `The user ${a.answer} ${done.join(', ')}. This is recorded. Now run "devpilot next" and continue.` : ''}${bad.length ? ` Not recorded: ${bad.join('; ')}` : ''}`.trim());
     }
-    if (active(ctx) && isCoordinator(ctx) && isContinuePrompt(text)) { bump(ctx, 'manualContinues'); context('UserPromptSubmit', 'Run "devpilot next" to continue from the saved state.'); }
+    if (active(ctx) && isCoordinator(ctx) && isContinuePrompt(text)) { bump(ctx, 'manualContinues'); context('UserPromptSubmit', `${notice}Run "devpilot next" to continue from the saved state.`); } else if (notice) context('UserPromptSubmit', notice.trim());
   },
 
   'pre-tool'(ctx, e) {
@@ -672,7 +762,7 @@ const handlers = {
     if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
       const file = input.file_path ?? input.notebook_path; if (!file) return;
       const rel = toPosix(path.relative(fullPath(ctx.root), fullPath(path.resolve(e.cwd ?? ctx.root, file))));
-      if (STATE.test(`/${rel}`) && !(agent ? /^\.devpilot\/worktrees\//i : /^\.devpilot\/(worktrees\/|config\.json$)/i).test(rel)) return deny('DevPilot keeps its records here and changes them only itself. Use the "devpilot" command.');
+      if ((STATE.test(`/${rel}`) && !(agent ? /^\.devpilot\/worktrees\//i : /^\.devpilot\/(worktrees\/|config\.json$)/i).test(rel)) || ID_FILE.test(rel)) return deny('DevPilot keeps its records here and changes them only itself. Use the "devpilot" command.');
       const w = agent ? settleAgent(ctx, agent, path.resolve(e.cwd ?? ctx.root, file)) ?? last(ctx, agent) : null;
       if ((!w || w.untracked) && /^devpilot:/.test(String(e.agent_type ?? '')) && active(ctx)) return deny('This agent has no current assignment of DevPilot, so it changes nothing. Stop and say so in one sentence.');
       if (!w || w.untracked) return;
@@ -684,6 +774,10 @@ const handlers = {
       const twin = !w.bound && Object.values(ctx.state.workers).some((x) => x.id !== w.id && x.agent === w.agent && x.toolUseId && ['reserved', 'running'].includes(x.status));
       if (item?.workspace && !rel.toLowerCase().startsWith(`${item.workspace}/`.toLowerCase())) return deny(!twin ? `Work on ${item.id} belongs in ${path.join(ctx.root, item.workspace)}. This file is outside it.` : 'Work only in the folder that your packet names. Read your packet first.');
       if (w.stage && !rel.toLowerCase().startsWith('.devpilot/docs/')) return deny('In this stage only documents in .devpilot/docs are written.');
+      // A file another task holds in the shared folder until its commit exists is refused when it is written (T8). A shell
+      // command is not parsed beforehand: what it changed is found after it, when the work is recorded and at the commit.
+      const owner = item && !item.workspace && !w.stage && !matchesAny(rel, item.files ?? []) ? ownerOf(ctx.state, item, rel) : null;
+      if (owner) return deny(`${rel} belongs to ${owner.id}, which is not committed yet, so ${item.id} does not change it. If ${item.id} needs a change there, say so in your summary and do not name the file in your result.`);
       return;
     }
     // Fetching or searching the web: refused only for an agent of DevPilot whose policy or specialization leaves it out.
@@ -716,6 +810,20 @@ const handlers = {
     const unclear = shell && active(ctx) ? doubtful(input.command, tool) : null;
     // Text after a here-document without its exact end line is read as commands; the reason says what is wrong with it.
     if (change && /^a here-(?:document|string)/.test(unclear ?? '')) return deny(UNCLEAR(unclear));
+    // While pushing or pull requests are restricted, nothing in any session makes, merges, reopens or changes a pull request
+    // (DP-028). A restriction the user set holds also while DevPilot is off, so stepping back does not release it; then a
+    // push is refused too when the user restricted pushing, and a command whose git or gh part cannot be read.
+    const off = shell && !active(ctx) ? userDeliveryRestriction(ctx.state) : null;
+    const limit = shell && active(ctx) && !change ? deliveryRestriction(ctx.state) : off;
+    if (limit) {
+      const push = off && restricted(ctx.state, 'push')?.owner === 'user' ? restricted(ctx.state, 'push') : null;
+      prKinds = true; pushStops = !off || !!push; let pr = null; try { pr = branchChange(input.command, 0, false, false, tool); } finally { prKinds = false; pushStops = true; }
+      const how = (r) => (r.owner === 'user' ? `Only the user releases it: devpilot restrict release ${r.id} --reason "<why>", then they type the approval${off ? '. This works while DevPilot is off too' : ''}.` : `When it works again: devpilot restrict clear ${r.id ?? r.operation} --evidence "<what shows it>"`);
+      const unseen = 'DevPilot cannot stop what the user runs in their own terminal, and it does not see scripts, MCP tools or web requests it does not recognise.';
+      if (pr === 'pr') return deny(`No pull request is made, merged, reopened or changed while ${restrictionText(limit)} is in force. ${how(limit)} ${unseen}`);
+      if (push && pr === 'push') return deny(`Nothing is pushed while ${restrictionText(push)} is in force. ${how(push)} ${unseen}`);
+      if (off && (['unclear', 'brace', 'command', 'branch'].includes(pr) || doubtful(input.command, tool))) return deny(`While ${restrictionText(limit)} is in force, a git, gh or glab command that cannot be read fully is not run, because it could push or change a pull request. ${how(limit)}`);
+    }
     if (change === 'push') return deny('Nothing in this session pushes while DevPilot runs: DevPilot delivers verified work through its own approved path. gh pr create pushes too unless --head names a branch that is pushed already. If you want to push yourself, do it in your own terminal.');
     if (change === 'unclear') return deny(UNCLEAR('the git or gh subcommand comes from a variable, a substitution or an expression'));
     if (change === 'brace') return deny(UNCLEAR('bash brace expansion where git or gh, its subcommand or the arguments of a git command that can change a branch stand'));
@@ -723,6 +831,9 @@ const handlers = {
     if (change) return deny('DevPilot keeps working on the branch that is checked out, and nothing in this session creates, switches, renames or deletes a branch, makes a worktree or moves other branches by command while it runs (DevPilot makes separate working copies for tasks itself, only after the user approves them). If another branch is needed, the user creates and checks it out in their own terminal; work then continues there.');
     if (unclear) return deny(UNCLEAR(unclear));
     if (shell && active(ctx) && startsSession(input.command)) return deny('Starting another Claude Code session from a command is not allowed while DevPilot runs: nobody would coordinate it, and it could answer approvals that only the user gives. Do the work in this session.');
+    // Also while DevPilot is not running, as long as a request waits for the user or a restriction of the user is in force:
+    // such a session could type an answer that only the user gives (W4-11, W4-12).
+    if (shell && !active(ctx) && (Object.values(ctx.state.approvals).some((a) => a.status === 'pending') || (ctx.state.meta.activation?.restrictions ?? []).some((r) => r.owner === 'user')) && startsSession(input.command)) return deny('Starting another Claude Code session from a command is not allowed in this project while a request waits for the user or a restriction of the user is in force, also while DevPilot is off: it could type an answer that only the user gives. Do the work in this session.');
     if (shell && (forged(input.command) || reachesState(input.command, e.cwd, ctx.root, 0, !!agent))) return deny('Saved state and hooks of DevPilot are not used from the command line. To read, use "devpilot show" or "devpilot log". Only the user can approve.');
     if (shell && agent) {
       // Where the agent works, or its packet, shows its ticket. A command that names another copy proves nothing.
@@ -743,6 +854,8 @@ const handlers = {
     if (['Agent', 'Task'].includes(e.tool_name)) { if (active(ctx)) agentLaunched(ctx, { toolUseId: e.tool_use_id, agentId: e.tool_response?.agentId ?? null }); return; }
     if (e.tool_name !== 'AskUserQuestion') return;
     const answers = e.tool_response?.answers ?? {}; const told = [];
+    const asked = Object.keys(answers).map((q) => /\b(A-\d{1,6})\b/.exec(q)?.[1]).filter((id) => ctx.state.approvals[id]);
+    const away = asked.length ? notHere(ctx, asked, 'answer the question again') : null; if (away) return context('PostToolUse', away.text);
     for (const [q, v] of Object.entries(answers)) {
       // The question has to show what is approved: the ID and the title. Other dialogs never count as an approval.
       const id = /\b(A-\d{1,6})\b/.exec(q)?.[1]; const ap = ctx.state.approvals[id]; if (!ap || !plain(q).includes(plain(ap.title))) continue;
@@ -750,8 +863,10 @@ const handlers = {
       // weaker policy or an accepted security risk needs the user's own words, so none of them is answered in a dialog.
       if (typedOnly(ap.kind)) { told.push(`not ${id}: ${TYPED_ONLY[ap.kind]} is approved only by typing "approve ${id}"`); continue; } const value = [v].flat().join(', ');
       const yes = /^\s*approved?\b/i.test(value); const no = /^\s*(reject|decline)d?\b/i.test(value); if (!yes && !no) continue;
-      if (yes && unclear(ap, value.replace(/^\s*approved?[\s:,-]*/i, '').replace(/^\((?:recommended)\)$/i, ''))) continue;
-      ctx.store.transact((d, emit) => { const r = resolveApproval(ctx, d, emit, id, yes ? 'approved' : 'rejected', { source: 'user-question', session: ctx.session, text: `${q} → ${value}`, note: value.replace(/^\s*(approve|reject|decline)d?[\s:,-]*/i, '') }); if (r.changed) told.push(`${id} ${r.approval.status}`); });
+      // "Approve (Recommended)" is the recommended answer, not the answer "(Recommended)" (TS-17); "Approve OK (Recommended)" is OK (TS-18).
+      const note = value.replace(/^\s*(approve|reject|decline)d?[\s:,-]*/i, '').replace(/\s*\(recommended\)\s*$/i, '');
+      if (yes && unclear(ap, note, ctx.state.decisions?.[ap.decision]?.options)) continue;
+      try { ctx.store.transact((d, emit) => { const r = resolveApproval(ctx, d, emit, id, yes ? 'approved' : 'rejected', { source: 'user-question', session: ctx.session, text: `${q} → ${value}`, note }); told.push(r.changed ? `${id} ${r.approval.status}` : `not ${closedText(r.approval)}`); }); } catch (x) { told.push(`not ${id}: ${x.message}`); }
     }
     if (told.length) context('PostToolUse', `Recorded: ${told.join(', ')}. Run "devpilot next".`);
   },
@@ -806,20 +921,110 @@ function watched(raw, e, root) {
 if (CHILD && Number(process.env.DEVPILOT_HOOK_TEST_DELAY_MS) > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(Number(process.env.DEVPILOT_HOOK_TEST_DELAY_MS), 60_000));
 // The tools of an agent of the plugin that are refused when its step cannot be checked.
 const GUARDED = ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell', 'Monitor', ...WEB];
+/**
+ * PV-13: the saved state cannot be used. It cannot be loaded (an unreadable journal entry, a newer schema), or this copy had
+ * a state of its own and the saved one does not carry its ID. Nothing is recorded then. Unless the last checked state shows
+ * DevPilot clearly off (turned off, with no restriction of the user and no request waiting, as for W4-11), nothing in any
+ * session pushes, commits or otherwise changes the history or a branch, changes a pull request, starts another Claude Code
+ * session or writes to .devpilot; an agent of the plugin changes nothing. Reading, "devpilot doctor" and "devpilot status"
+ * stay allowed. Until the state carries a check of its own (DP-027b), a state that only says it is off is believed.
+ */
+const clearlyOff = (s) => { const a = s?.meta?.activation; return !!a && a.status !== 'ACTIVE' && ![a.restrictions].flat().some((r) => r?.owner === 'user') && !Object.values(s.approvals ?? {}).some((q) => q?.status === 'pending'); };
+const STOPPED = 'The user runs "devpilot doctor" in their own terminal to see what is wrong and how to go on.'; const STOPPED_WAY = STOPPED;
+/** SS-11: a separate repository with settings but no saved state, or a copied state, inside a project. Its guards apply; nothing is recorded. */
+const insideHead = (root, inside) => `The folder ${redact(inside)} is inside the DevPilot project in ${redact(root)} without being a set-up project of its own (a separate repository with settings but no saved state, or a saved state that came from elsewhere), so that project's guards apply here`;
+const INSIDE_WAY = 'Nothing here is recorded for that project. To make this folder a project of its own, the user runs "devpilot init" in it.';
+/** Why the state cannot be used, as a session is told it. The restore command is not named: only the user decides to go back. */
+const stoppedText = (s) => (s.code === 'JOURNAL_CORRUPT' ? (/unreadable entry after sequence \S+/.exec(s.message) ? `its journal has an ${/unreadable entry after sequence \S+/.exec(s.message)[0]}` : 'its journal is missing or shorter than it was') : s.code === 'SCHEMA_NEWER' ? s.message : `it cannot be read (${s.code})`);
+function unusable(ctx, e, l, why, head = null, way = STOPPED) {
+  // "Off" is believed only when the unread part of the journal says nothing about activation, restrictions or requests (SS-1).
+  if (clearlyOff(l.state) && !l.stopped?.unread) return;
+  const reason = head ?? `DevPilot cannot use its saved state (${clip(redact(why), 300)})`;
+  if (event === 'session-start') return out({ systemMessage: `${reason}. Until that is put right, pushes, commits, branch changes, other sessions started from a command and changes to .devpilot are refused in this project. ${way}` });
+  if (event === 'user-prompt') { if (parseAnswer(typed(e.prompt))) out({ decision: 'block', reason: `${reason}, so this answer was not recorded. Nothing was approved or rejected. ${way} Then type the answer again.` }); return; }
+  if (event === 'post-tool') { if (e.tool_name === 'AskUserQuestion' && Object.keys(e.tool_response?.answers ?? {}).some((q) => /\bA-\d{1,6}\b/.test(q))) context('PostToolUse', `Not recorded: ${reason}. Nothing was approved or rejected. ${way}`); return; }
+  if (event !== 'pre-tool') return;
+  const tool = e.tool_name; const input = e.tool_input ?? {}; const no = (what) => deny(`${reason}, so ${what}. ${way}`);
+  if (/^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(tool)) return no('this agent changes nothing. Stop and say so in one sentence');
+  if (['Edit', 'Write', 'NotebookEdit', 'MultiEdit'].includes(tool)) {
+    const file = input.file_path ?? input.notebook_path; if (!file) return;
+    const rel = toPosix(path.relative(fullPath(ctx.root), fullPath(path.resolve(e.cwd ?? ctx.root, file))));
+    // The user's own session may still put its settings right; they hold no restriction and no approval.
+    if ((STATE.test(`/${rel}`) && !(!e.agent_id && /^\.devpilot\/config\.json$/i.test(rel))) || ID_FILE.test(rel)) return no('nothing in .devpilot and no copy ID is changed');
+    return;
+  }
+  if (tool === 'AskUserQuestion') { if (input.answers && Object.keys(input.answers).length) deny('Only the user answers questions. Ask again without answers.'); return; }
+  if (['CronCreate', 'ScheduleWakeup', 'SendMessage', 'RemoteTrigger'].includes(tool)) { if (sendsAnswer(input)) deny('An answer to an approval request can only be typed or chosen by the user. It cannot be scheduled or sent.'); return; }
+  if (tool === 'EnterWorktree' || (['Agent', 'Task'].includes(tool) && input.isolation === 'worktree')) return no('no worktree is made');
+  if (!SHELL.includes(tool)) return;
+  const c = String(input.command ?? '');
+  if (c.length > HUGE || tooLong(c) || tooLongState(c)) return no('a command this long is not run');
+  if (encodedHidden(c, tool)) return no('a command whose PowerShell part cannot be read is not run');
+  if (/\bdoctor\b[^;&|]*--(?:restore-snapshot|repair)/i.test(c)) return no('its saved state is not put back from this session');
+  let change = null; prKinds = true; try { change = branchChange(c, 0, false, true, tool); } finally { prKinds = false; pushStops = true; }
+  change ||= branchChange(c, 0, false, false, tool);
+  if (change || doubtful(c, tool, true)) return no('nothing in this session pushes, commits or otherwise changes the history or a branch, or changes a pull request');
+  if (startsSession(c)) return no('no other Claude Code session is started from a command');
+  if (forged(c) || reachesState(c, e.cwd, ctx.root, 0, !!e.agent_id)) return no('its saved state and hooks are not used from the command line');
+}
+/**
+ * SS-13: "devpilot init" run by a session for a folder below a project with a saved state would make a project of its own
+ * there, outside that project's restrictions. Only the user sets one up, in their own terminal. Setting up the project
+ * itself again stays allowed. A command that changes folder first cannot be told apart, so it counts. Only a command that
+ * starts with devpilot is read here; "devpilot init" itself refuses a session for such a folder, however it is called (SS-14).
+ */
+const INIT = /(?:^|[;&|(\n]\s*)(?:(?:sudo|env|npx|&)\s+)*(?:node(?:\.exe)?\s+)?["']?(?:[^\s"';&|]*[\\/])?devpilot(?:\.mjs|\.cmd|\.ps1)?["']?\s+(?:[^;&|\n]*\s)?["']?init\b/i;
+function initsBelow(c, cwd, root) {
+  if (!INIT.test(c)) return false;
+  if (/(?:^|[;&|(\s])(?:cd|pushd|popd|chdir|set-location|push-location|sl)(?:\s|$)/i.test(c)) return true;
+  const m = /--root(?:=|\s+)("[^"]*"|'[^']*'|\S+)/.exec(c); const target = path.resolve(cwd ?? root, m ? m[1].replace(/^["']|["']$/g, '') : '.');
+  return path.relative(fullPath(root), fullPath(target)) !== '';
+}
+const NESTED_INIT = 'A new DevPilot project is not set up from a session inside another project: it would stand outside that project\'s restrictions. If a separate project is wanted here, the user runs "devpilot init" in their own terminal.';
 // Shorter than the time limits in hooks.json, so that a hook can still say what went wrong.
 const WAIT = { 'user-prompt': 40_000, 'agent-stop': 40_000 };
 const event = process.argv[2]; let root = null; let e = {};
 try {
   const raw = fs.readFileSync(0, 'utf8'); e = raw.trim() ? JSON.parse(raw) : {};
-  root = findRoot(e.cwd ?? process.cwd()) ?? (process.env.CLAUDE_PROJECT_DIR ? findRoot(process.env.CLAUDE_PROJECT_DIR) : null);
-  if (root && handlers[event] && !watched(raw, e, root)) { const ctx = createContext(root, { session: e.session_id }); ctx.store.lockWaitMs = CHILD ? 5_000 : WAIT[event] ?? 8_000; /* a child gives up on the lock before the watchdog stops it */ if (ctx.store.exists) {
+  // A project whose settings file is gone still has its saved state, and that state stops work as one that cannot be read (SS-4, SS-9).
+  const found = projectRoot(e.cwd ?? process.cwd()) ?? (process.env.CLAUDE_PROJECT_DIR ? projectRoot(process.env.CLAUDE_PROJECT_DIR) : null);
+  root = found?.root ?? null;
+  if (root && handlers[event] && !watched(raw, e, root)) hookIn(found, raw);
+} catch (err) {
+  failed(err);
+}
+/** Runs the hook in the project found. A saved state that came with a copied folder inside another project is ignored, and that project's guards apply there (SS-11). */
+function hookIn(found, raw) {
+  root = found.root; const noSettings = !!found.noSettings; const inside = found.inside ?? null;
+  { const ctx = createContext(root, { session: e.session_id }); ctx.store.lockWaitMs = CHILD ? 5_000 : WAIT[event] ?? 8_000; /* a child gives up on the lock before the watchdog stops it */ if (ctx.store.exists) {
+    // State that cannot be loaded, or that is not this copy's own although this copy had one, stops work (PV-13).
+    const l = ctx.store.loadAny(); const copy = copyOf(ctx, l.state);
+    let settings = noSettings ? 'its settings file .devpilot/config.json is missing' : null; if (!settings) { try { void ctx.config; } catch (x) { settings = `its settings file .devpilot/config.json cannot be used: ${x.message}`; } }
+    if (copy !== 'foreign' && event === 'pre-tool' && SHELL.includes(e.tool_name) && initsBelow(String(e.tool_input?.command ?? ''), e.cwd, root)) deny(NESTED_INIT);
+    else if (copy !== 'foreign' && (l.stopped || copy === 'changed' || settings || inside)) {
+      const why = l.stopped ? stoppedText(l.stopped) : copy === 'changed' ? 'this copy of the project had a saved state of its own, and the saved state now in .devpilot does not carry its ID' : settings;
+      const head = why ? null : insideHead(root, inside);
+      try {
+        unusable(ctx, e, l, why, head, head ? INSIDE_WAY : STOPPED);
+        // Where nothing was refused or said, the problem is still shown to the user, without blocking, as a failed hook is.
+        if (!said) { process.stderr.write(`DevPilot hook "${event}" failed: ${head ? `${head}. ${INSIDE_WAY}` : `DevPilot cannot use its saved state (${redact(why)})`}\n`); process.exitCode = 1; }
+      } catch (x) {
+        // A check that fails here refuses what it guards, for every session; it never lets it through.
+        const why = `DevPilot cannot use its saved state, and this step could not be checked (${clip(redact(x.message), 200)}). ${STOPPED_WAY}`;
+        if (event === 'pre-tool' && [...GUARDED, 'EnterWorktree', 'Agent', 'Task'].includes(e.tool_name)) deny(why);
+        else if (event === 'user-prompt' && looksLikeAnswer(typed(e.prompt))) out({ decision: 'block', reason: `${why} Nothing was approved or rejected.` });
+        else throw x;
+      }
+    }
+    else if (copy === 'own') { if (event === 'session-start') markPlace(ctx, l.state); handlers[event](ctx, e); }
+    else if (projectRoot(path.dirname(root))) { const up = projectRoot(path.dirname(root)); return hookIn({ ...up, inside: up.inside ?? root }, raw); }
     // State that came with a cloned or copied repository was not approved here. Nothing is done with it.
-    if (!foreignState(ctx)) handlers[event](ctx, e);
     // The copy ID of an active project is gone or changed: an agent of the plugin changes nothing until "devpilot doctor" has looked.
-    else if (event === 'pre-tool' && ctx.state.meta.copy && ctx.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(e.tool_name)) deny('The saved state of DevPilot does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
+    else if (event === 'pre-tool' && l.state.meta?.copy && l.state.meta.activation?.status === 'ACTIVE' && /^devpilot:/.test(String(e.agent_type ?? '')) && GUARDED.includes(e.tool_name)) deny('The saved state of DevPilot does not match this copy of the project any more, so this agent changes nothing. Stop and say so; the user runs "devpilot doctor".');
     else if (event === 'session-start') out({ systemMessage: 'DevPilot: the saved state in .devpilot did not come from this copy of the project, so it is ignored. To work here, delete .devpilot/state and run /devpilot:start.' });
   } }
-} catch (err) {
+}
+function failed(err) {
   try { if (root) { const f = path.join(root, '.devpilot', 'logs', 'hooks.log'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.appendFileSync(f, `${nowIso()} ${event}: ${redact(clip(err.stack ?? err.message, 1500)).replace(/\n\s*/g, ' | ')}\n`); } } catch { /* nothing else can be done here */ }
   process.stderr.write(`DevPilot hook "${event}" failed: ${redact(err.message)}\n`);
   // An agent of the plugin whose step could not be checked does not change anything, unless the last saved summary shows

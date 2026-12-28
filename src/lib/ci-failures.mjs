@@ -5,6 +5,8 @@
 //
 //   code defect      a corrective task is added to the plan. It needs the user's scope approval like any new task, then
 //                    goes through the same reviews and tests. The same failure on a later commit escalates at once.
+//                    Under the user's typed approval of the delivery configuration, a corrective task that changes only
+//                    files of the pull request's tasks is covered by it; a change to any other file asks for the scope.
 //   infrastructure   (a runner that was never acquired or was cancelled, a network or service error) is checked again a
 //                    bounded number of times, then escalated as a blocker. A permanent one, or one that comes back on a
 //                    later commit, escalates at once.
@@ -18,7 +20,7 @@
 // The records are a collection of their own, `ciFailures`, so that a change to one record writes only that record to the
 // journal. meta.ci keeps the small rest: the numbering, the required checks of each target and the order of the commits.
 import { applyPlan } from './plan.mjs';
-import { requestScopeApproval } from './approvals.mjs';
+import { fixCovered, requestScopeApproval, scopeApproval } from './approvals.mjs';
 import { addBlocker, openBlockers, resolveBlocker } from './blockers.mjs';
 import { isVerified } from './lifecycle.mjs';
 import { clip, hashOf, nowIso, uniq } from './util.mjs';
@@ -122,9 +124,24 @@ function correctiveTask(ctx, d, emit, f) {
     files: (uniq(items.flatMap((i) => i.files ?? [])).slice(0, 50).length ? uniq(items.flatMap((i) => i.files ?? [])).slice(0, 50) : ['**/*']), tests: uniq(items.flatMap((i) => i.tests ?? [])).slice(0, 50),
     acceptance: [`The CI job "${f.job}" passes${f.test ? `, including ${f.test}` : ''}`, 'The cause is corrected in the code or the test; no check is skipped or loosened'],
   }] }, { now: ctx.now(), source: `ci ${f.id}` });
-  f.task = id; f.status = 'task';
+  // The scope as DevPilot made it: only that is covered by the delivery configuration (approvals.mjs fixCovered).
+  f.task = id; f.status = 'task'; d.items[id].ciFix = { failure: f.id, pr: f.pr, route: f.route, scope: d.items[id].scope };
+  if (fixCovered(ctx, d, d.items[id])) { emit('ci.task', { item: id, summary: `${id} added to correct the failing CI job "${f.job}" (${f.id}). It changes only files of the pull request's tasks, so the approved delivery configuration covers it` }); return; }
   emit('ci.task', { item: id, summary: `${id} added to correct the failing CI job "${f.job}" (${f.id}). It waits for your approval of the changed scope` });
   if (ctx.config.mode !== 'advisory') requestScopeApproval(ctx, d, emit);
+}
+
+/**
+ * A corrective task the delivery configuration covered, which now changes a file outside its pull request's tasks (or whose
+ * pull request ended), needs the scope approval like any new task. It is asked once, inside a store transaction.
+ */
+export function askForFixes(ctx, d, emit) {
+  if (ctx.config.mode === 'advisory') return;
+  const fixes = Object.values(d.items).filter((i) => i.ciFix && !isVerified(i) && i.cancelled !== true && i.hold?.kind !== 'deferred'); if (!fixes.length) return;
+  const { current } = scopeApproval(ctx, d); const routes = new Map();
+  const open = fixes.filter((i) => !current.some((a) => a.items.scope[i.id] === i.scope) && !fixCovered(ctx, d, i, routes)); if (!open.length) return;
+  if (Object.values(d.approvals).some((a) => a.kind === 'scope' && ['pending', 'rejected'].includes(a.status) && open.every((i) => a.items?.scope?.[i.id] === i.scope))) return;
+  requestScopeApproval(ctx, d, emit);
 }
 
 /**

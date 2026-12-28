@@ -28,7 +28,7 @@ const MOVES = {
     pr_open: ['merged', 'queued', 'held'],
     merged: ['none'],
   },
-  activation: { not_applicable: ['gated'], gated: ['approved'], approved: ['active', 'gated'], active: ['gated'] },
+  activation: { not_applicable: ['gated'], gated: ['approved', 'not_applicable'], approved: ['active', 'gated', 'not_applicable'], active: ['gated'] }, // gated → not_applicable: the user removed the last production gate
 };
 
 export function move(item, dimension, to, reason = '', now = Date.now()) {
@@ -42,7 +42,8 @@ export function move(item, dimension, to, reason = '', now = Date.now()) {
 
 export const isVerified = (i) => i.verification === 'verified';
 /** A dependency is met once its code is verified and committed, because that is what dependants build on. */
-export const satisfiesDependents = (i) => isVerified(i) && i.delivery !== 'none';
+// A verified task whose content is already in the branch through a commit DevPilot did not make counts too (ext2 iv, FO-2).
+export const satisfiesDependents = (i) => isVerified(i) && (i.delivery !== 'none' || !!i.contentIn?.commits?.length);
 
 const WAITS_ONLY_LATER = new Set(['qa', 'live-integration', 'uat', 'release', 'production']); // these hold acceptance, release and activation, never implementation
 
@@ -103,11 +104,15 @@ export const LABEL = {
 /** One label and one group per task. group is one of: completed, verified, active, ready, waiting, blocked, failed, deferred. */
 export function effective(state, item, opts) {
   if (isVerified(item)) {
+    if (item.delivery === 'none' && item.inCommit?.sha) return { key: 'verified', label: `Verified; its content is in commit ${item.inCommit.sha.slice(0, 10)}, which waits for review`, group: 'verified' };
+    if (item.delivery === 'none' && item.contentIn?.commits?.length) return { key: 'verified', label: `Verified; its content is in commit ${item.contentIn.commits[0].slice(0, 10)}, which waits for review`, group: 'verified' };
     const key = item.delivery === 'none' ? 'verified' : item.delivery;
     return { key, label: LABEL[key], group: item.delivery === 'merged' ? 'completed' : 'verified' };
   }
   const r = readiness(state, item, opts);
   if (['deferred', 'on_hold', 'blocked'].includes(r.why)) return { key: r.why, label: LABEL[r.why], group: r.why === 'deferred' ? 'deferred' : 'blocked', detail: r.detail };
+  // A check that fails on another task's uncommitted files waits for that task (DP-037a).
+  if (item.verification === 'testing' && item.checkWait && item.checkWait.snapshot === item.snapshot && item.checkWait.tasks?.length) return { key: 'testing', label: `Waits for ${item.checkWait.tasks.join(', ')}`, group: 'waiting', detail: `checks run again when ${item.checkWait.tasks.length > 1 ? 'they are' : 'it is'} committed: ${item.checkWait.files.slice(0, 3).join(', ')}` };
   if (item.verification === 'testing') return { key: 'testing', label: item.cycle ? 'Re-testing' : LABEL.testing, group: 'active' };
   if (item.verification === 'fixing') return { key: 'fixing', label: LABEL.fixing, group: 'active', detail: `after review ${item.cycle}` };
   if (item.verification === 'review') return { key: 'review', label: `Review ${item.cycle + 1}`, group: 'active' };

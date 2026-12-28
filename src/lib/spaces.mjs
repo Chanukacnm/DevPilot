@@ -15,7 +15,8 @@ const TESTS = { discover: [{ pattern: '**/*.test.mjs', command: ['node', SANDBOX
 
 export const isCapability = (item) => item?.space === 'capabilities';
 /** Tasks that count as project work. Capability tasks are tools for the work, not part of the scope. */
-export const projectWork = (list) => list.filter((i) => !isCapability(i));
+// The checks and review of commits DevPilot did not make (T11-a) are no part of the plan: the user approved them on their own.
+export const projectWork = (list) => list.filter((i) => !isCapability(i) && !i.inclusion);
 
 export function capabilityGit(ctx) {
   const dir = path.join(ctx.root, CAPABILITY_DIR);

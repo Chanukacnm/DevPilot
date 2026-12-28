@@ -60,6 +60,10 @@ export function decisionsOf(a, d = null, { paths = [] } = {}) {
     // Task worktrees change how work runs; a commit or push on a protected branch (branch-policy.mjs).
     case 'isolation': return ['policy-change'];
     case 'protected-branch': return a.items?.action === 'push' ? ['release'] : ['commit'];
+    // Work continues on another branch, where the next commits are made (T9).
+    case 'branch-adoption': return ['commit'];
+    // Pushes and pull requests to a target without an approval each (delivery-config.mjs).
+    case 'delivery-config': return ['release'];
     // A destructive migration, a change to migration history or a run outside development (migrations.mjs).
     case 'migration': return ['migration'];
     // A breaking change of an API contract is an architecture decision (api-changes.mjs).
@@ -69,6 +73,9 @@ export function decisionsOf(a, d = null, { paths = [] } = {}) {
       const files = [...(d?.snapshots?.[a.binding]?.files ?? []), ...(d?.items?.[a.item]?.files ?? []), ...(d?.items?.[a.item]?.planned ?? [])].slice(0, 500);
       return files.some((f) => isMigration(f, paths)) ? ['commit', 'migration'] : ['commit'];
     }
+    // Removing a gate weakens a rule of the plan; removing a security, acceptance, release or production gate is also that decision.
+    case 'release-restriction': return ['policy-change'];
+    case 'gate-removal': { const kind = d?.items?.[a.item]?.gates?.find((g) => g.id === a.gate)?.kind ?? /^Type: (\S+)$/m.exec((a.details ?? []).join('\n'))?.[1]; return GATE_DECISIONS[kind] ? ['policy-change', GATE_DECISIONS[kind]] : ['policy-change']; }
     case 'gate': { const kind = d?.items?.[a.item]?.gates?.find((g) => g.id === a.gate)?.kind ?? /^Type: (\S+)$/m.exec((a.details ?? []).join('\n'))?.[1]; return GATE_DECISIONS[kind] ? [GATE_DECISIONS[kind]] : []; }
     default: return [];
   }

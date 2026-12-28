@@ -6,8 +6,8 @@
   "properties": {
     "schema": {
       "type": "integer",
-      "const": 2,
-      "default": 2,
+      "const": 3,
+      "default": 3,
       "description": "Version of the configuration format. Older versions are migrated when read; \"devpilot config migrate --write\" saves the result"
     },
     "project": {
@@ -238,11 +238,26 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "minReviews": {
+          "type": "integer",
+          "default": 1,
+          "minimum": 1,
+          "maximum": 10,
+          "description": "Independent reviews every task needs at least. More happen only for findings, corrections or relevant changes"
+        },
+        "maxRounds": {
+          "type": "integer",
+          "default": 8,
+          "minimum": 1,
+          "maximum": 30,
+          "description": "Review rounds after which a task that still has findings is escalated: a limit, not a target"
+        },
         "cycles": {
           "type": "integer",
           "default": 5,
           "minimum": 1,
-          "maximum": 10
+          "maximum": 10,
+          "description": "Read as minReviews when minReviews is not set (files written before minReviews)"
         },
         "earlyExit": {
           "type": "boolean",
@@ -271,7 +286,7 @@
           "default": 3,
           "minimum": 0,
           "maximum": 20,
-          "description": "Cycles allowed beyond the standard number before the task is escalated"
+          "description": "Read as maxRounds minus minReviews when maxRounds is not set (files written before maxRounds)"
         },
         "attemptsPerFinding": {
           "type": "integer",
@@ -1269,7 +1284,7 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 10,
-              "description": "review.cycles must be at least this"
+              "description": "review.minReviews must be at least this"
             },
             "blocking": {
               "type": "array",

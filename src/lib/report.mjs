@@ -3,9 +3,9 @@
 import { approvalCheck } from './approvals.mjs';
 import { ancestors, leaves } from './plan.mjs';
 import { heldBy, phases, rows } from './lifecycle.mjs';
-import { UNCHECKED, findingsOf, isBlocking } from './review.mjs';
+import { UNCHECKED, findingsOf, isBlocking, reviewsNeeded } from './review.mjs';
 import { ACTIVE, capacity } from './workers.mjs';
-import { blockerView, decisionViews, openBlockers } from './blockers.mjs';
+import { blockerView, decisionViews, gateView, openBlockers } from './blockers.mjs';
 import { coverage } from './registry.mjs';
 import { evidenceLinks } from './testing.mjs';
 import { isCapability, projectWork } from './spaces.mjs';
@@ -236,17 +236,17 @@ export function overview(ctx, d = ctx.state) {
   });
   const tasks = p.rows.map(({ item, e }) => {
     const f = findingsOf(d, item);
-    return { id: item.id, title: item.title, status: e.label, key: e.key, group: e.group, detail: e.detail ?? '', workstream: item.workstream, cycle: item.cycle, cycles: ctx.config.review.cycles, worker: workers.find((w) => w.item === item.id)?.id ?? null, commit: item.commit?.slice(0, 10) ?? null, updated: item.history.at(-1)?.at ?? item.createdAt,
-      findings: { open: f.filter((x) => ['OPEN', 'REOPENED'].includes(x.status) && isBlocking(ctx, x)).length, fixed: f.filter((x) => UNCHECKED.has(x.status)).length, verified: f.filter((x) => x.status === 'VERIFIED').length }, testing: item.testing ? { run: item.testing.executed, reused: item.testing.reused, avoided: item.testing.avoided } : null };
+    return { id: item.id, title: item.title, status: e.label, key: e.key, group: e.group, detail: e.detail ?? '', workstream: item.workstream, cycle: item.cycle, cycles: reviewsNeeded(ctx, d, item), rounds: ctx.config.review.maxRounds, worker: workers.find((w) => w.item === item.id)?.id ?? null, commit: item.commit?.slice(0, 10) ?? null, updated: item.history.at(-1)?.at ?? item.createdAt,
+      findings: { open: f.filter((x) => ['OPEN', 'REOPENED'].includes(x.status) && isBlocking(ctx, x)).length, fixed: f.filter((x) => UNCHECKED.has(x.status)).length, verified: f.filter((x) => x.status === 'VERIFIED').length }, testing: item.testing ? { run: item.testing.executed, reused: item.testing.reused, avoided: item.testing.avoided } : null, gates: (item.gates ?? []).map((g) => gateView(d, g)) };
   });
   const prs = Object.values(d.prs).map((x) => ({ key: x.key, route: x.route, id: x.id, url: x.url, title: x.title, source: x.branch, target: x.target, state: x.state, review: x.review, checks: x.checks, items: x.items, at: x.createdAt }));
   // A design request names the versions it asks about, so a view offers its answer only next to exactly those versions.
-  const pending = Object.values(d.approvals).filter((a) => a.status === 'pending').map(({ id, title, details, kind, items }) => ({ id, title, details, kind, ...(kind === 'design' ? { items: { gate: items?.gate ?? null, artifacts: { ...(items?.artifacts ?? {}) } } } : {}) }));
+  const pending = Object.values(d.approvals).filter((a) => a.status === 'pending').map(({ id, title, details, kind, items, replaces, contradicts, subject }) => ({ id, title, details, kind, ...(replaces ? { replaces } : {}), ...(contradicts ? { contradicts } : {}), ...(subject ? { subject } : {}), ...(kind === 'design' ? { items: { gate: items?.gate ?? null, artifacts: { ...(items?.artifacts ?? {}) } } } : {}) }));
   const caps = Object.values(d.capabilities ?? {}); const tests = evidenceState(d); const cp = d.meta.checkpoint;
   return {
     project: ctx.config.project.name, objective: d.meta.objective || clip(String(d.meta.idea ?? '').split('\n')[0], 300) || null,
     checkpoint: cp ? { at: cp.at, what: cp.what ?? 'saved', head: cp.head ?? null } : null, waits: openWakeups(d).map(({ id, what, since, endsWhen }) => ({ id, what, since, endsWhen })),
-    tests, release: releaseReadiness(ctx, d, p, tests), mode: ctx.config.mode, workflow: ctx.config.workflow, modelPolicy: ctx.config.models.policy, run: d.meta.run?.state ?? 'running', reason: d.meta.run?.reason ?? '', activation: d.meta.activation ? { status: d.meta.activation.status, phase: d.meta.activation.phase ?? null, mode: d.meta.activation.mode, notes: d.meta.activation.notes ?? [], restrictions: d.meta.activation.restrictions ?? [] } : { status: 'INACTIVE', mode: null, notes: [], restrictions: [] },
+    tests, release: releaseReadiness(ctx, d, p, tests), mode: ctx.config.mode, workflow: ctx.config.workflow, modelPolicy: ctx.config.models.policy, run: d.meta.run?.state ?? 'running', reason: d.meta.run?.reason ?? '', team: d.meta.team?.notShared ? { notShared: d.meta.team.notShared } : null, activation: d.meta.activation ? { status: d.meta.activation.status, phase: d.meta.activation.phase ?? null, mode: d.meta.activation.mode, notes: d.meta.activation.notes ?? [], restrictions: d.meta.activation.restrictions ?? [] } : { status: 'INACTIVE', mode: null, notes: [], restrictions: [] },
     coordinator: !c ? 'none' : c.released ? 'ended' : Date.parse(c.expires) > now ? 'active' : 'expired', coordinatorSeen: c?.renewedAt ?? null, runner: runnerAlive(ctx, d),
     progress: { ...p, rows: undefined }, capacity: cap, workers, tasks,
     stages: Object.values(d.stages).sort((a, b) => a.order - b.order).map((s) => ({ id: s.id, title: s.title, status: s.status, attempts: s.attempts, ...(s.reviews ? { review: reviewStatus(ctx, d, s) } : {}) })),
@@ -295,12 +295,15 @@ export function statusText(ctx, { p = null, plain = false } = {}) {
   const open = o.delivery.prs.filter((x) => x.state === 'open'); if (open.length) out.push(`Pull requests${ctx.config.delivery.provider === 'simulated' ? ' (simulated on this computer, not a real service)' : ''}:\n${open.map((x) => `  ${x.url || x.id}: ${x.source} → ${x.target}, review ${x.review}, checks ${x.checks}`).join('\n')}`);
   if (o.blockers.length) out.push(`Blockers:\n${o.blockers.map((b) => `  ${b.id}${b.item ? ` (${b.item})` : ''}${b.stale ? ' STALE' : ''}: ${b.title}${b.recommended ? `\n     Recommended: ${b.recommended}` : ''}\n     Who has to act: ${b.owner}${b.risks.length ? `. Risks: ${b.risks.join('; ')}` : ''}`).join('\n')}`);
   out.push(stageFindingsText(o.stageFindings));
-  if (o.approvals.length) out.push(`Waiting for you:\n${o.approvals.map((a) => `  ${a.title}. Answer: approve ${a.id}`).join('\n')}`);
+  if (o.approvals.length) out.push(`Waiting for you:\n${o.approvals.map((a) => `  ${a.title}. Answer: approve ${a.id}${a.replaces ? ` (replaces ${a.replaces})` : ''}${a.contradicts ? `\n     Note: it names "${a.contradicts.option}", but ${a.contradicts.decision} was answered: ${a.contradicts.answer}` : ''}`).join('\n')}`);
   if (o.waits.length) out.push(`Waiting for:\n${o.waits.map((w) => `  ${w.what}, since ${when(w.since)}. Ends when ${w.endsWhen}`).join('\n')}`);
   out.push(`Last checkpoint: ${o.checkpoint ? `${when(o.checkpoint.at)}, ${o.checkpoint.what}` : 'none yet'}`);
   const PHASES = { RELOADING_RUNTIME: 'Activation: a plugin was turned off and stops after /reload-plugins or a new session', DISABLE_FAILED: 'Activation: a plugin could not be turned off, see the note', ADMINISTRATIVE_BLOCKER: 'Activation: a plugin is kept on by your organization. Ask your administrator if it should be off here' };
   if (!plain && o.activation?.phase && PHASES[o.activation.phase]) out.push(PHASES[o.activation.phase]);
-  if (!plain && o.activation.mode && !['STANDALONE', 'EXCLUSIVE'].includes(o.activation.mode)) out.push([...o.activation.restrictions.map((r) => `Not available: ${r.operation} (${r.evidence})`), ...o.activation.notes.map((n) => n.text)].join('\n'));
+  // A restriction the user set is shown with its reason, also while DevPilot is off (it still holds then).
+  const limits = o.activation.restrictions.map((r) => `Not available: ${r.operation} (${r.id ? `${r.id}, ` : ''}${r.owner === 'user' ? `set by the user: ${r.reason}` : r.evidence})`);
+  if (!plain && ((o.activation.mode && !['STANDALONE', 'EXCLUSIVE'].includes(o.activation.mode)) || limits.length)) out.push([...limits, ...o.activation.notes.map((n) => n.text)].join('\n'));
+  if (!plain && o.team?.notShared) out.push(o.team.notShared);
   return out.filter(Boolean).join('\n');
 }
 

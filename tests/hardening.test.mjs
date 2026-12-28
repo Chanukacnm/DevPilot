@@ -103,7 +103,7 @@ test('personal access tokens are found and hidden in the forms that tools use', 
 test('state without the ID of this copy is never taken over, whatever it says about its age', (t) => {
   const cli = (root, ...args) => spawnSync(process.execPath, [path.join(ROOT, 'bin/devpilot.mjs'), ...args], { cwd: root, encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '' } });
   for (const createdAt of ['2020-01-01T00:00:00.000Z', '2999-01-01T00:00:00.000Z']) {
-    const { root, ctx } = makeProject(t); ctx.store.transact((d) => { delete d.meta.copy; d.meta.createdAt = createdAt; }); fs.rmSync(path.join(root, '.git', 'devpilot-id'), { force: true });
+    const { root, ctx } = makeProject(t); ctx.store.transact((d) => { delete d.meta.copy; delete d.meta.place; d.meta.createdAt = createdAt; }); /* a state that knows its folder is this folder's (SS-12) */ fs.rmSync(path.join(root, '.git', 'devpilot-id'), { force: true });
     assert.equal(foreignState(createContext(root)), true);
     for (const cmd of [['next'], ['resume'], ['deactivate']]) { const r = cli(root, ...cmd); assert.notEqual(r.status, 0, cmd[0]); assert.match(r.stderr + r.stdout, /did not come from this copy/, cmd[0]); }
     assert.equal(fs.existsSync(path.join(root, '.git', 'devpilot-id')), false, 'nothing was taken over');
@@ -190,10 +190,10 @@ test('hooks: an agent of the plugin whose step cannot be checked changes nothing
   const raw = (root) => spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), 'pre-tool'], { input: JSON.stringify({ cwd: root, session_id: 'session-1', agent_id: 'x', agent_type: 'devpilot:builder', tool_name: 'Write', tool_input: { file_path: path.join(root, 'a.txt') } }), encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } });
   const { root, ctx } = makeProject(t); start(ctx, [task('T1')]);
   withLock(path.join(ctx.store.stateDir, 'state.lock'), () => { assert.match(raw(root).stdout, /could not check this step.*Try again/); });
-  fs.appendFileSync(ctx.store.journalFile, '{not json}\n'); assert.match(raw(root).stdout, /could not check this step.*devpilot doctor/);
-  // Turned off, the plugin does not hold its agents back.
+  fs.appendFileSync(ctx.store.journalFile, '{not json}\n'); assert.match(raw(root).stdout, /cannot use its saved state.*this agent changes nothing.*devpilot doctor/);
+  // Turned off, with nothing waiting and no restriction of the user, the plugin does not hold its agents back (PV-13).
   const off = makeProject(t); start(off.ctx, [task('T1')]); off.ctx.store.transact((d) => { d.meta.activation = { ...d.meta.activation, status: 'INACTIVE' }; });
-  fs.appendFileSync(off.ctx.store.journalFile, '{not json}\n'); const r = raw(off.root); assert.equal(r.stdout, ''); assert.equal(r.status, 1);
+  fs.appendFileSync(off.ctx.store.journalFile, '{not json}\n'); const r = raw(off.root); assert.equal(r.stdout, ''); assert.equal(r.status, 1, 'the problem is still shown, without blocking');
 });
 
 test('an unreadable journal entry names its way out, and the last snapshot brings the project back', async (t) => {

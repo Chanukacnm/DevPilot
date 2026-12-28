@@ -4,7 +4,7 @@
 // memory; "devpilot config migrate --write" saves the result and records it in the journal.
 import { clone, fail } from './util.mjs';
 
-export const CONFIG_VERSION = 2;
+export const CONFIG_VERSION = 3;
 
 const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 /** Migrators by the version they start from. Each returns the changes it made, in plain words. */
@@ -13,6 +13,14 @@ export const MIGRATORS = Object.freeze({
   // agent tools, fixture names). Every version 1 file is a valid version 2 file, so only the number changes. The new
   // number makes an older DevPilot refuse a file with settings it does not know, instead of reading part of it.
   1: () => [],
+  // Version 3 adds review.minReviews and review.maxRounds, with one review as the new default. A project set up before
+  // keeps the reviews it had: its count of review cycles becomes its minimum, and the rounds before an escalation stay.
+  2: (raw) => {
+    const r = raw.review && typeof raw.review === 'object' ? raw.review : {}; if (r.minReviews !== undefined) return [];
+    const min = Number.isInteger(r.cycles) ? r.cycles : 5; const extra = Number.isInteger(r.extraCycles) ? r.extraCycles : 3;
+    raw.review = { ...r, minReviews: min, ...(r.maxRounds === undefined ? { maxRounds: Math.min(30, min + extra) } : {}) };
+    return [`review.minReviews: ${min}, the review cycles this project used (new projects start with 1; lowering it needs your typed approval of the changed scope)`, ...(r.maxRounds === undefined ? [`review.maxRounds: ${Math.min(30, min + extra)}, the rounds before an escalation as before`] : [])];
+  },
 });
 
 /** The format version of a raw configuration. A file without one is version 1, the first. */

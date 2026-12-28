@@ -51,7 +51,7 @@ const CLASSES = ['public', 'internal', 'confidential', 'restricted'];
 
 /** Every policy field: how it merges and what it asks of the project configuration `c`. */
 const FIELDS = [
-  { key: 'review.minCycles', rule: 'atLeast', check: (c, v) => c.review.cycles < v && { actual: c.review.cycles, fix: set('review.cycles', v) } },
+  { key: 'review.minCycles', rule: 'atLeast', check: (c, v) => c.review.minReviews < v && { actual: c.review.minReviews, fix: set('review.minReviews', v) } },
   { key: 'review.blocking', rule: 'union', check: (c, v) => v.some((s) => !c.review.blocking.includes(s)) && { actual: c.review.blocking, fix: set('review.blocking', uniq([...c.review.blocking, ...v])) } },
   { key: 'review.requireRuntimeEvidence', rule: 'onWins', check: (c, v) => v && !c.review.requireRuntimeEvidence && { actual: false, fix: set('review.requireRuntimeEvidence', true) } },
   { key: 'review.allowEarlyExit', rule: 'offWins', check: (c, v) => !v && c.review.earlyExit && { actual: 'review.earlyExit is on', fix: set('review.earlyExit', false) } },

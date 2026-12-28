@@ -62,9 +62,33 @@ const sessionArgs = (args) => {
   const sub = list[k]?.toLowerCase(); if (list.length === 0 || !NOT_SESSION.has(sub)) return true;
   return (sub === 'plugin' || sub === 'plugins') && list[k + 1]?.toLowerCase() === 'eval'; // plugin eval runs sessions
 };
+// Programs that only list, read, copy, move or delete the files named in their arguments, and never run them.
+const FILES = new Set(['ls', 'dir', 'du', 'tree', 'stat', 'wc', 'cat', 'type', 'head', 'tail', 'cp', 'mv', 'rm', 'rmdir', 'mkdir', 'touch', 'chmod', 'chown', 'ln', 'copy', 'move', 'del', 'erase',
+  'get-childitem', 'gci', 'get-item', 'gi', 'get-content', 'gc', 'test-path', 'resolve-path', 'remove-item', 'ri', 'copy-item', 'cpi', 'move-item', 'mi', 'new-item', 'ni', 'rename-item', 'rni']);
+/**
+ * A part such as ls /tmp/claude -r or Copy-Item C:\x\claude D:\bak -r: a program from FILES by its bare name, followed only
+ * by plain words, none of them quoted with a space inside, and no substitution, grouping, redirection or comment.
+ */
+const filesOnly = (part, list = FILES) => {
+  const s = part.trim(); if (!s || /[$`(){}<>#]/.test(s) || /["']/.test(s.replace(/"[^"\s]*"|'[^'\s]*'/g, 'x'))) return false;
+  return list.has(s.split(/[ \t]+/)[0].toLowerCase());
+};
+// Of FILES, the programs that only read or list. A program that writes (cp, mv, ln, New-Item and the like) could put a
+// program called ls earlier on the PATH, so a command of several parts keeps the exemption only with these.
+const READS = new Set(['ls', 'dir', 'du', 'tree', 'stat', 'wc', 'cat', 'type', 'head', 'tail', 'get-childitem', 'gci', 'get-item', 'gi', 'get-content', 'gc', 'test-path', 'resolve-path']);
+/**
+ * A command whose every part is filesOnly names files and folders: Claude Code's name there is a path, and the flag after it
+ * belongs to that program. No part can then redefine a program name (alias, Set-Alias, hash, function, PATH=, a copied or
+ * linked program, a script by path), and a command with any other control character (a carriage return ends a line in
+ * PowerShell) or a character outside ASCII is read as before. A mention in quotes ("claude -p") is still one, and the
+ * second check still follows every command. With several parts, each must only read or list. Aliases from the user's
+ * profile, or a program put earlier on the PATH by an earlier, separate command, are not seen.
+ */
+const onlyFiles = (text) => { if (/[^\t\n\x20-\x7e]/.test(text)) return false; const parts = text.split(/[;&|\n]+/).filter((p) => p.trim()); return parts.length === 1 ? filesOnly(parts[0]) : parts.every((p) => filesOnly(p, READS)); };
 /** The first session flag after Claude Code's name, in one part of a command (between ; & | and new lines). */
 function textSession(text) {
   if (PIPED.test(text)) return true;
+  if (onlyFiles(text)) return false;
   for (const part of text.split(/[;&|\n]+/)) {
     let rest = part;
     for (;;) { // after -- the words belong to another program, which may be Claude Code again
@@ -284,16 +308,43 @@ export function startsSession(command, budget = { n: 0, t0: performance.now() },
 }
 
 /**
+ * find that deletes or writes (-delete, -fprint, -fls, or -exec and the like running anything but a program that only reads) from a folder that holds, or lies inside, the Git folder or .devpilot (SS-5). Its
+ * patterns (-name, -path and their case-free forms) are wildcards: a pattern that could match the copy ID or a file of the
+ * saved state counts, and so does no pattern at all; -regex counts always. Case is ignored, as on Windows.
+ */
+const FIND_WRITES = /^-(?:delete|fprint\w*|fls)$/i;
+const FIND_RUNS = /^-(?:exec|execdir|ok|okdir)$/i;
+const findWrites = (rest) => rest.some((x, i) => FIND_WRITES.test(x) || (FIND_RUNS.test(x) && !LOOKS.has(String(rest[i + 1] ?? '').replace(/^.*[\\/]/, '').replace(/\.exe$/i, '').toLowerCase())));
+const KEPT = ['.git/devpilot-id', '.devpilot/state/journal.jsonl', '.devpilot/state/snapshot.json', '.devpilot/state/state.lock', '.devpilot/config.json', '.devpilot/inbox'];
+/** A find pattern as a regular expression; [!x] is a negated class. One that cannot be read matches everything. */
+const globRe = (g) => { try { return new RegExp(`^${g.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\[!/g, '[^').replace(/\*/g, '.*').replace(/\?/g, '.')}$`, 'i'); } catch { return /^/; } };
+function findReaches(command, cwd, root) {
+  const segs = [[]]; for (const w of words(command)) { if (w.sep) segs.push([]); else segs.at(-1).push(w.text); }
+  const home = low(path.resolve(root));
+  for (const ws of segs) {
+    const at = ws.findIndex((x) => /^find(?:\.exe)?$/i.test(x.replace(/^.*[\\/]/, ''))); if (at < 0 || !findWrites(ws.slice(at + 1))) continue;
+    const rest = ws.slice(at + 1); const first = rest.findIndex((x) => /^[-(!]/.test(x)); const starts = (first < 0 ? rest : rest.slice(0, first)); if (!starts.length) starts.push('.');
+    const near = starts.filter((p) => { const to = low(path.resolve(cwd ?? root, native(p))); const up = path.relative(to, home); const down = path.relative(home, to); return !up.startsWith('..') && !path.isAbsolute(up) || (!down.startsWith('..') && !path.isAbsolute(down) && /^(?:\.git|\.devpilot)(?:[\\/]|$)/i.test(down)); });
+    if (!near.length) continue;
+    const sides = [[]]; for (let i = 0; i < rest.length; i++) { const o = rest[i].toLowerCase(); if (/^-i?regex$/.test(o)) return true; if (o === '-o' || o === '-or') { sides.push([]); continue; } if (/^-(?:i?name|i?path|i?wholename)$/.test(o) && rest[i + 1] !== undefined) { const not = /^(?:!|-not)$/i.test(rest[i - 1] ?? ''); if (!not) sides.at(-1).push([o.replace(/^-i?/, ''), rest[i + 1]]); i++; } }
+    if (sides.some((s) => !s.length)) return true;
+    for (const [kind, g] of sides.flat()) { const re = globRe(g); for (const k of KEPT) { const name = k.split('/').at(-1); if (kind === 'name' ? re.test(name) || k.split('/').some((x) => re.test(x)) : near.some((p) => re.test(`${p.replace(/[\\/]+$/, '')}/${k}`))) return true; } }
+  }
+  return false;
+}
+/**
  * Paths in a command that lead into the saved state, worked out from the folder the command runs in, after each "cd"
  * and "-C". Patterns are not expanded: a command that may change something and names .devpilot itself, its working copy
  * folder or a pattern there, counts as reaching the state. So do the copy ID files in the Git folder.
  */
 /** Changes of folder followed in one command; see reachesState. */
 export const MAX_MOVES = 64;
+const REMOVES = new Set(['rm', 'del', 'erase', 'rmdir', 'rd', 'unlink', 'shred', 'mv', 'move', 'ren', 'rename', 'remove-item', 'ri', 'move-item', 'mi', 'rename-item', 'rni']);
 export function reachesState(command, cwd, root, depth = 0, agent = false) {
   // In bash a backslash escapes the next letter (st\ate is state); on Windows it separates folders. Both readings count.
   if (depth === 0 && /\\/.test(String(command)) && reachesState(String(command).replace(/\\(.)/g, '$1'), cwd, root, 1, agent)) return true;
   if (depth === 0 && /\$/.test(String(command))) { const x = expand(command); if (x !== String(command) && reachesState(x, cwd, root, 1, agent)) return true; }
+  if (depth === 0 && findReaches(command, cwd, root)) return true;
   // "git clean -x" deletes ignored files, and the saved state is one of them.
   for (const m of String(command).matchAll(/\bgit(?:\.exe)?["']?\b[^;&|\n]*?\bclean\b([^;&|\n]*)/gi)) if (/(?:^|\s)-[a-wyz]*x/i.test(m[1])) return true;
   const home = low(path.resolve(root, '.devpilot')); const git = low(path.resolve(root, '.git'));
@@ -327,6 +378,8 @@ export function reachesState(command, cwd, root, depth = 0, agent = false) {
     const [first = '', second = ''] = rel.split(/[\\/]/);
     if (/^(?:state|inbox)$/i.test(first)) return true;
     if (reads || target) continue;
+    // Without its settings file the project is no longer found, so the file is not removed or moved by a command (SS-4).
+    if (/^config\.json$/i.test(first) && (firsts.some((f) => REMOVES.has(f)) || /\bgit(?:\.exe)?\b[^;&|\n]*\s(?:rm|mv)\b/i.test(String(command)))) return true;
     // Recorded design versions are written only by the engine, for everyone: an approval names their exact content.
     if (/^artifacts$/i.test(first)) return true;
     // An agent writes in .devpilot only in working copies and planning documents, never in the settings.
