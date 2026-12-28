@@ -79,7 +79,7 @@ test('case 4: a commit whose message a hook extended, made just before an interr
 });
 
 test('case 6 and killafter: a commit a hook changed just before an interruption is recorded, labelled and held, with one blocker and no question', async (t) => {
-  const { root, ctx, people } = setup(t); hook(root, 'post-commit', `sed -i 's/"version":"1.0.0"/"version":"1.0.1"/' package.json; git add package.json; ${AMEND}; git tag v1.0.1`);
+  const { root, ctx, people } = setup(t); hook(root, 'post-commit', `sed 's/"version":"1.0.0"/"version":"1.0.1"/' package.json > package.json.new && mv package.json.new package.json; git add package.json; ${AMEND}; git tag v1.0.1`);
   start(ctx, [task('T1')]); await go(ctx); const sha = git(root, 'rev-parse', 'HEAD');
   interrupt(ctx, 'T1'); await go(ctx); await go(ctx);
   assert.equal(ctx.state.commits[sha]?.status, 'held'); assert.equal(ctx.state.commits[sha].label, 'hook-changed'); assert.equal(ctx.state.items.T1.inCommit?.sha, sha);
