@@ -133,7 +133,9 @@ function ownershipWaits(ctx, d, emit) {
     const ask = checking.filter((id) => d.items[id].checkWait.together?.key !== key);
     for (const id of ask) { const i = d.items[id]; i.checkWait.together = { with: c.filter((x) => x !== id), key, pending: true }; emit('task.waits', { item: id, key: `together:${id}:${key}`, summary: `${c.join(', ')} wait for each other. ${id}'s checks run once more with the files of ${c.filter((x) => x !== id).join(', ')}` }); }
     if (ask.length || checking.some((id) => d.items[id].checkWait.together?.pending)) continue;
-    // Still waiting after that, or waiting only for each other's commits: the tasks need each other, and the user is told.
+    // Waiting only for each other's commits is no stop: such tasks are committed one right after the other (FO-12).
+    if (!checking.length) continue;
+    // Still waiting after that: the tasks need each other, and the user is told.
     const how = c.map((id) => { const i = d.items[id]; const check = checkWaitOf(d, i).filter((x) => c.includes(x)); const after = isVerified(i) ? (i.after ?? []).filter((x) => c.includes(x)) : []; return [check.length ? `${id}'s checks need the uncommitted files of ${check.join(', ')}` : '', after.length ? `${id} is committed only after ${after.join(', ')}` : ''].filter(Boolean).join(', and '); }).filter(Boolean);
     for (const id of c) {
       const others = c.filter((x) => x !== id); if (openBlockers(d).some((b) => b.item === id && b.source === 'mutual-wait' && (b.tasks ?? []).join() === others.join())) continue;

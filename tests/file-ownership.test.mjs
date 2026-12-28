@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { defaults, drive, finish, git, launch, makeProject, read, start, task, write } from './helpers.mjs';
+import { approveAll, defaults, drive, finish, git, launch, makeProject, read, start, task, write } from './helpers.mjs';
 import * as workers from '../src/lib/workers.mjs';
 import { advance } from '../src/lib/engine.mjs';
 import { effective } from '../src/lib/lifecycle.mjs';
@@ -439,6 +439,22 @@ test('FO-10: three tasks whose waits form a cycle each get one blocker naming th
     const mine = mutualBlockers(ctx, id); assert.equal(mine.length, 1, id); assert.deepEqual(mine[0].tasks, ['T1', 'T2', 'T3'].filter((x) => x !== id), id);
     assert.equal(ctx.state.items[id].delivery, 'none', id); assert.deepEqual(testFindings(ctx, id), [], id);
   }
+});
+
+test("FO-12: tasks whose new files use each other, and whose checks pass alone, get no blocker, also while their commits wait for approval", async (t) => {
+  // On a branch of its own: committing on the protected main would wait for a typed approval, which tests cannot give.
+  const { root, ctx } = makeProject(t, { settings: { commits: { auto: false } } }); git(root, 'checkout', '-q', '-b', 'feature'); start(ctx, [task('T1'), task('T2')]);
+  const asked = (c) => Object.values(c.state.approvals).filter((a) => a.status === 'pending' && a.kind === 'commit-task').length === 2;
+  await drive(ctx, { builder(a) {
+    const n = a.item.id.toLowerCase(); const o = n === 't1' ? 't2' : 't1';
+    write(a.dir, `src/${n}.mjs`, `import * as other from './${o}.mjs';\nexport const ${n} = () => '${n}' + typeof other;\n`);
+    write(a.dir, `tests/${n}.test.mjs`, testOf(`assert.match(fs.readFileSync('src/${n}.mjs', 'utf8'), /${n}/);`, "import fs from 'node:fs';"));
+    return { status: 'completed', summary: `${a.item.id} done` };
+  } }, { rounds: 20, until: asked });
+  assert.ok(asked(ctx), 'both commits wait for approval'); assert.deepEqual(['T1', 'T2'].map((id) => mutualBlockers(ctx, id).length), [0, 0]);
+  approveAll(ctx); await drive(ctx, {}, { rounds: 10 });
+  for (const id of ['T1', 'T2']) assert.equal(ctx.state.items[id].delivery, 'committed', id);
+  assert.ok(!Object.values(ctx.state.blockers).some((b) => b.source === 'mutual-wait'), 'no wait blocker at any time');
 });
 
 // ---- FO-11: a failure together with another task's files is shared by the tasks whose own checks fail ----
