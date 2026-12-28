@@ -17,7 +17,7 @@ import { draftsDir, leftBehind, openWorkspace, takeSnapshot, taskDir } from './w
 import { gitLock } from './commit.mjs';
 import { writePacket } from './packets.mjs';
 import { prepareSources, useSources } from './context-packages.mjs';
-import { PERMANENT, addBlocker, classifyFailure, openBlockers, resolveBlocker } from './blockers.mjs';
+import { GUIDANCE_KEPT, PERMANENT, addBlocker, classifyFailure, openBlockers, resolveBlocker } from './blockers.mjs';
 import { modelRequest, valueAt } from './config.mjs';
 import { loadPolicies } from './policy.mjs';
 import { isCapability, scoped } from './spaces.mjs';
@@ -205,6 +205,8 @@ export function reserve(ctx, d, emit, { role, item = null, stage = null, agent, 
   const kind = stage ? 'stage' : role;
   const allowed = ['builder', 'reviewer', 'fixer', 'analyst', 'stage'].includes(kind) ? valueAt(loadPolicies({ config: ctx.config }).effective, `agents.tools.${kind}`) : undefined;
   if (allowed) Object.assign(w, { tools: w.tools?.length ? w.tools.filter((t) => allowed.includes(t)) : [...allowed], policyTools: [...allowed] });
+  // What the packet is written from, so that a packet not started yet can be written again when the task's guidance changes (T10).
+  if (item) Object.assign(w, { guidanceRev: item.guidanceRev ?? 0, packetFrom: { scope, fit: { agent: fit.agent ? { id: fit.agent.id, name: fit.agent.name, file: fit.agent.file } : null, skills: fit.skills.map(({ id, name, file }) => ({ id, name, file })) } } });
   Object.assign(w, writePacket(scoped({ ...ctx, state: d }, item), d, w, { item, scope, fit }));
   emit('worker.reserved', { item: item?.id, summary: `${w.id}: ${agent} for ${item?.id ?? stage}${cycle ? `, review ${cycle}` : ''}` });
   return w;
@@ -325,11 +327,39 @@ export function launchDecision(ctx, { prompt, agentType, toolUseId, parentAgentI
     if (w.fence !== (d.meta.coordinator?.fence ?? 0)) return { allow: false, reason: `${id} was issued by an earlier coordinator. Run "devpilot next".` };
     const same = (t) => String(t ?? '').replace(/<\/?prompt>/g, '').replace(/\s+/g, ' ').trim();
     if (same(prompt) !== same(w.prompt)) return { allow: false, reason: `The prompt for ${id} was changed. Start the agent with exactly this text:\n${w.prompt}` };
+    // Guidance given after the packet was written: an agent that has not started reads it at once, under the same ticket and
+    // prompt, which names only the packet file (T10). A running agent's packet is never written again.
+    const it = w.item ? d.items[w.item] : null;
+    if (it && w.packetFrom && (it.guidanceRev ?? 0) !== (w.guidanceRev ?? 0)) refreshPacket(ctx, d, emit, w, it);
     w.toolUseId = toolUseId ?? 'unknown'; w.lastSeen = nowIso(ctx.now());
     // What the coordinator passed to the Agent tool. A request as well: it does not show which model ran.
     if (typeof model === 'string' && MODEL_NAME.test(model)) w.model = { ...modelRecord(w.model), passed: model };
     return { allow: true, ticket: id };
   });
+}
+
+/** Write a reserved worker's packet again from what it was written from, with the task's current guidance (T10). */
+export function refreshPacket(ctx, d, emit, w, item) {
+  const before = w.guidanceRev ?? 0; w.guidanceRev = item.guidanceRev ?? 0;
+  const r = writePacket(scoped({ ...ctx, state: d }, item), d, w, { item, scope: w.packetFrom.scope, fit: w.packetFrom.fit });
+  w.packet = r.packet; w.packetBytes = r.packetBytes; w.refreshed = (w.refreshed ?? 0) + 1;
+  emit('worker.packet-refreshed', { item: item.id, key: `packet-refreshed:${w.id}:${w.guidanceRev}`, summary: `${w.id}: its assignment was written again before the agent started, with the guidance given since (revision ${before} to ${w.guidanceRev}). Same ticket and prompt` });
+}
+/** What happens to guidance just given to these tasks, for the "devpilot guide" output (T10). */
+export function guidanceOutcome(d, items) {
+  const out = [];
+  for (const item of items) {
+    const ws = Object.values(d.workers).filter((w) => w.item === item.id && ACTIVE.has(w.status));
+    const waiting = ws.filter((w) => w.status === 'reserved' && !w.toolUseId); const working = ws.filter((w) => !waiting.includes(w));
+    if (waiting.length) out.push(`${item.id}: ${waiting.map((w) => w.id).join(', ')} has not started; its assignment is written again with this guidance when it starts`);
+    const reviewing = working.filter((w) => w.role === 'reviewer'); const building = working.filter((w) => w.role !== 'reviewer');
+    if (building.length) out.push(`${item.id}: ${building.map((w) => w.id).join(', ')} is already working and does not see it; the next agent gets it, and its reviewer is told that it came after the work started`);
+    if (reviewing.length) out.push(`${item.id}: ${reviewing.map((w) => w.id).join(', ')} is already reviewing and does not see it; one more review with this guidance follows before the task is verified`);
+    const done = item.verification === 'verified' || !!item.commit;
+    if (!ws.length) out.push(done ? `${item.id}: it is already verified, so no agent on this task will see this guidance. To change the work, add a task for it: devpilot plan apply` : `${item.id}: the next agent on this task gets it`);
+    if (item.guidanceCut) out.push(`${item.id}: the ${GUIDANCE_KEPT} newest guidance entries go to agents; ${item.guidanceCut} older ones were cut (see the journal)`);
+  }
+  return out.join('\n');
 }
 
 /**

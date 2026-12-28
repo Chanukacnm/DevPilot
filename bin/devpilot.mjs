@@ -10,7 +10,7 @@ import { CHANGED, FOREIGN, claimCoordinator, copyOf, createContext, findRoot, fo
 import { acceptPlan, afterPlanning, initProject, noteChangedRequirements, replan, retryStage, skipStages, workflowStages } from '../src/lib/bootstrap.mjs';
 import { activate, deactivate, inspectPlugins, requestRestrictionRelease, restrict, unrestrict } from '../src/lib/activation.mjs';
 import { advance, reconcile, run, saveCheckpoint, setRun } from '../src/lib/engine.mjs';
-import { addBlocker, addDecision, analyseBlocker, blockedBy, blockerView, decisionViews, openBlockers, requestGate, requestGateRemoval, resolveBlocker } from '../src/lib/blockers.mjs';
+import { addBlocker, addDecision, addGuidance, analyseBlocker, blockedBy, blockerView, decisionViews, openBlockers, requestGate, requestGateRemoval, resolveBlocker } from '../src/lib/blockers.mjs';
 import { briefing, waitingFor } from '../src/lib/continuation.mjs';
 import { finalReport, metrics, overview, progress, statusText } from '../src/lib/report.mjs';
 import { WORKFLOWS, WORKFLOW_NAMES, configFile, normaliseConfig, recommendWorkflow, requestedModel, saveConfig, withWorkflow } from '../src/lib/config.mjs';
@@ -27,7 +27,7 @@ import { handOff, syncTeam } from '../src/lib/team.mjs';
 import { scanRepository } from '../src/lib/identity.mjs';
 import { askToAcceptRisk, findingsOf, reviewsOf } from '../src/lib/review.mjs';
 import { askToAcceptStageFindings, carryStageFindings, resolveStageFinding, stageFinding, stageFindings, stageFindingsText, stageFindingsView } from '../src/lib/stage-findings.mjs';
-import { GIT_BUSY, fileLocks, reassignFiles } from '../src/lib/workers.mjs';
+import { GIT_BUSY, fileLocks, guidanceOutcome, reassignFiles } from '../src/lib/workers.mjs';
 import { writeDocuments } from '../src/lib/documents.mjs';
 import { exportProfile, loadProfile, shippedProfiles } from '../src/lib/profiles.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
@@ -97,8 +97,10 @@ function nextText(ctx, r) {
     out.push(`START THESE ${r.started.length} AGENT(S) NOW, all in one message, in the background. Use exactly this type for each, and as the prompt exactly the text between <prompt> and </prompt>.`);
     for (const w of r.started) out.push(`--- ${w.id}: ${w.item ?? w.stage}${w.cycle ? `, review ${w.cycle} (${w.mode})` : ''}\nsubagent_type: devpilot:${w.agent}${requestedModel(w.model) ? `\nmodel: ${requestedModel(w.model)}${w.model?.tier ? `\nwhy this model: ${w.model.tier} tier, ${w.model.reason}` : ''}` : ''}\n<prompt>\n${w.prompt}\n</prompt>`);
   }
-  if (r.runner) out.push('START THE RUNNER: run "devpilot run" with Bash in the background (run_in_background). It tests, verifies, commits and delivers, and ends when you are needed.');
-  if (r.approvals.length) out.push(`THE USER HAS TO ANSWER. Show this and how to answer, then do not ask again:\n${r.approvals.map((a) => `${a.id}: ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}\n  Answer: approve ${a.id}   or: reject ${a.id}`).join('\n')}`);
+  if (r.runner) out.push('START THE RUNNER: run "devpilot run" with Bash in the background (run_in_background). It tests, verifies, commits and delivers, and ends when you are needed and no agent works. Start it once: it is starting even before "devpilot status" shows it.');
+  const fresh = r.unseen ? r.approvals.filter((a) => r.unseen.includes(a.id)) : r.approvals; const shown = r.approvals.filter((a) => !fresh.includes(a));
+  if (shown.length) out.push(`STILL WAITING FOR THE USER, shown before (do not show or ask again): ${shown.map((a) => `${a.id} (${a.title})`).join('; ')}`);
+  if (fresh.length) out.push(`THE USER HAS TO ANSWER. Show this and how to answer, then do not ask again:\n${fresh.map((a) => `${a.id}: ${a.title}\n${a.details.map((x) => `  - ${x}`).join('\n')}\n  Answer: approve ${a.id}   or: reject ${a.id}`).join('\n')}`);
   if (r.blockers.length) out.push(`BLOCKERS (other work goes on):\n${r.blockers.map((b) => `${b.id}${b.item ? ` ${b.item}` : ''}: ${b.title}${b.recommended ? `\n  Recommended: ${b.recommended}` : ''}`).join('\n')}`);
   const p = progress(ctx);
   if (!r.started.length && !r.runner) out.push(p.finished ? 'ALL APPROVED WORK IS FINISHED. Run "devpilot report" and tell the user the result.' : r.skipped?.some((s) => s.why === GIT_BUSY) ? 'Git work of DevPilot is running (a commit or fetch), so the next agents start after it. You can end the turn: the runner or a finished agent wakes you.' : `Nothing to start now. Waiting for: ${waitingFor(ctx)}. You can end the turn: a finished agent or the runner wakes you.`);
@@ -147,7 +149,7 @@ const commands = {
     let ctx = project(); ensureActive(ctx);
     // Recovery ends with the resume: the workflow from before comes back, and with it the policy that was approved.
     if (ctx.config.workflow === 'recovery') { const back = ctx.config.recoveryFrom; saveConfig(ctx.root, withWorkflow(readJson(configFile(ctx.root)), back).raw); ctx = createContext(ctx.root); ctx.store.transact((d, emit) => emit('config.changed', { summary: `Recovery ended. The workflow is ${back} again` })); }
-    claimCoordinator(ctx, { takeover: !!flags.takeover }); setRun(ctx, 'running'); print(`${briefing(ctx, 'resume')}\n\nRun: devpilot next`); },
+    claimCoordinator(ctx, { takeover: !!flags.takeover }); ctx.store.transact((d) => { delete d.meta.shown; }); setRun(ctx, 'running'); print(`${briefing(ctx, 'resume')}\n\nRun: devpilot next`); },
   activate() { const ctx = project(); const a = activate(ctx, { disable: [...many(flags.disable), ...(words[0] === 'disable' ? words.slice(1) : [])] }); show(a, `Active. Mode: ${a.mode.toLowerCase().replaceAll('_', ' ')}${a.notes.length ? `\n${a.notes.map((n) => `- ${n.text}`).join('\n')}` : ''}`); },
   deactivate() { const ctx = project(); const r = deactivate(ctx, { restore: !flags['keep-settings'] }); print(`DevPilot is off for this project. All data is kept.${r.restored.length ? ` Restored: ${r.restored.join(', ')}. They load again in the next session.` : ''}${r.kept.length ? ` Left as they are, because someone changed them since: ${r.kept.join(', ')}.` : ''}`); },
   plugins() { const ctx = project(); const r = inspectPlugins(ctx); show(r, r.plugins.map((p) => `${p.id}: ${p.enabled ? 'on' : 'off'} (${p.managed ? 'set by your organization' : p.scope}), ${p.relation}: ${p.basis}`).join('\n') || 'No other plugins are configured'); },
@@ -224,7 +226,7 @@ const commands = {
   },
   hold() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); if (flags.release) { if (i.hold?.kind !== 'on_hold') fail('NOT_HELD', i.hold?.kind === 'blocked' ? `${i.id} is blocked by ${i.hold.blocker}. Resolve that instead.` : `${i.id} is not on hold.`); i.hold = blockedBy(d, i); } else i.hold = { kind: 'on_hold', reason: words.slice(1).join(' ') || 'On hold', at: nowIso() }; emit('task.hold', { item: i.id, summary: `${i.id} ${i.hold ? 'is on hold' : 'continues'}` }); }); print('Done'); },
   urgent() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); for (const x of below(d, i)) x.priority = 'urgent'; emit('task.priority', { item: i.id, summary: `${i.id} is urgent and starts next` }); }); print('Done. Run: devpilot next'); },
-  guide() { const ctx = project(); ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); const text = need(words.slice(1).join(' '), 'The guidance'); for (const x of below(d, i)) x.guidance = [...(x.guidance ?? []), { at: nowIso(), text, blocker: 'note' }].slice(-10); emit('task.guidance', { item: i.id, summary: `Guidance added to ${i.id}` }); }); print('The next agent on this task gets it'); },
+  guide() { const ctx = project(); const said = ctx.store.transact((d, emit) => { const i = item(d, need(words[0], 'A task ID')); const text = need(words.slice(1).join(' '), 'The guidance'); const tasks = below(d, i); for (const x of tasks) addGuidance(x, { at: nowIso(), text, blocker: 'note' }, emit); emit('task.guidance', { item: i.id, summary: `Guidance added to ${i.id}` }); return guidanceOutcome(d, tasks); }); print(said || 'The next agent on this task gets it'); },
   delivery() {
     const ctx = project(); const [sub, id] = words; const o = overview(ctx).delivery;
     if (sub === 'retry') { ctx.assertCoordinator(ctx.state); for (const r of id ? [id] : ctx.config.delivery.routes.map((x) => x.id)) retryRoute(ctx, r); return print('Tried again with the next run'); }

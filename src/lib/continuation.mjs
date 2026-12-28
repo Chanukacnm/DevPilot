@@ -2,7 +2,7 @@
 // process, Claude is asked to go on. It never blocks while only people or running agents are awaited, and it gives up
 // after a few blocks without real progress, so it cannot loop.
 import { nowIso } from './util.mjs';
-import { progressMark, recordWakeups, runnerNeeded, running, slowWork, startable, syncWakeups, wakeConditions } from './engine.mjs';
+import { progressMark, recordWakeups, runnerNeeded, runnerStarting, running, slowWork, startable, syncWakeups, wakeConditions } from './engine.mjs';
 import { openWakeups, progress } from './report.mjs';
 
 export function stopDecision(ctx) {
@@ -12,6 +12,12 @@ export function stopDecision(ctx) {
   if (!d.meta.coordinator || d.meta.coordinator.session !== ctx.session || d.meta.coordinator.released) return allow('another session coordinates');
   if (!running(d)) return wait(d.meta.run.state);
   const todo = startable(ctx, d); const slow = runnerNeeded(ctx, d);
+  // A runner was just asked for and has not written its record yet: it may be starting. One reminder, which says not to start
+  // a second one, and then the turn may end; asking again and again started second runners (DP-005).
+  if (!todo.length && !slow && runnerStarting(ctx, d) && runnerNeeded(ctx, d, { grace: false }) && !d.meta.runnerAsked.reminded) {
+    ctx.store.transact((x) => { if (x.meta.runnerAsked) x.meta.runnerAsked.reminded = nowIso(ctx.now()); });
+    return { block: true, reason: 'DevPilot: the background process was asked for a moment ago. If "devpilot run" is already running in the background, end the turn now and do not start another one. If it is not, start it now with Bash in the background (run_in_background), then run "devpilot next".' };
+  }
   if (!todo.length && !slow) return wait(waitingFor(ctx, d));
   return ctx.store.transact((x, emit) => {
     const mark = progressMark(x); const c = x.meta.continuation ?? {}; const count = c.mark === mark ? (c.blocks ?? 0) + 1 : 1; const at = nowIso(ctx.now());

@@ -607,8 +607,14 @@ export async function advance(ctx, { takeover = false } = {}) {
   }
   if (started.length) noteIdle(ctx, false); else reportStalled(ctx);
   // Agents that never report back are noticed by the background process, so one is wanted as long as agents work.
-  recordWakeups(ctx); const d = ctx.state; writeDocuments(ctx);
-  return { started, skipped, capacity: capacity(ctx, d), runner: runnerNeeded(ctx, d), ...waiting(ctx, d) };
+  recordWakeups(ctx); writeDocuments(ctx);
+  // The runner asked for now counts as starting for a while, so neither the next "devpilot next" nor the stop hook asks for a
+  // second one before the first has written its record (DP-005). Each question is shown in full once for each change of it.
+  const runner = runnerNeeded(ctx, ctx.state); const shownKey = (a) => hashOf([ctx.session, a.title, a.details ?? [], a.binding ?? null, a.decision ?? null]);
+  const unseen = Object.values(ctx.state.approvals).filter((a) => a.status === 'pending' && ctx.state.meta.shown?.[a.id] !== shownKey(a)).map((a) => a.id);
+  if (runner || unseen.length) ctx.store.transact((x) => { if (runner) x.meta.runnerAsked = { at: nowIso(ctx.now()) }; x.meta.shown ??= {}; for (const id of unseen) if (x.approvals[id]) x.meta.shown[id] = shownKey(x.approvals[id]); });
+  const d = ctx.state;
+  return { started, skipped, capacity: capacity(ctx, d), runner, ...waiting(ctx, d), unseen };
 }
 
 /**
@@ -628,9 +634,18 @@ export function reportStalled(ctx) {
 
 /** Tests, combined checks or delivery that wait for the background process. */
 export const slowWork = (ctx, d) => pendingTests(d).length > 0 || (!restricted(d, 'commits') && toCommit(ctx, d).some((i) => !openBlockers(d).some((b) => b.item === i.id && b.source === 'commit'))) || toCombine(d).length > 0 || brokenBranch(ctx, d).length > 0 || !!deliveryDue(ctx, d, { ignoreTime: true });
-/** Is there something for the background process, and is nobody doing it? It also watches over agents that went silent. */
-export function runnerNeeded(ctx, d = ctx.state) {
-  if (!running(d) || runnerAlive(ctx, d)) return false;
+/** A runner asked for less than this long ago is taken as starting: its process may take a while to write its record. */
+const RUNNER_GRACE_MS = 120_000;
+// A dead runner's record does not count as a runner (CG-5). Once the stop hook has reminded, and no agent works whose end would
+// wake the session, the runner is asked for again: otherwise nothing would, if it failed before writing its record (CG-4).
+export const runnerStarting = (ctx, d = ctx.state) => !!d.meta.runnerAsked?.at && !runnerAlive(ctx, d) && ctx.now() - Date.parse(d.meta.runnerAsked.at) < RUNNER_GRACE_MS
+  && !(d.meta.runnerAsked.reminded && !Object.values(d.workers).some((w) => ACTIVE.has(w.status)));
+/**
+ * Is there something for the background process, and is nobody doing it? It also watches over agents that went
+ * silent. With `grace: false`, a runner that is starting does not count as doing it.
+ */
+export function runnerNeeded(ctx, d = ctx.state, { grace = true } = {}) {
+  if (!running(d) || runnerAlive(ctx, d) || (grace && runnerStarting(ctx, d))) return false;
   return slowWork(ctx, d) || activeWorkers(d).length > 0;
 }
 
@@ -652,6 +667,7 @@ export function wakeConditions(ctx, d = ctx.state) {
   if (launched) add('launched', `${launched} agent(s) launched and about to start`, 'the agents report their first step');
   if (handed) add('handed', `${handed} agent(s) handed out but not started: run "devpilot next" and start them`, 'the coordinator starts the agents');
   if (runnerAlive(ctx, d) && slowWork(ctx, d)) add('background', 'tests or delivery in the background', 'the background process finishes a test run, a commit or a delivery step');
+  else if (runnerStarting(ctx, d)) add('starting', 'the background process, which was just started', 'it writes its record, or two minutes pass without one');
   if (a.length) add('approval', `your answer to ${a.map((x) => x.id).join(', ')}`, 'the user answers', a.map((x) => x.id));
   const blockers = openBlockers(d); if (blockers.length) add('blockers', `${blockers.length} blocker(s)`, 'the blockers are resolved', blockers.map((b) => b.id));
   const list = leaves(d.items); const no = Object.values(d.approvals).filter((x) => x.kind === 'scope').at(-1);
@@ -716,10 +732,12 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
   ctx.store.transact((d) => {
     ctx.assertCoordinator(d);
     if (runnerAlive(ctx, d) && d.meta.runner.pid !== process.pid) fail('RUNNER_ACTIVE', 'The background process is already running.');
-    ctx.fence ??= d.meta.coordinator.fence; d.meta.runner = { pid: process.pid, start: processStart(process.pid), host: hostId(), id: me, fence: d.meta.coordinator.fence, at: nowIso(ctx.now()), since: nowIso(ctx.now()) };
+    ctx.fence ??= d.meta.coordinator.fence; delete d.meta.runnerAsked; d.meta.runner = { pid: process.pid, start: processStart(process.pid), host: hostId(), id: me, fence: d.meta.coordinator.fence, at: nowIso(ctx.now()), since: nowIso(ctx.now()) };
   });
   const beat = setInterval(() => { try { ctx.store.transact((d) => { if (d.meta.runner?.id === me) { ctx.assertCoordinator(d); d.meta.runner.at = nowIso(ctx.now()); } }); } catch { /* the next beat tries again */ } }, 45_000); beat.unref?.();
   const before = new Set(Object.values(ctx.state.approvals).filter((a) => a.status === 'pending').map((a) => a.id)); const blocked = new Set(openBlockers(ctx.state).map((b) => b.id));
+  // News that came while agents worked: it still ends the process once no agent works, if it still waits for the user.
+  const deferred = new Set();
   try {
     for (let seen = -1, full = 0; ;) {
       if (signal?.aborted) return 'stopped';
@@ -752,8 +770,16 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
       if (due) { const r = await deliverOnce(ctx, { provider, log }); if (r.changed) continue; }
       reportStalled(ctx); const d = ctx.state;
       const news = [...Object.values(d.approvals).filter((a) => a.status === 'pending' && !before.has(a.id)).map((a) => a.id), ...openBlockers(d).filter((b) => !blocked.has(b.id)).map((b) => b.id)];
-      if (news.length) return `needs attention: ${news.join(', ')}`;
       const agents = Object.values(d.workers).some((w) => ACTIVE.has(w.status)); const prs = !!deliveryDue(ctx, d, { ignoreTime: true });
+      // A new question or blocker ends the background process unless agents work. While they do it keeps watching over them
+      // (DP-005): the user gets a notice, and "devpilot next" shows the question when the next agent finishes. A pull request
+      // that is followed is no reason to go on: no agent's end would wake the session to show the question (CG-1).
+      const stillWaiting = [...deferred].filter((id) => (d.approvals[id] ? d.approvals[id].status === 'pending' : openBlockers(d).some((b) => b.id === id)));
+      if ((news.length || stillWaiting.length) && (!watch || !agents)) return `needs attention: ${[...stillWaiting, ...news].join(', ')}`;
+      if (news.length) {
+        for (const id of news) { (d.approvals[id] ? before : blocked).add(id); deferred.add(id); }
+        log(`Needs the user, while other work goes on: ${news.join(', ')}`);
+      }
       if (!agents && !prs) return 'nothing left to do';
       if (!watch) return agents ? 'waiting for agents' : 'waiting for a pull request';
       desktopNotices(ctx);

@@ -17,8 +17,8 @@ The engine decides and the model thinks. Everything that can be calculated is or
 1. The coordinator runs `devpilot next`. The engine brings its state in line with reality and returns the agents to start, each with a ticket.
 2. Each agent reads an assignment file with only what it needs. It ends with a small structured result.
 3. A hook receives the result directly from Claude Code. The engine checks it and refuses incomplete ones, so the agent can correct them.
-4. `devpilot run` works in the background: it tests, verifies, commits and delivers. It ends when there is something to start.
-5. When a turn would end although work is ready, the stop hook says what to do next. It gives up after two attempts without progress, so it cannot loop.
+4. `devpilot run` works in the background: it tests, verifies, commits and delivers. It ends when there is something to start, or when a question or blocker needs you and no agent works; while agents work, it keeps watching, you get a notice, and it ends once the last agent is done if the question still waits. An open pull request alone does not keep it going.
+5. When a turn would end although work is ready, the stop hook says what to do next. It gives up after two attempts without progress, so it cannot loop. A background process that was asked for in the last two minutes counts as starting: the stop hook reminds once that a second one must not be started, and `devpilot next` does not ask for another. When the reminder was given and no agent works, it is asked for again, so a process that failed before it started does not leave the work standing. Each question is shown in full once in a session; a new, resumed or shortened conversation shows it in full again.
 6. When the work waits, what it waits for is kept as a wake-up record in the state: what is awaited, since when and what ends it. A new session reads the records after a restart. How every figure on screen is counted is in [progress](progress.md).
 
 ## Parts

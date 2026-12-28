@@ -47,6 +47,12 @@ function heldElsewhere(d, item) {
   const held = fileLocks(d).filter((l) => l.task !== item.id && l.files.length).slice(0, 20);
   return held.length ? `\n\nOther tasks hold these files until they are committed, and writing them is refused:\n${bullets(held.map((l) => `${l.task}: ${l.files.slice(0, 12).join(', ')}`))}` : '';
 }
+/** For a reviewer: guidance the last builder or fixer of the task did not see, because it came after that agent started (T10). */
+function lateGuidance(d, item, w) {
+  if (w.role !== 'reviewer') return [];
+  const last = Object.values(d.workers).filter((x) => x.item === item.id && ['builder', 'fixer'].includes(x.role) && x.guidanceRev !== undefined && x.toolUseId).sort((a, b) => Number(a.id.slice(2)) - Number(b.id.slice(2))).at(-1);
+  return last ? (item.guidance ?? []).filter((g) => (g.rev ?? 0) > last.guidanceRev) : [];
+}
 export function writePacket(ctx, d, w, { item, scope, fit = null }) {
   const dir = path.join(ctx.root, '.devpilot', 'packets');
   fs.mkdirSync(dir, { recursive: true });
@@ -79,7 +85,8 @@ function taskPacket(ctx, d, w, item, scope, dir, fit) {
   if (fit?.agent) out.push(section('Your specialization', `Read ${fit.agent.file} first. It was made for work like this (${fit.agent.id}, ${fit.agent.name}). The rules in this assignment come first.`));
   if (fit?.skills.length) out.push(section('Proven skills for this', `${bullets(fit.skills.map((s) => `${s.id} ${s.name}: ${s.file}`))}\n\nRead the ones that fit and follow them instead of working the steps out again. Report in "usedCapabilities" whether each worked, failed or was not needed.`));
   // A decision is named by the ID the user answers it with (A-n), also in guidance recorded under its key (D-n) earlier.
-  if (item.guidance?.length) out.push(section('Guidance and decisions', bullets(item.guidance.map((g) => `${g.decision ? decisionLabel(d, g.decision) : g.blocker}: ${g.text}`))));
+  if (item.guidance?.length) out.push(section('Guidance and decisions', `${bullets(item.guidance.map((g) => `${g.decision ? decisionLabel(d, g.decision) : g.blocker}: ${g.text}`))}${item.guidanceCut ? `\n\n${item.guidanceCut} older guidance entr${item.guidanceCut === 1 ? 'y was' : 'ies were'} cut; only the newest are listed here. The journal holds them all.` : ''}`));
+  const late = lateGuidance(d, item, w); if (late.length) out.push(section('Guidance given after the work started', `${bullets(late.map((g) => `${g.decision ? decisionLabel(d, g.decision) : g.blocker}: ${g.text}`))}\n\nThe agent that did this work had started before this guidance was given and did not see it. Check whether the work follows it, and report it as a finding where it does not.`));
 
   if (w.role === 'builder') {
     if (item.description) out.push(section('Details', item.description));

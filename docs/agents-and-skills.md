@@ -53,6 +53,8 @@ There is no testing agent. Checks are run by the engine itself, so a result cann
 
 The agent that built a task never reviews it. Review agents have read-only tools.
 
+Guidance for a task (`devpilot guide <ID> <text>`, a resolved blocker, an answered decision) goes into the assignment of its next agent. An agent whose ticket is handed out but not started yet reads it too: its assignment is written again when it starts, under the same ticket. A running agent does not see it; the next reviewer of the task is told which guidance came after the work started. Guidance given while the task is reviewed gets one more review with it before the task is verified. A verified task's agents are done: guidance for it reaches no agent, and `devpilot guide` says so. The ten newest entries go to agents; when an older one is cut, the journal says so, and the assignment says how many were cut. `devpilot guide` says which of these happened.
+
 The design-first agents (`ux-designer`, `design-reviewer`, `data-architect`, `architecture-reviewer`, `visual-qa`, `accessibility-reviewer`) and the `design` skill are in development (not in release 0.2.3): tested with scripted agents, not yet run with a real model. See [design first, then full stack](design-studio.md).
 
 ## Skills
@@ -98,7 +100,7 @@ All hooks run `node hooks/hook.mjs <event>`. In a project that does not use DevP
 | `SubagentStart` | An agent starts | Tie the agent to its ticket |
 | `SubagentStop` | An agent finishes | Receive its result directly from Claude Code, check it and refuse incomplete ones. The result is kept in `.devpilot/inbox` until it is safely recorded |
 | `PreCompact` | Before Claude Code shortens the conversation | Save a checkpoint |
-| `Stop` | A turn is about to end | If work is ready, say what to do next. Gives up after two attempts without progress, so it cannot loop. Also passes on notices, such as a finished pull request |
+| `Stop` | A turn is about to end | If work is ready, say what to do next. Gives up after two attempts without progress, so it cannot loop. While a background process asked for in the last two minutes may be starting, reminds once not to start a second one. After that reminder, with no agent working, it is asked for again. Also passes on notices, such as a finished pull request |
 | `ConfigChange` | Claude Code settings change | Check again how DevPilot runs beside other plugins |
 | `SessionEnd` | The session ends (not after `/clear`) | Mark this session's running agents as interrupted and release coordination, so another session can take over |
 

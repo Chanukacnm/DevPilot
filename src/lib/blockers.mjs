@@ -140,7 +140,7 @@ export function resolveBlocker(ctx, d, emit, id, { resolution, evidence = '', by
   const item = d.items[b.item];
   if (item) {
     if (item.hold?.blocker === b.id) item.hold = blockedBy(d, item, at);
-    item.guidance = [...(item.guidance ?? []), { at, text: b.resolution, blocker: b.id }].slice(-10);
+    addGuidance(item, { at, text: b.resolution, blocker: b.id }, emit);
     Object.assign(item, { lost: 0, lostChecks: 0, failures: 0 });
     for (const f of b.findings) if (d.findings[f]) d.findings[f].attempts = 0;
     // An escalation leaves the task in review. Open findings mean the next step is a fix, not another review.
@@ -234,19 +234,19 @@ export function addDecision(ctx, d, emit, { id = null, question = '', context = 
     if (s === 'superseded') { const now = decisionRef(d, currentDecision(d, old.id)); fail('SUPERSEDED', `${ref} was replaced by ${now} already. Ask again with --supersedes ${now}.`); }
     if (s === 'pending') fail('NOT_DECIDED', `${ref} is not answered yet. Answer it instead: approve ${ref} <your answer>`);
     const again = list.find((q) => q.supersedes === old.id && q.status === 'pending');
-    if (again) { const given = { context, options, recommended, reason, risks, consequences, authority }; addItems(ctx, d, again, items); return revised(again, given) ? revise(ctx, d, emit, again, given) : again; }
+    if (again) { const given = { context, options, recommended, reason, risks, consequences, authority }; addItems(ctx, d, emit, again, items); return revised(again, given) ? revise(ctx, d, emit, again, given) : again; }
     question ||= old.question; context ||= old.context ?? ''; if (!options.length) options = old.options ?? [];
     if (!consequences.length) consequences = old.consequences ?? []; if (!risks.length) risks = old.risks ?? []; authority ||= old.authority ?? ''; recommended ||= old.recommended ?? '';
   }
   if (!question) fail('USAGE', 'The question is missing.');
   // The question asked again, still open or answered and not replaced, is the same decision. Asking again to change it is not.
   const exact = !old && list.find((q) => q.question === question && ['pending', 'active'].includes(decisionState(d, q)));
-  if (exact && decisionState(d, exact) === 'pending' && revised(exact, { context, options, recommended, reason, risks, consequences, authority })) { addItems(ctx, d, exact, items); return revise(ctx, d, emit, exact, { context, options, recommended, reason, risks, consequences, authority }); }
-  if (exact) { addItems(ctx, d, exact, items); return exact; }
+  if (exact && decisionState(d, exact) === 'pending' && revised(exact, { context, options, recommended, reason, risks, consequences, authority })) { addItems(ctx, d, emit, exact, items); return revise(ctx, d, emit, exact, { context, options, recommended, reason, risks, consequences, authority }); }
+  if (exact) { addItems(ctx, d, emit, exact, items); return exact; }
   // The same question in other words, still open and with the same choices, is asked once. Both wordings are shown, because the
   // answer counts for both. A question that was answered is never taken as the answer to another one.
   const twin = !old && list.find((q) => q.status === 'pending' && !q.supersedes && q.source !== 'registry' && source !== 'registry' && q.sensitive === sensitive && q.options.length > 0 && options.length > 0 && hashOf([...q.options].sort()) === hashOf([...options].sort()) && (q.recommended ?? '') === (recommended ?? '') && similar(q.question, question) > 0.7);
-  if (twin) { twin.also = uniq([...(twin.also ?? []), question]); addItems(ctx, d, twin, items); ask(ctx, d, emit, twin); return twin; }
+  if (twin) { twin.also = uniq([...(twin.also ?? []), question]); addItems(ctx, d, emit, twin, items); ask(ctx, d, emit, twin); return twin; }
   const n = (d.meta.decisionSeq ?? 0) + 1; d.meta.decisionSeq = n;
   const q = { id: id ?? `D-${n}`, question, context, options, recommended, reason, items, sensitive, source, risks: risks.map((r) => clip(r, 500)), consequences: consequencesOf(options, consequences), authority: clip(String(authority ?? '').trim(), 120) || 'user', status: 'pending', answer: null, at: nowIso(ctx.now()), ...(old ? { supersedes: old.id } : {}) };
   if (d.decisions[q.id]) fail('DUPLICATE_DECISION', `${q.id} already exists.`);
@@ -289,11 +289,27 @@ function revise(ctx, d, emit, q, v) {
   const before = q.approval; ask(ctx, d, emit, { ...q, changed: { since: before, what: Object.keys(change) } });
   return q;
 }
-function addItems(ctx, d, q, items) {
+function addItems(ctx, d, emit, q, items) {
   const more = items.filter((i) => !q.items.includes(i)); q.items = uniq([...q.items, ...more]);
-  if (q.applied) for (const i of more) if (d.items[i]) advise(ctx, d.items[i], q);
+  if (q.applied) for (const i of more) if (d.items[i]) advise(ctx, d.items[i], q, emit);
 }
-const advise = (ctx, it, q) => { it.guidance = [...(it.guidance ?? []), { at: nowIso(ctx.now()), text: `${q.question} Answer: ${q.answer}`, decision: q.id }].slice(-10); };
+const advise = (ctx, it, q, emit) => addGuidance(it, { at: nowIso(ctx.now()), text: `${q.question} Answer: ${q.answer}`, decision: q.id }, emit);
+
+// ---- guidance for a task (T10) -----------------------------------------------------------------------------------------
+/** How many guidance entries go to agents. Older ones are cut, and the cut is recorded: never silently. */
+export const GUIDANCE_KEPT = 10;
+/**
+ * Add one guidance entry to a task. Each entry raises the task's guidance revision, which a worker's packet is written
+ * against: a packet not started yet is written again at launch, and a running agent's next reviewer is told (T10).
+ */
+export function addGuidance(item, entry, emit = null) {
+  item.guidanceRev = (item.guidanceRev ?? 0) + 1;
+  const all = [...(item.guidance ?? []), { ...entry, rev: item.guidanceRev }];
+  const cut = all.slice(0, Math.max(0, all.length - GUIDANCE_KEPT)); item.guidance = all.slice(-GUIDANCE_KEPT);
+  if (!cut.length) return;
+  item.guidanceCut = (item.guidanceCut ?? 0) + cut.length;
+  emit?.('task.guidance-cut', { item: item.id, key: `guidance-cut:${item.id}:${item.guidanceRev}`, summary: `${item.id}: ${GUIDANCE_KEPT} guidance entries go to its agents, so the oldest no longer does: "${clip(cut.map((g) => g.text).join(' / '), 300)}". ${item.guidanceCut} cut in all` });
+}
 /** Asked through the approval mechanism, so that the answer always comes from the user. */
 function ask(ctx, d, emit, { id, question, context, options, recommended, reason, also = [], risks = [], consequences = [], authority = 'user', supersedes = null, version = 1, changed = null }) {
   // Only what was shown is bound. Questions of earlier versions without these fields keep the binding they had.
@@ -312,7 +328,7 @@ export function applyDecision(ctx, d, emit, id) {
   if (!q || q.status !== 'approved' || q.applied) return;
   q.applied = nowIso(ctx.now());
   for (const it of Object.values(d.items)) {
-    if (q.items.includes(it.id)) advise(ctx, it, q);
+    if (q.items.includes(it.id)) advise(ctx, it, q, emit);
   }
   openDecidedGates(ctx, d, emit);
   refreshContradictions(ctx, d, emit);

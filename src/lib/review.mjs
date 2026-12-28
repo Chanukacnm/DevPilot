@@ -309,7 +309,7 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
   d.reviews[id] = {
     id, item: item.id, round: item.round ?? 0, cycle: scope.cycle, mode: scope.mode, agent: worker.agent ?? null, responsibility: scope.responsibility, covers: scope.covers, focus: scope.lens, snapshot: item.snapshot, from: scope.from, to: scope.to, files: scope.files, worker: worker.id, agentId: agentId ?? null, runtime: !!runtime,
     verdict: open.length ? 'changes_requested' : 'pass', stated: result.verdict, summary: result.summary, findings: created.map((f) => f.id), verified: pending.filter((f) => f.status === 'VERIFIED').map((f) => f.id), reopened: reopened.map((f) => f.id), superseded: [...replaced.keys()],
-    packetBytes: worker.packetBytes ?? null, startedAt: worker.startedAt ?? worker.createdAt, at,
+    packetBytes: worker.packetBytes ?? null, guidanceRev: worker.guidanceRev ?? null, startedAt: worker.startedAt ?? worker.createdAt, at,
   };
   emit('review.finished', { item: item.id, summary: `Review ${scope.cycle}${reviewsText(reviewsNeeded(ctx, d, item))} (${scope.mode}, ${scope.responsibility}): ${open.length ? `${open.length} finding(s) to fix` : 'clean'}` });
 
@@ -330,6 +330,8 @@ export function recordReview(ctx, d, emit, item, worker, result, { runtime, agen
 export function readyToVerify(ctx, d, item) {
   if (item.verification !== 'review') return false;
   const last = reviewsOf(d, item).at(-1);
+  // Guidance given after the last review's assignment was written: one more review sees it before the task is verified (CG-3).
+  if (last && typeof last.guidanceRev === 'number' && last.guidanceRev < (item.guidanceRev ?? 0)) return false;
   return !!last && last.snapshot === item.snapshot && last.verdict === 'pass' && (item.cycle >= reviewsNeeded(ctx, d, item) || earlyExitApproved(ctx, d)) && !findingsOf(d, item).some((f) => UNCHECKED.has(f.status) || (OPEN.has(f.status) && isBlocking(ctx, f)));
 }
 
