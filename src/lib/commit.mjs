@@ -34,10 +34,10 @@ function findEarlier(ctx, item, snap) {
   const range = !isCapability(item) && ctx.state.meta.branch?.baseline ? [`${ctx.state.meta.branch.baseline}..HEAD`] : ['-n', '200', 'HEAD'];
   const rows = ctx.git.text(['log', '--format=%H%x1f%(trailers:key=DevPilot-Task,valueonly,separator=%x2C)%x1f%(trailers:key=DevPilot-Tree,valueonly,separator=%x2C)', ...range]).split('\n').filter(Boolean).map((l) => l.split('\x1f'));
   const own = rows.filter(([, task]) => task === item.id); const exact = own.find(([sha]) => sameContent(ctx, snap, sha)); if (exact) return exact[0];
-  // DevPilot's own commit of this content, changed afterwards (by a hook, for example): the task waits for a review of that
-  // commit and is not committed afresh (T11-a).
+  // DevPilot's own commit of this content, changed afterwards (by a hook, for example): the task waits behind that commit,
+  // which is held, and is not committed afresh (T11-a).
   const other = own.find(([sha, , tree]) => tree === snap.tree && !sameContent(ctx, snap, sha));
-  if (other) fail('COMMIT_HELD', `${item.id} is verified, but its commit ${other[0].slice(0, 10)} differs from the reviewed content. It waits for a review of that commit.`, { sha: other[0], label: ctx.state.commits[other[0]]?.label ?? 'needs-review' });
+  if (other) fail('COMMIT_HELD', `${item.id} is verified, but its commit ${other[0].slice(0, 10)} differs from the reviewed content. It waits behind that commit, which is held.`, { sha: other[0], label: ctx.state.commits[other[0]]?.label ?? 'needs-review' });
   return null;
 }
 
@@ -389,11 +389,11 @@ function reverify(ctx, d, emit, item, sha) {
   emit('commit.reverify', { item: item.id, key: `reverify:${sha}`, summary: `${item.id}: a commit hook changed only its own files in ${sha.slice(0, 10)}, and the working folder has the same change. It is tested and reviewed again; the commit becomes ${item.id}'s only if it then matches exactly` });
   return true;
 }
-/** The task waits, named, for a review of the commit that holds its content. It is neither committed afresh nor delivered. */
+/** The task waits, named, behind the held commit that holds its content. It is neither committed afresh nor delivered. */
 export function holdTask(d, emit, item, sha, label, now) {
   if (item.inCommit?.sha === sha) return;
   item.inCommit = { sha, label, at: nowIso(now) };
-  emit('task.in-commit', { item: item.id, key: `in-commit:${item.id}:${sha}`, summary: `${item.id} is verified; its content is in commit ${sha.slice(0, 10)} (${HELD_LABELS[label] ?? label}), which waits for review` });
+  emit('task.in-commit', { item: item.id, key: `in-commit:${item.id}:${sha}`, summary: `${item.id} is verified; its content is in commit ${sha.slice(0, 10)} (${HELD_LABELS[label] ?? label})${d.commits[sha]?.status === 'held' ? ', which is held' : ''}. It is not committed again` });
 }
 export function heldBlocker(ctx, d, emit, sha) {
   const c = d.commits[sha]; if (Object.values(d.blockers).some((b) => b.source === 'commit-held' && b.commit === sha)) return;
@@ -440,7 +440,7 @@ function heldAfterCommit(ctx, item, attempt, parent) {
   });
   const it = ctx.state.items[item.id];
   if (it.verification !== 'verified') fail('COMMIT_REVERIFY', `${item.id}: a commit hook changed its own files; it is tested and reviewed again.`);
-  fail('COMMIT_HELD', `${item.id} is verified, but its commit differs from the reviewed content. It waits for a review of that commit.`, { sha: it.inCommit?.sha ?? null, label: it.inCommit?.label ?? 'hook-changed' });
+  fail('COMMIT_HELD', `${item.id} is verified, but its commit differs from the reviewed content. It waits behind that commit, which is held.`, { sha: it.inCommit?.sha ?? null, label: it.inCommit?.label ?? 'hook-changed' });
 }
 
 /** A task commit that was only reworded (same parent, same tree) keeps its task under its new ID. */
