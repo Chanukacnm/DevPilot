@@ -183,10 +183,12 @@ test('third re-review: unterminated here-documents and here-strings are read in 
     const g = measured(check(tool), make); assert.ok(!superLinear(g), `${tool} ${JSON.stringify(make(1).slice(0, 12))} grows ${g.ratio.toFixed(1)} times for 8 times the input`);
   }
   // Through the real hook, about 200 KB of each stays far below the 15 seconds after which Claude Code would let it run.
+  // The hook's time marks and how the run ended are in every message, so that a slow run shows where it waited (HS-1).
   const { root, ctx } = makeProject(t); start(ctx, [task('T1')], { approve: false });
   for (const [tool, c] of [['Bash', 'cat <<A\n'.repeat(25000) + '\ngit push origin main'], ['PowerShell', "@'\n".repeat(66000) + 'git push']]) {
-    const t0 = Date.now(); const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), 'pre-tool'], { input: JSON.stringify({ cwd: root, session_id: 'session-1', tool_name: tool, tool_input: { command: c } }), encoding: 'utf8', timeout: 20000, env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root } });
-    const ms = Date.now() - t0; const out = r.stdout ? JSON.parse(r.stdout) : null; assert.equal(decision(out), 'deny', `${tool} ${c.length} characters refused (took ${ms} ms)`); assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, WATCHDOG, `${tool} ${c.length} characters: the check itself answered, not the watchdog (took ${ms} ms)`); assert.ok(ms < 7500, `${tool} ${c.length} characters took ${ms} ms`);
+    const t0 = Date.now(); const r = spawnSync(process.execPath, [path.join(ROOT, 'hooks/hook.mjs'), 'pre-tool'], { input: JSON.stringify({ cwd: root, session_id: 'session-1', tool_name: tool, tool_input: { command: c } }), encoding: 'utf8', timeout: 20000, env: { ...process.env, CLAUDE_PROJECT_DIR: '', CLAUDE_CONFIG_DIR: root, DEVPILOT_MANAGED_DIR: root, DEVPILOT_HOOK_TRACE: '1' } });
+    const ms = Date.now() - t0; const how = `took ${ms} ms; error ${r.error?.code ?? 'none'}, signal ${r.signal ?? 'none'}, status ${r.status}; marks: ${(r.stderr ?? '').match(/^devpilot-trace .*$/gm)?.join(', ') ?? 'none'}`;
+    const out = r.stdout ? JSON.parse(r.stdout) : null; assert.equal(decision(out), 'deny', `${tool} ${c.length} characters refused (${how})`); assert.doesNotMatch(out.hookSpecificOutput.permissionDecisionReason, WATCHDOG, `${tool} ${c.length} characters: the check itself answered, not the watchdog (${how})`); assert.ok(ms < 7500, `${tool} ${c.length} characters ${how}`);
   }
 });
 
