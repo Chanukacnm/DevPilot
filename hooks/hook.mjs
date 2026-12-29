@@ -5,7 +5,7 @@
 // the project (agent starts and protected files) refuse an action, and they say why.
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { clip, matchesAny, nowIso, redact, toPosix } from '../src/lib/util.mjs';
 import { continueSession, copyOf, createContext, isCoordinator, leaseHeld, markPlace, projectRoot, releaseCoordinator } from '../src/lib/context.mjs';
@@ -903,21 +903,50 @@ const handlers = {
 // The watchdog. A shell command longer than 16 KB is checked by a copy of this hook in a child process, which is stopped
 // after 8 seconds: no slow path then keeps the hook past Claude Code's time limit (15 seconds), after which the command
 // would run unchecked. A check that does not finish in time refuses the command, for every caller. The child is marked by
-// both an argument and an environment variable, so it never starts another child. DEVPILOT_HOOK_TEST_DELAY_MS (in
-// milliseconds) is for tests only: it makes such a child wait first, to show that the timeout refuses.
-const WATCH_OVER = 16_384; const WATCH_MS = 8_000;
+// both an argument and an environment variable, so it never starts another child. This process waits for the child
+// without blocking, so its own timer answers at 8 seconds even when the stopped child or a process it started still holds
+// its pipes open (HS-1). DEVPILOT_HOOK_TEST_DELAY_MS (in milliseconds) is for tests only: it makes such a child wait first,
+// to show that the timeout refuses; DEVPILOT_HOOK_TEST_HOLD_MS makes it first start a process that keeps its pipes open.
+const WATCH_OVER = 16_384; const WATCH_MS = 8_000; const WATCH_BUFFER = 64 * 1024 * 1024;
 const CHILD = process.argv[3] === '--watched' && process.env.DEVPILOT_HOOK_CHILD === '1';
 const TIMED_OUT = 'This command could not be checked in time, so it is not run. Split it into shorter commands; or, if the user wants it run, they run it in their own terminal.';
 const LOCK_HELD = 'DevPilot could not check this step (its state is locked, for example while an extension runs). Try again in a moment.';
+/** Time marks on stderr, only when DEVPILOT_HOOK_TRACE is 1: milliseconds since the process started, to find where a hook run waits. */
+const trace = process.env.DEVPILOT_HOOK_TRACE === '1' ? (mark) => { try { fs.writeSync(2, `devpilot-trace ${CHILD ? 'child' : 'hook'} ${mark} ${Math.round(performance.now())}\n`); } catch { /* tracing never fails the hook */ } } : () => {};
+/** The watchdog's child while it runs. */
+let watching = null;
+/** Stops the watchdog's child, without waiting for it or its pipes. */
+function letGo(child) { if (!child) return; try { child.kill('SIGKILL'); } catch { /* already gone */ } for (const s of [child.stdin, child.stdout, child.stderr]) s?.destroy(); child.unref(); }
+/** Ends this process once what it has written is out, without waiting for a stopped check, its pipes or the input. */
+function endNow(code = 0) { letGo(watching); const quit = () => process.exit(code); process.stdout.write('', quit); setTimeout(quit, 1_000).unref(); }
+/** Resolves to false when the command is checked in this process, true when the child answered, 'ended' when it was refused at the time limit. */
 function watched(raw, e, root) {
   if (CHILD || process.argv[2] !== 'pre-tool' || !SHELL.includes(e.tool_name) || String(e.tool_input?.command ?? '').length <= WATCH_OVER) return false;
-  let r = null;
-  try { r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), 'pre-tool', '--watched'], { input: raw, encoding: 'utf8', timeout: WATCH_MS, killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, DEVPILOT_HOOK_CHILD: '1' } }); } catch { r = null; }
-  // An agent of DevPilot whose check waited for the state lock is told so, as in process.
-  if (!r || r.error || r.signal || r.status === null) { deny(/^devpilot:/.test(String(e.agent_type ?? '')) && fs.existsSync(path.join(root, '.devpilot', 'state', 'state.lock')) ? LOCK_HELD : TIMED_OUT); return true; }
-  if (r.stdout) process.stdout.write(r.stdout); if (r.stderr) process.stderr.write(r.stderr); process.exitCode = r.status;
-  return true;
+  return new Promise((resolve) => {
+    let child = null; let done = false; let size = 0; const out = []; const err = [];
+    const finish = (status, signal, late) => {
+      if (done) return; done = true; clearTimeout(timer);
+      // The hook's own limit answered already: nothing more is written, so the output stays one answer.
+      if (said) { letGo(child); watching = null; return resolve('ended'); }
+      // An agent of DevPilot whose check waited for the state lock is told so, as in process.
+      if (late || signal || status === null) {
+        deny(/^devpilot:/.test(String(e.agent_type ?? '')) && fs.existsSync(path.join(root, '.devpilot', 'state', 'state.lock')) ? LOCK_HELD : TIMED_OUT); trace('watch-refused');
+        letGo(child); watching = null;
+        return resolve('ended');
+      }
+      watching = null; if (out.length) process.stdout.write(Buffer.concat(out)); if (err.length) process.stderr.write(Buffer.concat(err)); process.exitCode = status; trace('watch-answered');
+      resolve(true);
+    };
+    const timer = setTimeout(() => finish(null, null, true), WATCH_MS);
+    trace('watch-start');
+    try { child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'pre-tool', '--watched'], { windowsHide: true, env: { ...process.env, DEVPILOT_HOOK_CHILD: '1' } }); watching = child; } catch { return finish(null, null, true); }
+    const take = (list) => (b) => { size += b.length; if (size > WATCH_BUFFER) finish(null, null, true); else list.push(b); };
+    child.stdout.on('data', take(out)); child.stderr.on('data', take(err));
+    child.on('error', () => finish(null, null, true)); child.on('close', (code, signal) => finish(code, signal, false));
+    child.stdin.on('error', () => { /* a child that ends early answers through close */ }); child.stdin.end(raw);
+  });
 }
+if (CHILD && Number(process.env.DEVPILOT_HOOK_TEST_HOLD_MS) > 0) spawn(process.execPath, ['-e', `setTimeout(() => {}, ${Math.min(Number(process.env.DEVPILOT_HOOK_TEST_HOLD_MS), 60_000)})`], { stdio: ['ignore', 'inherit', 'inherit'], windowsHide: true }).unref();
 if (CHILD && Number(process.env.DEVPILOT_HOOK_TEST_DELAY_MS) > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(Number(process.env.DEVPILOT_HOOK_TEST_DELAY_MS), 60_000));
 // The tools of an agent of the plugin that are refused when its step cannot be checked.
 const GUARDED = ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'Bash', 'PowerShell', 'Monitor', ...WEB];
@@ -984,15 +1013,38 @@ const NESTED_INIT = 'A new DevPilot project is not set up from a session inside 
 // Shorter than the time limits in hooks.json, so that a hook can still say what went wrong.
 const WAIT = { 'user-prompt': 40_000, 'agent-stop': 40_000 };
 const event = process.argv[2]; let root = null; let e = {};
+/**
+ * HS-1: the hook's own limit. While a PreToolUse hook waits, for its input from Claude Code or for the watchdog's child,
+ * it answers by itself 12 seconds after it started, before Claude Code's 15 seconds, after which the step would go ahead
+ * unchecked. In a DevPilot project the step is refused then; elsewhere the hook ends without a word, as it always does
+ * there. Work that runs in this process (Node.js starting, a check of a command of 16 KB or less) is not covered: a timer
+ * cannot answer while it runs. DEVPILOT_HOOK_TEST_STALL_MS is for tests only and can only make the limit shorter.
+ */
+const STALL_MS = Math.min(12_000, Number(process.env.DEVPILOT_HOOK_TEST_STALL_MS) > 0 ? Number(process.env.DEVPILOT_HOOK_TEST_STALL_MS) : 12_000);
+function stalled() {
+  trace('stalled');
+  let at = root; if (!at) { try { at = (projectRoot(process.cwd()) ?? (process.env.CLAUDE_PROJECT_DIR ? projectRoot(process.env.CLAUDE_PROJECT_DIR) : null))?.root ?? null; } catch { at = null; } }
+  if (at && !said) deny(TIMED_OUT);
+  endNow(0);
+}
+// Counted from the start of the process (performance.now()), so that the time Node.js takes to start counts too.
+const stall = event === 'pre-tool' && !CHILD ? setTimeout(stalled, Math.max(0, STALL_MS - performance.now())) : null; stall?.unref();
+/** The event as Claude Code sends it, read without blocking, so that the hook's own limit can answer meanwhile. */
+const input = () => new Promise((resolve, reject) => {
+  const parts = []; process.stdin.on('data', (b) => parts.push(b)); process.stdin.on('error', reject);
+  process.stdin.on('end', () => { try { process.stdin.destroy(); } catch { /* already closed */ } resolve(Buffer.concat(parts).toString('utf8')); });
+});
+trace('start');
 try {
-  const raw = fs.readFileSync(0, 'utf8'); e = raw.trim() ? JSON.parse(raw) : {};
+  const raw = await input(); e = raw.trim() ? JSON.parse(raw) : {}; trace('input');
   // A project whose settings file is gone still has its saved state, and that state stops work as one that cannot be read (SS-4, SS-9).
   const found = projectRoot(e.cwd ?? process.cwd()) ?? (process.env.CLAUDE_PROJECT_DIR ? projectRoot(process.env.CLAUDE_PROJECT_DIR) : null);
-  root = found?.root ?? null;
-  if (root && handlers[event] && !watched(raw, e, root)) hookIn(found, raw);
+  root = found?.root ?? null; trace('root');
+  if (root && handlers[event]) { const w = await watched(raw, e, root); if (w === 'ended') { clearTimeout(stall); endNow(0); } else if (!w) hookIn(found, raw); }
 } catch (err) {
   failed(err);
 }
+clearTimeout(stall); trace('done');
 /** Runs the hook in the project found. A saved state that came with a copied folder inside another project is ignored, and that project's guards apply there (SS-11). */
 function hookIn(found, raw) {
   root = found.root; const noSettings = !!found.noSettings; const inside = found.inside ?? null;
