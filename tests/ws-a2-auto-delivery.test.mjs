@@ -9,7 +9,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { approveAll, defaults, drive, git, makeProject, start, task, write } from './helpers.mjs';
 import { createSimulated, simulatedPeople } from '../src/providers/simulated.mjs';
-import { deliverOnce } from '../src/lib/delivery.mjs';
+import { ProviderError } from '../src/providers/http.mjs';
+import { deliverOnce, retryRoute } from '../src/lib/delivery.mjs';
 import { requestDeliveryConfig } from '../src/lib/delivery-config.mjs';
 import { approvalCheck, requestScopeApproval, scopeApproval } from '../src/lib/approvals.mjs';
 import { resolveBlocker } from '../src/lib/blockers.mjs';
@@ -270,4 +271,39 @@ test('AD-3: a protected term in a requirement holds delivery before anything is 
   assert.ok(!people.list().some((p) => /zebrafish/i.test(`${p.title}\n${p.body}`)), 'the protected name is not on the service');
   assert.equal(remoteHead(root, 'feature'), '', 'nothing was pushed');
   assert.ok(Object.values(ctx.state.blockers).some((b) => b.status === 'open' && /protected terms list/.test(b.title)), 'a blocker says why');
+});
+
+test('AD-5: a description update the service refuses after the push does not hold delivery; it is said, and tried again', async (t) => {
+  const { root, ctx, people, provider, go, deliver } = setup(t); configure(ctx);
+  // The error the real services throw (src/providers/http.mjs), not one made to look like it.
+  let calls = 0; let refuse = 'forbidden'; let wait = null;
+  const flaky = new Proxy(provider, { get(target, prop) { return prop === 'updatePullRequest' ? async (...a) => { calls++; if (refuse) throw new ProviderError(refuse, `the service refused (${refuse})`, { status: 403, retryAfterMs: wait }); return target.updatePullRequest(...a); } : target[prop]; } });
+  start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await go({}, { provider: flaky });
+  const rec = () => prs(ctx)[0]; const route = () => ctx.state.routes.main;
+  const notice = () => Object.values(ctx.state.blockers).find((b) => b.status === 'open' && /description could not be updated/.test(b.title));
+  assert.deepEqual([...rec().items].sort(), ['T1', 'T2'], 'T2 was added'); assert.equal(remoteHead(root, 'feature'), rec().head, 'and pushed');
+  assert.equal(route().hold, null, 'the route is not on hold'); assert.equal(route().error, null);
+  assert.ok(!Object.values(ctx.state.blockers).some((b) => b.status === 'open' && /^Delivery to main/.test(b.title)), 'no delivery blocker');
+  assert.equal(people.list()[0].title, 'T1: Add T1', 'the description is the old one'); assert.equal(rec().bodyPending, true); assert.equal(rec().describeFailed.lasting, true);
+  assert.equal(events(ctx, 'pr.describe-failed').length, 1);
+  const tried = calls; await deliver(flaky); await deliver(flaky);
+  assert.equal(calls, tried, 'a lasting refusal is not repeated for the same head');
+  assert.ok(notice(), 'a notice says so'); assert.match(notice().title, /devpilot delivery retry main/);
+  assert.equal(route().hold, null);
+  people.checks(rec().id, 'passed'); await deliver(flaky);
+  assert.ok(events(ctx, 'pr.ready').some((e) => e.summary.includes('ready for a person to review')), 'the ready notice still comes'); assert.equal(rec().describeFailed.lasting, true);
+  // After the cause is corrected, a retry writes it, and the notice ends.
+  refuse = null; retryRoute(ctx, 'main'); await deliver(flaky); await deliver(flaky);
+  assert.equal(people.list()[0].title, 'Add T1 and 1 more'); assert.ok(!rec().bodyPending); assert.equal(rec().describeFailed, undefined);
+  assert.ok(!notice(), 'the notice is resolved');
+  // One passing failure is tried again on the next look without a notice; a second one in a row is said.
+  const key = Object.keys(ctx.state.prs)[0]; ctx.store.transact((d) => { d.prs[key].bodyPending = true; }); refuse = 'network';
+  await deliver(flaky); assert.equal(rec().describeFailed.lasting, false); await deliver(flaky); assert.ok(!notice(), 'no notice for one passing failure');
+  let before = calls; await deliver(flaky); assert.equal(calls, before + 1, 'tried again'); assert.equal(rec().describeFailed.count >= 2, true);
+  await deliver(flaky); assert.ok(notice(), 'a second failure in a row is said');
+  // A service that asks to wait is not asked again before then.
+  refuse = 'rate_limited'; wait = 3_600_000; await deliver(flaky); before = calls; await deliver(flaky); await deliver(flaky);
+  assert.equal(calls, before, 'not asked again before its Retry-After');
+  refuse = null; wait = null; time += 3_600_000; await deliver(flaky); await deliver(flaky);
+  assert.ok(!rec().bodyPending, 'written after the wait'); assert.equal(route().hold, null); assert.ok(!notice());
 });

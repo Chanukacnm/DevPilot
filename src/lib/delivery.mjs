@@ -210,6 +210,7 @@ export function retryRoute(ctx, id) {
     const s = routeState(d, id); Object.assign(s, { failures: 0, nextTry: null, error: null, hold: null, stuck: null, failedTree: null }); if (d.meta.branch) d.meta.branch.hold = null;
     for (const b of openBlockers(d)) if (b.source === 'delivery' && (!b.route || b.route === id)) { Object.assign(b, { status: 'resolved', resolution: 'Retried', closedAt: nowIso(ctx.now()) }); emit('blocker.resolved', { summary: `${b.id} resolved` }); }
     for (const c of Object.values(d.commits)) if (c.routes?.[id]?.status === 'returned') { c.routes[id].status = 'waiting'; setItems(d, [c.sha], 'queued', 'sent again', ctx.now()); }
+    for (const p of Object.values(d.prs)) if (p.route === id && p.describeFailed) delete p.describeFailed; // a refused description update is tried again too (AD-5)
     emit('delivery.retry', { summary: `${id}: delivery is tried again` });
   });
 }
@@ -509,6 +510,8 @@ async function follow(ctx, provider, route, key) {
     if (pr.headSha && pr.headSha !== rec.head && pr.headSha !== rec.amending?.tip && rec.pushes) notes.push(['source', 'Someone pushed to the branch of the open pull request. DevPilot leaves it as it is and checks the content again after the merge']);
     if (pr.review === 'changes_requested') notes.push(['changes', `A reviewer asked for changes. Add a task for them. When it is verified, ${configApproval(ctx, ctx.state, route) ? 'it is added to the pull request by itself' : `run: devpilot delivery amend ${key}`}`]);
     if (pr.mergeable === false) notes.push(['conflict', `The pull request conflicts with ${route.target}. A person has to decide how to combine them`]);
+    // One passing failure is only tried again; a lasting refusal, or a second failure in a row, is said.
+    const df = rec.bodyPending && rec.describeFailed; if (df && (df.lasting || df.count > 1)) notes.push(['description', `Its description could not be updated (${df.error}), so it may not name every task in it. The commits are pushed. DevPilot tries again${df.lasting ? ` when commits are added to it, or after: devpilot delivery retry ${route.id}` : ''}`]);
     // Each failed job is classified and followed up in ci-failures.mjs. Only reading: nothing is merged, approved or re-run.
     const ci = await followChecks(ctx, provider, route, key, pr);
     if (pr.checks === 'failed' && !ci.read) notes.push(['checks', 'A required check of the pull request fails. Read its log, then add a task to correct it']);
@@ -582,10 +585,18 @@ async function describeAgain(ctx, provider, key) {
   const rec = ctx.state.prs[key]; if (!rec?.bodyPending || rec.state !== 'open' || deliveryRestriction(ctx.state)) return false;
   // A pull request someone else opened from the branch keeps its own description, and a service without the call keeps the first one.
   if (rec.adopted || typeof provider.updatePullRequest !== 'function') { ctx.store.transact((d) => { d.prs[key].bodyPending = null; }); return false; }
+  // The commits are pushed by now. A service that refuses or fails the update does not hold delivery (AD-5): the pull
+  // request says so with a notice, and the update is tried again, after a lasting refusal only once commits are added.
+  const df = rec.describeFailed?.head === rec.head ? rec.describeFailed : null;
+  if (df?.lasting || (df?.retryAt && Date.parse(df.retryAt) > ctx.now())) return false;
   const t = rec.tests; const text = describe(ctx, ctx.state, rec.commits, t ? { results: { length: t.count ?? t.executed + t.reused }, executed: t.executed, reused: t.reused } : null);
   safeDescription(ctx, text);
-  await provider.updatePullRequest(rec.id, text);
-  ctx.store.transact((d, emit) => { Object.assign(d.prs[key], { ...text, bodyPending: null }); emit('pr.described', { summary: `The description of pull request ${rec.id} names ${d.prs[key].items.join(', ')} now` }); });
+  try { await provider.updatePullRequest(rec.id, text); } catch (e) {
+    if (e.code !== 'PROVIDER') throw e; // ProviderError of the real services, and the simulated one's
+    ctx.store.transact((d, emit) => { d.prs[key].describeFailed = { head: rec.head, lasting: LASTING.has(e.kind), count: (df?.count ?? 0) + 1, error: clip(e.message, 300), at: nowIso(ctx.now()), ...(e.retryAfterMs ? { retryAt: nowIso(ctx.now() + e.retryAfterMs) } : {}) }; emit('pr.describe-failed', { key: `describe-failed:${key}:${rec.head}`, summary: `The description of pull request ${rec.id} could not be updated: ${clip(e.message, 300)}. Its commits are pushed, and delivery goes on` }); });
+    return false;
+  }
+  ctx.store.transact((d, emit) => { delete d.prs[key].describeFailed; Object.assign(d.prs[key], { ...text, bodyPending: null }); emit('pr.described', { summary: `The description of pull request ${rec.id} names ${d.prs[key].items.join(', ')} now` }); });
   return true;
 }
 
