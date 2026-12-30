@@ -281,9 +281,11 @@ export function applyAdoption(ctx, d, emit, a) {
   b.adoptions = [...(b.adoptions ?? []), { from, to: branch, head, lastSeen: b.lastSeen ?? null, approval: a.id, at }];
   Object.assign(b, { name: branch, lastSeen: head, hold: null, diverged: null });
   emit('branch.adopted', { key: `adopted:${a.id}`, summary: `Work continues on "${branch}" (was "${from}"), approved in ${a.id}. Verified work is checked again before its commit` });
-  for (const x of openBlockers(d)) if (BRANCH_CODES.has(x.code) || (!x.code && /^Work started on ".*", but the project is now on /.test(x.title))) resolveBlocker(ctx, d, emit, x.id, { resolution: `The branch was adopted in ${a.id}`, by: 'user' });
+  for (const x of openBlockers(d)) if (BRANCH_CODES.has(x.code) || legacyBranch(x)) resolveBlocker(ctx, d, emit, x.id, { resolution: `The branch was adopted in ${a.id}`, by: 'user' });
 }
 const BRANCH_CODES = new Set(['WRONG_BRANCH', 'BRANCH_DIVERGED']);
+/** A branch blocker saved by 0.2.3, which stored no code and told the user to switch back. */
+const legacyBranch = (x) => !x.code && /^Work started on ".*", but the project is now on /.test(x.title);
 
 /**
  * The branch notices of each pass: a diverged branch gets one blocker that names the command, before more work is done;
@@ -293,12 +295,15 @@ export function noticeBranch(ctx, d, emit) {
   const b = d.meta.branch; if (!b) return;
   const branch = ctx.git.branch();
   if (branch === b.name) {
-    for (const x of openBlockers(d)) if (BRANCH_CODES.has(x.code)) resolveBlocker(ctx, d, emit, x.id, { resolution: `"${branch}" is checked out again`, by: 'coordinator' });
+    for (const x of openBlockers(d)) if (BRANCH_CODES.has(x.code) || legacyBranch(x)) resolveBlocker(ctx, d, emit, x.id, { resolution: `Work continues on "${branch}"`, by: 'coordinator' });
     if (b.diverged) b.diverged = null;
     return;
   }
   // A refusal of a commit names the branch that was checked out then; on another branch it is out of date.
   for (const x of openBlockers(d)) if (x.code === 'WRONG_BRANCH' && !x.title.includes(`now on "${branch}"`)) resolveBlocker(ctx, d, emit, x.id, { resolution: `"${branch ?? 'no branch'}" is checked out now`, by: 'coordinator' });
+  // One saved by 0.2.3 says to switch back, which is not the only way: it is replaced by one that names what works here.
+  // With no branch checked out no notice replaces it, so it stays: verified work waits, and it says so.
+  if (branch) for (const x of openBlockers(d)) if (legacyBranch(x)) resolveBlocker(ctx, d, emit, x.id, { resolution: `Replaced by a notice that says what works on "${branch ?? 'no branch'}": ${branchWay(ctx, d, branch)}`, by: 'coordinator' });
   const v = b.diverged; if (!v || v.branch !== branch) return;
   const mine = v.blocker ? d.blockers[v.blocker] : null;
   // The user resolved the blocker for this branch at this HEAD: it is not opened again until the branch moves (BA-6).

@@ -201,7 +201,8 @@ function migrateCommits(ctx, d, emit) {
 function askToCommit(ctx, d, emit) {
   if (ctx.config.commits.auto || ctx.config.mode === 'advisory') return;
   for (const i of leaves(d.items)) {
-    if (!isVerified(i) || i.delivery !== 'none' || isCapability(i) || i.commitAnswer?.snapshot === i.snapshot) continue;
+    // A task whose content is already in commits DevPilot did not verify for it has nothing left to commit (ownershipWaits).
+    if (!isVerified(i) || i.delivery !== 'none' || isCapability(i) || i.commitAnswer?.snapshot === i.snapshot || i.contentIn?.commits?.length) continue;
     const snap = d.snapshots[i.snapshot]; if (!snap) continue;
     // A commit by the user counts as the task's commit only when it changes exactly the reviewed files to exactly the reviewed content.
     const last = snap.files.length && snap.base !== ctx.git.head() ? ctx.git.text(['log', '-n', '1', '--format=%H', 'HEAD', '--', snap.files[0]]) : null;
@@ -247,6 +248,8 @@ function ownershipWaits(ctx, d, emit) {
     // A held commit that holds the content gets its blocker: one that a commit hook changed and that was tested again has none
     // of its own yet, and the task would otherwise wait without a word. A blocker the user already resolved is not raised again.
     if (inside) for (const sha of commits) if (d.commits[sha]?.status === 'held' && !openBlockers(d).some((b) => b.source === 'commit-held' && b.commit === sha)) heldBlocker(ctx, d, emit, sha);
+    // The question whether to commit the task ends: nothing of it is left to commit. It is asked again if that changes.
+    if (inside) for (const a of Object.values(d.approvals)) if (a.status === 'pending' && a.kind === 'commit-task' && a.item === i.id) closeRequest(ctx, a, 'superseded', { note: `All of ${i.id}'s content is already in ${commits.map((c) => c.slice(0, 10)).join(', ')}; nothing is left to commit` });
     if (inside && i.contentIn?.commits?.join() !== commits.join()) { i.contentIn = { commits, at: nowIso(ctx.now()) }; emit('task.content-in', { item: i.id, commits, summary: `${i.id} is verified, and all of its content is already in ${commits.map((c) => c.slice(0, 10)).join(', ')}, which ${commits.length > 1 ? 'are not commits' : 'is not a commit'} DevPilot verified for it. It is not committed again` }); }
     else if (!inside && i.contentIn) delete i.contentIn;
   }

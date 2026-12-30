@@ -125,6 +125,10 @@ test('VF-1 follow-up: held commits that a formatter hook changed and that hold t
   }
   assert.match(effective(ctx.state, t1).label, /which is held; see its blocker$/);
   assert.match(heldBlockers(ctx).find((b) => b.commit === first.sha).title, /T1 was tested and reviewed again, and its content now differs from that commit/);
+  // Nothing of T1 is left to commit: no request to commit it stays open, and none is asked on the next pass.
+  const askCommit = () => Object.values(ctx.state.approvals).filter((a) => a.status === 'pending' && a.kind === 'commit-task' && a.item === 'T1');
+  assert.deepEqual(askCommit().map((a) => a.title), []);
+  await go(ctx, agents); assert.deepEqual(askCommit().map((a) => a.title), []);
   assert.equal(pushed(root), '', 'nothing reached the remote'); assert.equal(people.list().length, 0);
 });
 

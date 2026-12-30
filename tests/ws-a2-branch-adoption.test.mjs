@@ -75,6 +75,46 @@ test('T9 (a, j): after a typed adoption T1 is committed on the feature branch an
   assert.match(cli(root, 'status').stdout, /Adopted from "main" in A-\d+/);
 });
 
+test('T9 with 0.2.3: a branch blocker that 0.2.3 saved, which says to switch back, is replaced by one that names the adoption; the adoption then continues the work', async (t) => {
+  const { root, ctx } = await verifiedThenSwitched(t);
+  // The state as 0.2.3 left it: its branch blocker has no code and says to switch back, and nothing of the diverged notice exists.
+  const old = 'Work started on "main", but the project is now on "feature/existing". Switch back to continue.';
+  ctx.store.transact((d) => {
+    for (const b of Object.values(d.blockers)) if (b.status === 'open' && (b.code === 'WRONG_BRANCH' || b.code === 'BRANCH_DIVERGED')) { b.status = 'resolved'; b.resolution = 'not in 0.2.3'; }
+    const at = new Date(ctx.now()).toISOString(); // the fields as 0.2.3 saved them
+    d.blockers['B-90'] = { id: 'B-90', item: 'T1', kind: 'technical', title: old, evidence: '', source: 'commit', options: [], recommended: '', findings: [], decision: null, codes: [], affects: ['T2'], status: 'open', at, history: [{ at, event: 'opened' }], risks: ['1 other task(s) wait while it is open: T2'], owner: 'coordinator' };
+    delete d.meta.branch.diverged; delete d.meta.branch.adoptions;
+  });
+  const before = { approvals: Object.values(ctx.state.approvals).map((a) => [a.id, a.status]), findings: Object.values(ctx.state.findings).map((f) => [f.id, f.status]) };
+  reconcile(ctx);
+  const legacy = ctx.state.blockers['B-90']; assert.notEqual(legacy.status, 'open', 'the blocker of 0.2.3 is closed');
+  assert.match(legacy.resolution, /devpilot branch adopt/);
+  const now = openBlockers(ctx.state); assert.ok(now.some((b) => b.code === 'BRANCH_DIVERGED' && /devpilot branch adopt/.test(b.title)), JSON.stringify(now.map((b) => b.title)));
+  assert.ok(!now.some((b) => /Switch back/i.test(b.title)), 'no open blocker says to switch back');
+  const a = adopt(ctx); typed(ctx, a.id); reconcile(ctx);
+  assert.equal(ctx.state.meta.branch.name, 'feature/existing'); assert.equal(openBlockers(ctx.state).filter((b) => b.source === 'branch' || /Work started on/.test(b.title)).length, 0);
+  await drive(ctx); for (const x of Object.values(ctx.state.approvals)) if (x.status === 'pending' && x.kind === 'commit') typed(ctx, x.id); await drive(ctx);
+  assert.equal(git(root, 'merge-base', '--is-ancestor', ctx.state.items.T1.commit, 'feature/existing'), '');
+  assert.notEqual(ctx.state.items.T2.verification, 'none', 'the dependent task went on');
+  for (const [id, status] of before.approvals) assert.equal(ctx.state.approvals[id].status, status, id);
+  for (const [id, status] of before.findings) assert.equal(ctx.state.findings[id].status, status, id);
+});
+
+test('T9 with 0.2.3: with no branch checked out, the blocker that 0.2.3 saved stays, since no notice would replace it', async (t) => {
+  const { root, ctx } = await verifiedThenSwitched(t, { commits: { auto: false } });
+  const old = 'Work started on "main", but the project is now on "feature/existing". Switch back to continue.';
+  ctx.store.transact((d) => {
+    for (const b of Object.values(d.blockers)) if (b.status === 'open' && (b.code === 'WRONG_BRANCH' || b.code === 'BRANCH_DIVERGED')) { b.status = 'resolved'; b.resolution = 'not in 0.2.3'; }
+    const at = new Date(ctx.now()).toISOString();
+    d.blockers['B-90'] = { id: 'B-90', item: 'T1', kind: 'technical', title: old, evidence: '', source: 'commit', options: [], recommended: '', findings: [], decision: null, codes: [], affects: ['T2'], status: 'open', at, history: [{ at, event: 'opened' }], risks: [], owner: 'coordinator' };
+    delete d.meta.branch.diverged;
+  });
+  git(root, 'checkout', '-q', '--detach'); reconcile(ctx); reconcile(ctx);
+  assert.equal(ctx.state.blockers['B-90'].status, 'open', 'verified work waits, and a blocker still says so');
+  git(root, 'switch', '-q', 'feature/existing'); reconcile(ctx);
+  assert.notEqual(ctx.state.blockers['B-90'].status, 'open'); assert.ok(openBlockers(ctx.state).some((b) => b.code === 'BRANCH_DIVERGED'));
+});
+
 test('T9 (b, c): only a typed answer adopts, and a HEAD that moved since the request supersedes it', async (t) => {
   const { root, ctx } = await verifiedThenSwitched(t);
   const a = adopt(ctx);

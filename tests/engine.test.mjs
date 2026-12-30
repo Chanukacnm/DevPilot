@@ -207,7 +207,10 @@ test('a commit by the user counts for a task only when it is exactly the reviewe
     const ask = () => Object.values(ctx.state.approvals).find((x) => x.kind === 'commit-task'); assert.equal(ask()?.status, 'pending'); const snap = ctx.state.snapshots[ctx.state.items.T1.snapshot];
     git(root, 'checkout', snap.commit, '--', ...snap.files); if (extra) write(root, 'other.txt', 'x'); git(root, 'add', ...snap.files, ...(extra ? ['other.txt'] : [])); git(root, 'commit', '-q', '-m', 'mine');
     await advance(ctx);
-    if (extra) { assert.equal(ctx.state.items.T1.delivery, 'none'); assert.equal(ask().status, 'pending'); } else { assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.equal(ctx.state.items.T1.commit, git(root, 'rev-parse', 'HEAD')); assert.equal(ask().status, 'superseded');
+    // With another file in it, the commit is not T1's; but all of T1 is in it, so nothing of T1 is left to commit. The user's
+    // commit changes files of a task not committed yet, so it is held, and its blocker says why.
+    if (extra) { const head = git(root, 'rev-parse', 'HEAD'); assert.equal(ctx.state.items.T1.delivery, 'none'); assert.deepEqual(ctx.state.items.T1.contentIn?.commits, [head]); assert.equal(ask().status, 'superseded'); assert.match(ask().history.at(-1).note, /nothing is left to commit/);
+      assert.equal(ctx.state.commits[head].status, 'held'); assert.ok(openBlockers(ctx.state).some((x) => x.source === 'commit-held' && x.commit === head), 'the held commit has its blocker'); } else { assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.equal(ctx.state.items.T1.commit, git(root, 'rev-parse', 'HEAD')); assert.equal(ask().status, 'superseded');
       await advance(ctx); const sha = ctx.state.items.T1.commit; assert.ok(!Object.values(ctx.state.approvals).some((x) => x.kind === 'commit' && x.decision === sha && x.status === 'pending'), 'the adopted commit is not asked about again'); assert.equal(ctx.state.commits[sha].status, 'verified'); assert.equal(ctx.state.items.T1.workspace, '', 'its working copy is removed'); assert.ok(!fs.existsSync(path.join(root, '.devpilot', 'worktrees', 'T1'))); }
   }
 });
