@@ -83,11 +83,11 @@ const DEMOS = {
       write(config, 'plugins/installed_plugins.json', JSON.stringify({ plugins: { [OTHER]: [{ installPath: install }] } })); write(config, 'settings.json', JSON.stringify({ enabledPlugins: { [OTHER]: on } })); return { CLAUDE_CONFIG_DIR: config, DEVPILOT_MANAGED_DIR: path.join(config, 'managed') }; };
     for (const [name, competitor, on] of [['no other workflow plugin', false, true], ['the other plugin turned off', true, false], ['the other plugin left on', true, true]]) {
       const p = makeProject(life, { settings: { capabilities: { enabled: false } } }); const a = activate(p.ctx, { env: world(competitor, on) }); modes[a.mode] = name;
-      if (a.mode === 'INDEPENDENT_COEXISTENCE') { start(p.ctx, [task('T1')], { env: world(competitor, on) }); await drive(p.ctx); assert.equal(p.ctx.state.items.T1.cycle, 5); assert.equal(p.ctx.state.items.T1.delivery, 'committed'); }
-      say(`${a.mode}: ${name}${a.mode === 'INDEPENDENT_COEXISTENCE' ? '. A task still gets all five reviews and a verified commit' : ''}`);
+      if (a.mode === 'INDEPENDENT_COEXISTENCE') { start(p.ctx, [task('T1')], { env: world(competitor, on) }); await drive(p.ctx); assert.equal(p.ctx.state.items.T1.cycle, p.ctx.config.review.minReviews); assert.equal(p.ctx.state.items.T1.delivery, 'committed'); }
+      say(`${a.mode}: ${name}${a.mode === 'INDEPENDENT_COEXISTENCE' ? '. A task still gets its independent review and a verified commit' : ''}`);
     }
     const r2 = makeProject(life, { settings: { capabilities: { enabled: false } } }); start(r2.ctx, [task('T1')]); restrict(r2.ctx, { operation: 'commits', evidence: 'A hook of the organization refuses commits today' }); modes[r2.ctx.state.meta.activation.mode] = 'one operation refused';
-    await drive(r2.ctx); assert.equal(r2.ctx.state.items.T1.verification, 'verified'); assert.equal(r2.ctx.state.items.T1.delivery, 'none'); unrestrict(r2.ctx, 'commits'); await advance(r2.ctx); assert.equal(r2.ctx.state.items.T1.delivery, 'committed');
+    await drive(r2.ctx); assert.equal(r2.ctx.state.items.T1.verification, 'verified'); assert.equal(r2.ctx.state.items.T1.delivery, 'none'); unrestrict(r2.ctx, 'commits', { evidence: 'The hook of the organization allows commits again' }); await advance(r2.ctx); assert.equal(r2.ctx.state.items.T1.delivery, 'committed');
     say('CONFLICT_RESTRICTED: while commits were refused the task was verified and waited; then it was committed');
     assert.deepEqual(Object.keys(modes).sort(), ['CONFLICT_RESTRICTED', 'EXCLUSIVE', 'INDEPENDENT_COEXISTENCE', 'STANDALONE']);
     return { ...s, conflictSolved: conflict, modes: Object.keys(modes).sort() };
