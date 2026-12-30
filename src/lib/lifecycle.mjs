@@ -101,11 +101,23 @@ export const LABEL = {
   held: 'Delivery on hold', pr_open: 'PR open', merged: 'Completed', failed: 'Failed', interrupted: 'Interrupted',
 };
 
+/** What the commit that holds a verified task's content waits for, by what is recorded of it (VF-1). */
+// Ordered from the least cleared: with several commits, the one that holds the task back longest is named.
+const IN_COMMIT = { held: 'which is held', unexpected: 'which DevPilot did not make and has not checked or reviewed yet', none: 'which DevPilot has not checked or reviewed yet', evaluating: 'whose checks and review are running', excluded: 'which is left out of pull requests', included: 'which is included in delivery', 'in-target': 'which the target branch already holds', verified: 'which is verified' };
+const ORDER = Object.keys(IN_COMMIT);
+export function inCommitText(state, shas) {
+  const statusOf = (sha) => (IN_COMMIT[state?.commits?.[sha]?.status] ? state.commits[sha].status : 'none');
+  const sha = [...shas].sort((a, b) => ORDER.indexOf(statusOf(a)) - ORDER.indexOf(statusOf(b)))[0]; const status = statusOf(sha);
+  const blocker = status === 'held' && Object.values(state?.blockers ?? {}).some((b) => b.status === 'open' && b.source === 'commit-held' && b.commit === sha);
+  const where = shas.length > 1 ? `${shas.length} commits; commit ${sha.slice(0, 10)}` : `commit ${sha.slice(0, 10)}`;
+  return `Verified; its content is in ${where}, ${IN_COMMIT[status]}${blocker ? '; see its blocker' : ''}`;
+}
+
 /** One label and one group per task. group is one of: completed, verified, active, ready, waiting, blocked, failed, deferred. */
 export function effective(state, item, opts) {
   if (isVerified(item)) {
-    if (item.delivery === 'none' && item.inCommit?.sha) return { key: 'verified', label: `Verified; its content is in commit ${item.inCommit.sha.slice(0, 10)}, which waits for review`, group: 'verified' };
-    if (item.delivery === 'none' && item.contentIn?.commits?.length) return { key: 'verified', label: `Verified; its content is in commit ${item.contentIn.commits[0].slice(0, 10)}, which waits for review`, group: 'verified' };
+    if (item.delivery === 'none' && item.inCommit?.sha) return { key: 'verified', label: inCommitText(state, [item.inCommit.sha]), group: 'verified' };
+    if (item.delivery === 'none' && item.contentIn?.commits?.length) return { key: 'verified', label: inCommitText(state, item.contentIn.commits), group: 'verified' };
     const key = item.delivery === 'none' ? 'verified' : item.delivery;
     return { key, label: LABEL[key], group: item.delivery === 'merged' ? 'completed' : 'verified' };
   }
