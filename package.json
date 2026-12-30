@@ -1,6 +1,6 @@
 {
   "name": "devpilot-flow",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "private": true,
   "description": "DevPilot: AI-powered full-stack software engineering orchestration for Claude Code.",
   "type": "module",

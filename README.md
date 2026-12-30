@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.2.3" src="https://img.shields.io/badge/version-0.2.3-2878FF">
+  <img alt="Version 0.3.0, release candidate" src="https://img.shields.io/badge/version-0.3.0%20release%20candidate-2878FF">
   <img alt="Claude Code: tested with 2.1.223 and 2.1.351" src="https://img.shields.io/badge/Claude%20Code-tested%202.1.223%20%7C%202.1.351-8B5CF6">
   <img alt="Node.js 20.11 or later" src="https://img.shields.io/badge/Node.js-%E2%89%A5%2020.11-00A8C8">
   <img alt="Git 2.40 or later" src="https://img.shields.io/badge/Git-%E2%89%A5%202.40-00A8C8">
@@ -34,7 +34,7 @@ DevPilot is a Claude Code plugin for multi-agent, full-stack software developmen
 It turns requirements into structured, reviewed and tested software. It plans the work as requirements, architecture and dependency-aware tasks. It runs builder agents in parallel, and has every task reviewed by agents that did not write it. It runs only the checks a change can affect, and turns each verified task into its own commit, ready for a pull request. Repetitive engineering work is automated. Product decisions, approvals and what gets delivered stay with you.
 
 > [!NOTE]
-> **Release status.** Version 0.2.3 is verified for local and private use, on Windows 10. It is not yet a public release: there is no licence and no listing in a public plugin directory. The automated checks on GitHub now pass on `main` (see [verification and release status](#verification-and-release-status)). The design-first workflow, the VS Code extension and most of Phases 3 and 4 are **in development or planned**. Each capability below carries its status. Release 0.2.3 still uses its earlier name, **DevPilot Flow**, in some of its own messages in Claude Code; `main` says DevPilot throughout.
+> **Release status.** Version 0.3.0 is a release candidate: its automated tests pass and it reads projects saved by 0.2.3 (see [moving a project from 0.2.3](docs/updating.md#moving-a-project-from-023-to-this-version)), but it has not yet been installed or seen working in a real Claude Code session. Until it has, version 0.2.3 is the release verified for local and private use, on Windows 10, and "Available" below means available in 0.2.3. It is not yet a public release: there is no licence and no listing in a public plugin directory. The automated checks on GitHub now pass on `main` (see [verification and release status](#verification-and-release-status)). The design-first workflow, the VS Code extension and most of Phases 3 and 4 are **in development or planned**. Each capability below carries its status. Release 0.2.3 still uses its earlier name, **DevPilot Flow**, in some of its own messages in Claude Code; `main` says DevPilot throughout.
 
 ---
 
@@ -48,7 +48,7 @@ DevPilot puts a deterministic engine underneath Claude Code. **The engine decide
 |---|---|
 | Describe the goal, or point it at requirement documents or existing code | Writes the requirements, chooses or keeps the technology stack, designs the architecture and plans the tasks, with an independent check of each step |
 | Answer one list of questions and approve the plan | Builds independent tasks in parallel in your working tree, on the branch you have checked out; tasks whose files overlap run one after the other (in development; release 0.2.3 gives each task its own Git working copy) |
-| Answer decisions and blockers when they come up | Reviews each task in five independent cycles, fixes findings, runs the affected checks |
+| Answer decisions and blockers when they come up | Reviews each task independently (from 0.3.0 one clean review verifies it; 0.2.3 runs five cycles), fixes findings, runs the affected checks |
 | Review and merge pull requests, if you turn them on | Commits each verified task, queues commits for the next pull request, and keeps going between turns |
 
 DevPilot never approves for you, never merges, never force-pushes, and does not change Claude Code's permissions. Approvals count only when you type them.
@@ -90,7 +90,7 @@ flowchart TD
     G3 --> P["Implementation plan:<br/>epics, stories, tasks, micro-tasks"]
     P --> G4{{"You approve"}}
     G4 --> B["Full-stack implementation:<br/>agents in parallel"]
-    B --> RV["Five independent review cycles"]
+    B --> RV["Independent reviews"]
     RV --> T["Affected checks and regression tests"]
     T --> C["One verified commit per task"]
     C --> PR["Pull request from the delivery queue"]
@@ -106,7 +106,7 @@ Dashed steps are **in development**; in that workflow a UI design stage runs onl
 1. **Prepare.** For a new project, an analyst writes the requirements, a stack advisor and an architect design the system, and a planner breaks the work into tasks. For an existing project, the code is studied first, its stack and conventions are kept, and only missing parts are designed.
 2. **Approve.** You get one list of questions, each with a recommendation, and approve by typing, for example `approve A-3`.
 3. **Build in parallel.** The scheduler starts every task whose dependencies are done, as long as workers are free and no other running task owns the same files. On `main` (in development), builders work in the project folder on the checked-out branch; DevPilot creates no branch, and separate working copies are used only after your typed approval ([branches and parallel work](docs/branches-and-workers.md)). In release 0.2.3, each builder works in its own Git working copy.
-4. **Review, fix, test.** Reviewers that did not build the task look at it in five cycles. A fixer corrects findings; the next cycle looks only at the fix and what it affects. The engine runs the affected checks itself.
+4. **Review, fix, test.** Reviewers that did not build the task look at it: from 0.3.0 one clean review verifies it, with more reviews only for findings and changes (0.2.3 runs five cycles). A fixer corrects findings; the next review looks only at the fix and what it affects. The engine runs the affected checks itself.
 5. **Commit.** A task is verified when its last review was clean on exactly the current content, its criteria are met, no blocking finding is open, every affected check passed and no secret was added. It then becomes one commit.
 6. **Deliver.** With pull requests on, verified commits go to a queue. There is at most one open pull request per route. Development continues meanwhile; the next pull request is created after the open one is merged.
 
@@ -225,7 +225,7 @@ Status: **Available** = in release 0.2.3, seen working in a real Claude Code ses
 
 | Capability | Status |
 |---|---|
-| Five independent review cycles per task | Available |
+| Independent reviews per task: five cycles in 0.2.3; from 0.3.0 one clean review, and more only for findings and changes | Available (five cycles); release candidate 0.3.0 (one clean review) |
 | Re-reviews that look only at a fix and what it affects | Available |
 | Change-aware test selection and reuse of valid results | Available |
 | Regression check of combined tasks; every check before delivery | Available |
@@ -497,7 +497,7 @@ Continuation is on by default; `continuation.enabled` turns it off. Credentials 
 <details>
 <summary><strong>Review cycles and change-aware testing in detail</strong></summary>
 
-Each task gets `review.cycles` review cycles, five by default, always by agents that did not build it and cannot change files. Cycle 1 is a full review by `code-reviewer`. Later cycles review only what changed; a cycle in which nothing changed is a short confirmation with one focus. A change in a sensitive area is reviewed with its dependent files. Fixed responsibilities for each cycle, as in this table, are in development and tested with scripted agents:
+Each task needs at least `review.minReviews` independent reviews, 1 by default from 0.3.0, and is escalated after `review.maxRounds` rounds, 8 by default, while findings remain. Release 0.2.3 and projects set up with it use `review.cycles`, five by default, which later versions read as the older name. Reviews are always by agents that did not build the task and cannot change files. The first is a full review by `code-reviewer`. Later reviews read only what changed; a cycle in which nothing changed is a short confirmation with one focus. A change in a sensitive area is reviewed with its dependent files. Fixed responsibilities for each cycle, as in this table, are in development and tested with scripted agents:
 
 | Cycle | Reviewer | What it looks at |
 |---|---|---|
@@ -617,7 +617,7 @@ All figures come from an internal benchmark whose scripts are not in this reposi
 A run on the 0.2.3 code gave identical counts and sizes; its times were 11 to 15 % longer on a busier machine. With real agents, which take minutes, the shares will differ. No token, cost or productivity figure is claimed: Claude Code does not report token use to plugins.
 
 > [!CAUTION]
-> Five review cycles with separate agents cost time and tokens. For a change of a few lines, plain Claude Code is faster. DevPilot pays off when there are several tasks, when mistakes are expensive, or when work should go on while you do something else.
+> Independent reviews with separate agents cost time and tokens (five cycles in 0.2.3; from 0.3.0 one clean review, more only for findings and changes). For a change of a few lines, plain Claude Code is faster. DevPilot pays off when there are several tasks, when mistakes are expensive, or when work should go on while you do something else.
 
 ## Feature status
 
@@ -668,8 +668,8 @@ Each line with its evidence: [verification status](docs/verification-status.md).
 
 | | |
 |---|---|
-| Release | 0.2.3 |
-| Automated tests | 396 of 396 passed on the code now on `main` in a full local run on Windows 10, Node.js 22.21.1, and in a Linux container with Node.js 20 |
+| Release | 0.2.3 (verified); 0.3.0 release candidate, not yet installed or seen in a real Claude Code session |
+| Automated tests | The full suite passed on the release candidate in a local run on Windows 10 with Node.js 22.21.1. GitHub Actions runs it on Windows, Ubuntu and macOS with Node.js 20, 22 and 24 for every pull request and for `main` |
 | Demonstrations | Six scripted end-to-end demonstrations passed: `node examples/demo/run-demo.mjs` |
 | Independent review | Acceptance audits of security, core engine, Git and delivery, and requirements; seven review rounds of the session guard |
 | GitHub Actions | All nine jobs (Windows, Ubuntu and macOS with Node.js 20, 22 and 24) pass on `main`. The earlier runs failed for three reasons, all fixed: the capability sandbox on Node.js 20, line ends on Windows checkouts, and a start-time comparison in one test on macOS and Linux |

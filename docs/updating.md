@@ -2,7 +2,7 @@
 
 ## Install from a release file
 
-1. Compare the checksum with the one you were given. PowerShell: `Get-FileHash devpilot-flow-0.2.3.zip`. macOS and Linux: `shasum -a 256 devpilot-flow-0.2.3.zip`.
+1. Compare the checksum with the one you were given. PowerShell: `Get-FileHash devpilot-flow-0.3.0.zip`. macOS and Linux: `shasum -a 256 devpilot-flow-0.3.0.zip`.
 2. Unpack it into a folder that stays, for example `devpilot-flow`.
 3. In Claude Code: `/plugin marketplace add <folder>`, then `/plugin install devpilot@devpilot-local`.
 4. Start a new session and run `/devpilot:doctor`.
@@ -18,8 +18,13 @@ Project data is in each project's `.devpilot` folder and is not touched. A newer
 1. Let the work come to rest: `/devpilot:pause`, then wait until `devpilot status` shows no agent working and no background process. Tasks in separate working copies (`.devpilot/worktrees`) should be committed or finished first; see step 6.
 2. Make a backup of the project's `.devpilot` folder: copy it to a folder outside the project while nothing of DevPilot runs. Note the commit the branch is at (`git rev-parse HEAD`).
 3. Update the plugin as above and start a new session. Run `/devpilot:doctor`, then `devpilot status`.
-4. The saved state is migrated once, when this version first reads it. Nothing in Git is changed by the migration. A commit that the earlier version would have delivered on your approval alone is checked again: one with DevPilot lines (`DevPilot-Task:` and the like) whose content was not reviewed is held, and one you approved is tested and reviewed before it is delivered (a task `IN-n`). An open pull request that holds such a commit gets a notice. If the project's work started on another branch than the one checked out, DevPilot asks whether to continue on the checked-out branch.
-5. Resume with `/devpilot:resume`. `devpilot blockers` and `devpilot delivery` show what waits and why.
+4. The saved state is migrated once, when this version first reads it. Nothing in Git is changed by the migration. A commit that the earlier version would have delivered on your approval alone is checked again: one with DevPilot lines (`DevPilot-Task:` and the like) whose content was not reviewed is held, and one you approved is tested and reviewed before it is delivered (a task `IN-n`). An open pull request that holds such a commit gets a notice.
+   If the project's work started on another branch than the one now checked out, for example because the branch was switched after the project was set up, work simply continues there when that branch holds every commit DevPilot saw, and `devpilot status` says so. Otherwise verified work is not committed, and `devpilot status`, `/devpilot:doctor` and a blocker say so. A blocker that 0.2.3 saved, which says to switch back, is replaced by one that says what works on the checked-out branch, usually `devpilot branch adopt`. To continue on the checked-out branch:
+   1. Run `devpilot branch adopt`. It shows where the two branches meet, the commits on the checked-out branch that DevPilot did not make, and the pull requests that are open, and asks for your approval.
+   2. Type `approve A-n` in the chat, with the number it gave. Only a typed answer counts.
+   
+   DevPilot creates and switches no branch. Tasks, approvals, findings, restrictions and the saved history are kept. Verified work is checked again before it is committed on the adopted branch, with its checks run again where the content they cover changed, and each commit holds exactly the reviewed content. Commits on that branch that DevPilot did not make are kept out of delivery until you decide about them. The adoption is refused for a branch that is a pull request target, a detached HEAD, a merge, rebase, cherry-pick or revert in progress, a pull request that is being created, or a branch that does not hold DevPilot's unmerged commits.
+5. Resume with `/devpilot:resume`. If it says that another session is coordinating the project and that session has ended, use `/devpilot:resume takeover`. `devpilot blockers` and `devpilot delivery` show what waits and why.
 6. To go back to 0.2.3, pause again and choose one way:
    - **Restore the backup** of step 2: replace `.devpilot` with it, then install 0.2.3 as described below. Commits this version made since the update stay in your branch; 0.2.3 reports them as commits it did not make and may hold its own delivery behind them. A task that 0.2.3 had in a separate working copy and that this version has since committed has lost that copy: 0.2.3 reports "not a git repository" for it in a blocker.
    - **Keep the state of this version.** 0.2.3 reads it, because the format number is unchanged. It delivers only commits of its own verified tasks and does not deliver a commit that this version holds or is still checking. A task `IN-n` is an ordinary task to 0.2.3, so it asks you to approve the changed plan.
