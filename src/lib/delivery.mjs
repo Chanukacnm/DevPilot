@@ -510,8 +510,17 @@ async function follow(ctx, provider, route, key) {
     if (pr.headSha && pr.headSha !== rec.head && pr.headSha !== rec.amending?.tip && rec.pushes) notes.push(['source', 'Someone pushed to the branch of the open pull request. DevPilot leaves it as it is and checks the content again after the merge']);
     if (pr.review === 'changes_requested') notes.push(['changes', `A reviewer asked for changes. Add a task for them. When it is verified, ${configApproval(ctx, ctx.state, route) ? 'it is added to the pull request by itself' : `run: devpilot delivery amend ${key}`}`]);
     if (pr.mergeable === false) notes.push(['conflict', `The pull request conflicts with ${route.target}. A person has to decide how to combine them`]);
-    // One passing failure is only tried again; a lasting refusal, or a second failure in a row, is said.
-    const df = rec.bodyPending && rec.describeFailed; if (df && (df.lasting || df.count > 1)) notes.push(['description', `Its description could not be updated (${df.error}), so it may not name every task in it. The commits are pushed. DevPilot tries again${df.lasting ? ` when commits are added to it, or after: devpilot delivery retry ${route.id}` : ''}`]);
+    // One passing failure is only tried again; a lasting refusal, or a second failure in a row, is said, with when it is tried
+    // again as things are now (AD-5). A failure for an older head is tried again in this pass: a notice already raised stays as
+    // it is until that try has an answer, and none is raised for it.
+    const df = rec.bodyPending && rec.describeFailed; const paused = deliveryRestriction(ctx.state); const current = df?.head === rec.head;
+    const raised = rec.notified?.description?.text;
+    if (df && !current && !paused && raised) notes.push(['description', raised]);
+    else if (df && (df.lasting || df.count > 1) && (current || paused)) {
+      const after = df.lasting && current ? ` when commits are added to it, or after: devpilot delivery retry ${route.id}` : '';
+      const when = paused ? ` once ${restrictionText(paused)} is no longer in force${after ? `, and then${after}` : ''}` : after;
+      notes.push(['description', `Its description could not be updated (${df.error}), so it may not name every task in it. The commits are pushed. DevPilot tries again${when}`]);
+    }
     // Each failed job is classified and followed up in ci-failures.mjs. Only reading: nothing is merged, approved or re-run.
     const ci = await followChecks(ctx, provider, route, key, pr);
     if (pr.checks === 'failed' && !ci.read) notes.push(['checks', 'A required check of the pull request fails. Read its log, then add a task to correct it']);
@@ -554,13 +563,16 @@ async function follow(ctx, provider, route, key) {
  */
 function noticesOf(ctx, route, key, notes, head, url) {
   const raised = ctx.state.prs[key].notified ?? {};
-  const gone = Object.entries(raised).filter(([k, v]) => !notes.some(([n]) => n === k) || (k === 'checks' && v?.head && v.head !== head));
+  // A description notice whose text no longer holds, after commits were added or a restriction began or ended, is replaced (AD-5).
+  // One raised before its text was kept counts as changed.
+  const changedText = (k, v) => k === 'description' && v?.text !== notes.find(([n]) => n === k)?.[1];
+  const gone = Object.entries(raised).filter(([k, v]) => !notes.some(([n]) => n === k) || (k === 'checks' && v?.head && v.head !== head) || changedText(k, v));
   const fresh = notes.filter(([k]) => !raised[k] || gone.some(([g]) => g === k));
   if (!gone.length && !fresh.length) return;
   ctx.store.transact((d, emit) => {
     const r = d.prs[key]; r.notified ??= {};
-    for (const [k, v] of gone) { const b = v?.blocker ? d.blockers[v.blocker] : null; if (b?.status === 'open') resolveBlocker(ctx, d, emit, b.id, { resolution: k === 'checks' && notes.some(([n]) => n === k) ? 'The pull request has a new head' : 'The service no longer reports it', by: 'delivery' }); delete r.notified[k]; }
-    for (const [k, text] of fresh) { const b = addBlocker(ctx, d, emit, { kind: 'external', title: `${r.title}: ${text}`, source: 'delivery', evidence: url, recommended: text }); b.route = route.id; b.pr = key; r.notified[k] = { at: nowIso(ctx.now()), blocker: b.id, head }; }
+    for (const [k, v] of gone) { const b = v?.blocker ? d.blockers[v.blocker] : null; if (b?.status === 'open') resolveBlocker(ctx, d, emit, b.id, { resolution: !notes.some(([n]) => n === k) ? 'The service no longer reports it' : k === 'checks' ? 'The pull request has a new head' : 'Replaced by a notice that says what holds now', by: 'delivery' }); delete r.notified[k]; }
+    for (const [k, text] of fresh) { const b = addBlocker(ctx, d, emit, { kind: 'external', title: `${r.title}: ${text}`, source: 'delivery', evidence: url, recommended: text }); b.route = route.id; b.pr = key; r.notified[k] = { at: nowIso(ctx.now()), blocker: b.id, head, ...(k === 'description' ? { text } : {}) }; }
   });
 }
 

@@ -17,6 +17,7 @@ import { resolveBlocker } from '../src/lib/blockers.mjs';
 import { applyPlan } from '../src/lib/plan.mjs';
 import { notices } from '../src/lib/notify.mjs';
 import { reconcile } from '../src/lib/engine.mjs';
+import { restrict, unrestrict } from '../src/lib/activation.mjs';
 import { namingViolations } from '../src/lib/policy-rules.mjs';
 
 let time = Date.now();
@@ -306,4 +307,34 @@ test('AD-5: a description update the service refuses after the push does not hol
   assert.equal(calls, before, 'not asked again before its Retry-After');
   refuse = null; wait = null; time += 3_600_000; await deliver(flaky); await deliver(flaky);
   assert.ok(!rec().bodyPending, 'written after the wait'); assert.equal(route().hold, null); assert.ok(!notice());
+});
+
+test('AD-5 follow-up: the description notice says what holds now, during a restriction and after commits were added', async (t) => {
+  const { ctx, provider, go, deliver } = setup(t); configure(ctx);
+  const flaky = new Proxy(provider, { get(target, prop) { return prop === 'updatePullRequest' ? async () => { throw new ProviderError('forbidden', 'the service refused (forbidden)', { status: 403 }); } : target[prop]; } });
+  start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await go({}, { provider: flaky });
+  const key = Object.keys(ctx.state.prs)[0]; const rec = () => ctx.state.prs[key];
+  const open = () => Object.values(ctx.state.blockers).filter((b) => b.status === 'open' && /description could not be updated/.test(b.title));
+  await deliver(flaky); assert.equal(open().length, 1); assert.match(open()[0].title, /when commits are added to it, or after: devpilot delivery retry main$/);
+  const first = open()[0].id;
+  // While a restriction is in force, nothing is tried, and the notice says when it is: a lasting refusal still needs new
+  // commits or a retry after the restriction ends.
+  restrict(ctx, { operation: 'pull-requests', evidence: 'HTTP 403: pull request updates are not allowed for this token' });
+  let calls = 0; const counted = new Proxy(flaky, { get(target, prop) { return prop === 'updatePullRequest' ? async (...a) => { calls++; return target.updatePullRequest(...a); } : target[prop]; } });
+  await deliver(counted); assert.equal(open().length, 1, 'one notice, not two');
+  assert.match(open()[0].title, /DevPilot tries again once .*pull-requests.* is no longer in force, and then when commits are added to it, or after: devpilot delivery retry main$/);
+  assert.notEqual(open()[0].id, first); assert.equal(ctx.state.blockers[first].status, 'resolved'); assert.match(ctx.state.blockers[first].resolution, /Replaced by a notice that says what holds now/);
+  // The restriction ends with the same head: nothing is tried, as the notice said, and it says what holds now.
+  unrestrict(ctx, 'pull-requests', { evidence: 'Updates work again' });
+  await deliver(counted); assert.equal(calls, 0, 'a lasting refusal is not tried again only because the restriction ended');
+  assert.equal(open().length, 1); assert.match(open()[0].title, /DevPilot tries again when commits are added to it, or after: devpilot delivery retry main$/);
+  // Commits were added since the refusal (its head is older): during a restriction the notice names only the restriction.
+  ctx.store.transact((d) => { d.prs[key].describeFailed.head = '0'.repeat(40); });
+  restrict(ctx, { operation: 'pull-requests', evidence: 'HTTP 403 again' });
+  await deliver(counted); assert.equal(calls, 0); assert.match(open()[0].title, /DevPilot tries again once .*pull-requests.* is no longer in force$/);
+  // Without a restriction it is tried at once; the notice stays as it is until that try has an answer.
+  const kept = open()[0].id; unrestrict(ctx, 'pull-requests', { evidence: 'Updates work again' });
+  await deliver(counted); assert.equal(calls, 1, 'tried again for the current head'); assert.equal(rec().describeFailed.head, rec().head, 'and refused again');
+  assert.equal(open().length, 1); assert.equal(open()[0].id, kept, 'not resolved and raised again in the same pass');
+  await deliver(counted); assert.equal(open().length, 1); assert.match(open()[0].title, /DevPilot tries again when commits are added to it, or after: devpilot delivery retry main$/);
 });

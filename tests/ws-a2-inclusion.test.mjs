@@ -9,6 +9,7 @@ import { approveAll, defaults, drive, git, makeProject, read, start, task, write
 import { simulatedPeople } from '../src/providers/simulated.mjs';
 import { requestApproval } from '../src/lib/approvals.mjs';
 import { reconcile } from '../src/lib/engine.mjs';
+import { effective } from '../src/lib/lifecycle.mjs';
 
 let time = Date.now();
 const settings = (more = {}) => ({ delivery: { provider: 'simulated', authorized: true, pollSeconds: 5, backoffSeconds: 1, routes: [{ id: 'main', target: 'main' }] }, ...more });
@@ -103,6 +104,28 @@ test('formatter: a pre-commit hook that formats only the task\'s file is verifie
   assert.match(git(root, 'show', `${t1.commit}:src/t1.mjs`), /\/\/ formatted/); assert.equal(git(root, 'rev-list', '--count', 'main..HEAD'), '1');
   assert.ok(reviews >= 2, 'reviewed again'); assert.equal(heldBlockers(ctx).filter((b) => b.status === 'open').length, 0); assert.equal(pending(ctx).length, 0);
   assert.ok(people.list().length >= 1);
+});
+
+test('VF-1 follow-up: held commits that a formatter hook changed and that hold the task\'s content each say why, so the task does not wait silently', async (t) => {
+  const { root, ctx, people } = setup(t, { more: { commits: { auto: false } } });
+  hook(root, 'pre-commit', "[ -f src/t1.mjs ] && echo '// formatted' >> src/t1.mjs && git add src/t1.mjs; exit 0");
+  start(ctx, [task('T1')]);
+  // The second review, the one after the hook, asks for a note: the content verified again then differs from the hook's commit.
+  let reviews = 0;
+  const agents = { reviewer: (a) => { reviews++; const r = defaults.reviewer(a); if (reviews === 2) { r.verdict = 'changes_requested'; r.findings = [{ severity: 'medium', title: 'src/t1.mjs: add a note', expected: 'a note', actual: 'none', evidence: 'src/t1.mjs:1' }]; } return r; },
+    fixer: (a) => { fs.appendFileSync(path.join(a.dir, 'src/t1.mjs'), '// note\n'); return defaults.fixer(a); } };
+  await go(ctx, agents); approveAll(ctx); await go(ctx, agents);
+  const first = commits(ctx).find((c) => c.status === 'held' && c.reverify === 'T1'); assert.ok(first, JSON.stringify(commits(ctx)));
+  approveAll(ctx); await go(ctx, agents);
+  const t1 = ctx.state.items.T1; assert.equal(t1.verification, 'verified'); assert.equal(t1.delivery, 'none');
+  assert.ok(t1.contentIn?.commits?.includes(first.sha), JSON.stringify(t1));
+  for (const sha of t1.contentIn.commits) {
+    assert.equal(ctx.state.commits[sha].status, 'held');
+    assert.ok(heldBlockers(ctx).some((b) => b.status === 'open' && b.commit === sha), `${sha.slice(0, 10)} has an open blocker that says why it is held`);
+  }
+  assert.match(effective(ctx.state, t1).label, /which is held; see its blocker$/);
+  assert.match(heldBlockers(ctx).find((b) => b.commit === first.sha).title, /T1 was tested and reviewed again, and its content now differs from that commit/);
+  assert.equal(pushed(root), '', 'nothing reached the remote'); assert.equal(people.list().length, 0);
 });
 
 test('unchanged mismatch: a hook that changes every commit gives one commit, one record and one blocker, however many passes follow', async (t) => {

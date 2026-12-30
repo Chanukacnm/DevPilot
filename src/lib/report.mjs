@@ -18,6 +18,7 @@ import { ciText, ciView } from './ci-failures.mjs';
 import { classText, flakyChecks } from './test-reliability.mjs';
 import { isUnresolved, lineOf, reviewStatus, stageFindings, stageFindingsText, stageFindingsView } from './stage-findings.mjs';
 import { branchText, branchView } from './branch-policy.mjs';
+import { configApproval, configFor } from './delivery-config.mjs';
 
 const pct = (a, b) => (b ? Math.floor((a / b) * 1000) / 10 : 0); // rounded down, so 100 % always means all of it
 const ago = (ctx, iso) => { const m = Math.max(0, Math.round((ctx.now() - Date.parse(iso)) / 60_000)); return m < 1 ? 'now' : m < 60 ? `${m} min` : m < 2880 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.round(m / 1440)} days`; };
@@ -227,6 +228,30 @@ export function performanceText(m) {
   ].join('\n');
 }
 
+/**
+ * How a route delivers now (VF-3). A new pull request is opened by itself whenever delivery is on; the typed approval of the
+ * delivery configuration (delivery-config.mjs) adds that later verified commits go into the open one without an approval each.
+ * A route that passes merged work on from another route's target pushes nothing of the checked-out branch.
+ */
+function autoOf(ctx, d, route) {
+  // What cannot be read is not guessed: the route then shows no such line.
+  let branch; try { branch = ctx.git.branch() || null; } catch { return { auto: null, kind: null, how: null }; }
+  let a = null; let earlier = null;
+  try { a = configApproval(ctx, d, route); earlier = a ? null : configFor(ctx, d, route, branch); } catch { a = null; earlier = null; }
+  const routes = ctx.config.delivery.routes; const remote = ctx.config.delivery.remote;
+  const relay = !!route.source && routes.some((x) => x.id !== route.id && x.target === route.source);
+  if (relay) return { auto: null, kind: 'relay', how: `passes work merged into "${route.source}" on to "${route.target}"` };
+  // The same refusals as when a pull request would be opened (delivery.mjs sourceBranch): said before an attempt, not after.
+  if (!branch) return { auto: null, kind: 'none', how: 'nothing is delivered: no branch is checked out' };
+  if (route.source && route.source !== branch) return { auto: null, kind: 'other-branch', how: `delivers only from "${route.source}", and "${branch}" is checked out` };
+  const targetOf = routes.find((x) => x.target === branch);
+  if (targetOf) return { auto: null, kind: 'none', how: `nothing is delivered from "${branch}": it is the target of route ${targetOf.id}, and DevPilot never pushes a target. Check out your own branch` };
+  if (a) return { auto: { source: a.items.source, target: a.items.target, remote: a.items.remote, approval: a.id }, kind: 'auto', how: `automatic: verified commits of "${a.items.source}" go to "${a.items.target}" on ${a.items.remote}, into a new pull request or the open one (approved in ${a.id})` };
+  let url = null; try { url = ctx.git.try(['remote', 'get-url', remote]); } catch { url = null; }
+  if (!url) return { auto: null, kind: 'none', how: `nothing is delivered: the remote "${remote}" has no address` };
+  const why = earlier ? 'the approved delivery configuration no longer matches this repository\'s remote' : 'no approved delivery configuration covers the checked-out branch';
+  return { auto: null, kind: 'manual', how: `to "${route.target}": a new pull request is opened by itself, but later verified commits go into an open one only with "devpilot delivery amend", because ${why}. To add them by themselves: devpilot delivery setup` };
+}
 /** Everything a screen shows, from one read of the state. The terminal, the dashboard and the reports all use it. */
 export function overview(ctx, d = ctx.state) {
   const p = progress(ctx, d); const cap = capacity(ctx, d); const now = ctx.now(); const c = d.meta.coordinator;
@@ -254,7 +279,7 @@ export function overview(ctx, d = ctx.state) {
     branch: branchView(ctx, d), // the checked-out branch and the pull request targets, shown apart (BR-1)
     blockers: openBlockers(d).map((b) => blockerView(ctx, b, d)).map(({ id, item, title, kind, options, recommended, affects, at, risks, owner, stale, touchedAt, class: cls, rootCause, evidence, choices, affected, alternatives, risk }) => ({ id, item, title, kind, options, recommended, affects, at, risks, owner, stale, touchedAt, class: cls, rootCause, evidence: clip(evidence ?? '', 500), choices, affected, alternatives, risk })),
     approvals: pending, decisions: decisionViews(d).map(({ id, alias, aliases, state, question, status, recommended, answer, approval, risks, consequences, authority, approvalEvidence, affected, supersedes, supersededBy, provenance }) => ({ id, alias, aliases, state, question, status, recommended, answer, approval, risks, consequences, authority, approvalEvidence, affected, supersedes, supersededBy, provenance })),
-    delivery: { enabled: !!p.delivery, routes: ctx.config.delivery.routes.map((r) => ({ id: r.id, target: r.target, hold: d.routes[r.id]?.hold?.reason ?? null, error: d.routes[r.id]?.error ?? null, waiting: d.routes[r.id]?.waiting ?? null, active: d.routes[r.id]?.active ?? null })), prs, queued: tasks.filter((t) => ['committed', 'queued'].includes(t.key)).map((t) => t.id) },
+    delivery: { enabled: !!p.delivery, routes: ctx.config.delivery.routes.map((r) => ({ id: r.id, target: r.target, hold: d.routes[r.id]?.hold?.reason ?? null, error: d.routes[r.id]?.error ?? null, waiting: d.routes[r.id]?.waiting ?? null, active: d.routes[r.id]?.active ?? null, ...(p.delivery ? autoOf(ctx, d, r) : { auto: null, kind: null, how: null }) })), prs, queued: tasks.filter((t) => ['committed', 'queued'].includes(t.key)).map((t) => t.id) },
     capabilities: { enabled: ctx.config.capabilities.enabled, list: caps.map(({ id, name, type, version, status, uses, worked, failed, reason, at, versions, saved }) => ({ id, name, type, version, status, uses, worked, failed, reason, at, versions: (versions ?? []).map((v) => ({ version: v.version, status: v.status, hash: v.hash?.slice(0, 10) })), saved: saved ?? null })), patterns: Object.values(d.patterns ?? {}).map(({ id, name, count, capability, status }) => ({ id, name, count, capability, status })) },
     design: designOverview(ctx, d),
     readiness: readinessRecord(ctx, d, { release: releaseReadiness(ctx, d, p, tests), rows: p.rows }), phases: phaseProgress(ctx, d, { rows: p.rows }), ci: ciView(d),
@@ -287,6 +312,7 @@ export function statusText(ctx, { p = null, plain = false } = {}) {
   if (p.total) out.push(['active', 'ready', 'waiting', 'blocked', 'failed', 'deferred'].filter((k) => p[k]).map((k) => `${p[k]} ${k}`).join(', ') || 'Nothing open');
   if (p.total) out.push(`Being fixed ${p.fixing}, being tested ${p.testing}, verified commits ${p.verifiedCommits}`);
   if (p.delivery) out.push(`Delivered ${p.delivery.delivered}, in an open pull request ${p.delivery.inReview}, queued ${p.delivery.queued}`);
+  if (o.delivery.enabled) for (const r of o.delivery.routes.filter((x) => x.how)) out.push(`Route ${r.id}: ${r.how}`);
   for (const r of o.delivery.routes.filter((x) => x.waiting && !x.active && !x.hold && !x.error)) out.push(`Route ${r.id} is ${r.waiting}`);
   if (p.total) { const r = o.release; out.push(`Release readiness: ${r.met} of ${r.of} conditions met${r.ready ? ', ready' : `. Not yet: ${r.conditions.filter((c) => !c.met).map((c) => c.text).join('; ')}`}`); }
   const t = o.tests; const regression = t.retest.length + t.rerun.length;

@@ -1,5 +1,6 @@
 // What the views say while a first review runs (VF-2), what a verified task whose content is in a commit DevPilot has not
-// verified waits for (VF-1), and that "devpilot resume" shows every open question in full again. Synthetic projects only.
+// verified waits for (VF-1), that "devpilot resume" shows every open question in full again, and whether delivery is
+// automatic, from which branch to which target (VF-3). Synthetic projects only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -7,9 +8,10 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import { drive, makeProject, start, task } from './helpers.mjs';
-import { advance } from '../src/lib/engine.mjs';
-import { overview } from '../src/lib/report.mjs';
+import { approveAll, drive, makeProject, start, task } from './helpers.mjs';
+import { advance, reconcile } from '../src/lib/engine.mjs';
+import { overview, statusText } from '../src/lib/report.mjs';
+import { requestDeliveryConfig } from '../src/lib/delivery-config.mjs';
 import { effective } from '../src/lib/lifecycle.mjs';
 import { holdTask } from '../src/lib/commit.mjs';
 
@@ -88,4 +90,35 @@ test('"devpilot resume" shows every open question in full again, in the same ses
   assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /Run: devpilot next/);
   assert.deepEqual((await advance(ctx)).unseen.sort(), first.unseen.sort(), 'shown in full again after the resume');
   assert.deepEqual((await advance(ctx)).unseen, []);
+});
+
+test('VF-3: the views say whether delivery is automatic, and from which branch to which target', async (t) => {
+  const delivery = { provider: 'simulated', authorized: true, pollSeconds: 5, backoffSeconds: 1, routes: [{ id: 'main', target: 'main' }] };
+  const { ctx } = makeProject(t, { remote: true, branch: 'feature', settings: { delivery } }); start(ctx, [task('T1')]);
+  const views = () => { const o = JSON.parse(JSON.stringify(overview(ctx))); return { o, text: statusText(ctx), vs: flat(model.deliveryNodes(o)).find((n) => n.id === 'route-auto/main'), page: drawPage(o)['Pull requests'] }; };
+  let v = views(); assert.equal(v.o.delivery.routes[0].auto, null);
+  const manual = 'to "main": a new pull request is opened by itself, but later verified commits go into an open one only with "devpilot delivery amend", because no approved delivery configuration covers the checked-out branch. To add them by themselves: devpilot delivery setup';
+  assert.ok(v.text.includes(`Route main: ${manual}`), v.text);
+  assert.equal(v.vs.label, 'main: to main'); assert.equal(v.vs.description, 'commits added on request'); assert.ok(v.vs.tooltip.startsWith(manual));
+  assert.ok(v.page.includes(`main: ${manual}`));
+  // The typed approval of the configuration makes it automatic, for exactly the branch and target it names.
+  ctx.store.transact((d, emit) => requestDeliveryConfig(ctx, d, emit, {})); approveAll(ctx); await reconcile(ctx);
+  const a = Object.values(ctx.state.approvals).find((x) => x.kind === 'delivery-config'); assert.equal(a.status, 'approved');
+  v = views(); assert.deepEqual(v.o.delivery.routes[0].auto, { source: 'feature', target: 'main', remote: 'origin', approval: a.id });
+  const auto = `automatic: verified commits of "feature" go to "main" on origin, into a new pull request or the open one (approved in ${a.id})`;
+  assert.ok(v.text.includes(`Route main: ${auto}`), v.text);
+  assert.equal(v.vs.label, 'main: automatic, feature → main'); assert.match(v.vs.tooltip, /never approves or merges/);
+  assert.ok(v.page.includes(`main: ${auto}`));
+  // A route that passes merged work on, and one for another branch, say so instead.
+  ctx.config.delivery.routes.push({ id: 'release', source: 'main', target: 'release', waitsFor: ['main'] }, { id: 'other', source: 'develop', target: 'main', waitsFor: [] });
+  const o = JSON.parse(JSON.stringify(overview(ctx))); const how = Object.fromEntries(o.delivery.routes.map((r) => [r.id, r.how]));
+  assert.equal(how.release, 'passes work merged into "main" on to "release"'); assert.equal(how.other, 'delivers only from "develop", and "feature" is checked out');
+  const desc = Object.fromEntries(flat(model.deliveryNodes(o)).filter((n) => n.id.startsWith('route-auto/')).map((n) => [n.id.slice(11), n.description]));
+  assert.deepEqual(desc, { main: '', release: 'passes merged work on', other: 'for another branch' });
+  // On a branch that is the target of a route, nothing is delivered: it says so before an attempt, as the attempt would.
+  const second = makeProject(t, { remote: true, branch: 'feature', settings: { delivery: { ...delivery, routes: [{ id: 'main', target: 'main' }, { id: 'up', target: 'feature' }] } } });
+  const onTarget = JSON.parse(JSON.stringify(overview(second.ctx))).delivery.routes.find((r) => r.id === 'main');
+  assert.equal(onTarget.auto, null); assert.equal(onTarget.how, 'nothing is delivered from "feature": it is the target of route up, and DevPilot never pushes a target. Check out your own branch');
+  // A runtime that sends no such line shows none, rather than a guess.
+  assert.equal(flat(model.deliveryNodes({ delivery: { enabled: true, routes: [{ id: 'main', target: 'main' }] } })).filter((n) => n.id.startsWith('route-auto/')).length, 0);
 });
