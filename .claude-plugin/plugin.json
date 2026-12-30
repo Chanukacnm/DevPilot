@@ -1,8 +1,8 @@
 {
   "name": "devpilot",
   "displayName": "DevPilot",
-  "version": "0.2.3",
-  "description": "AI-powered full-stack software engineering orchestration: requirements, architecture and dependency-aware plans, parallel agents, five independent reviews, change-aware tests, verified commits and pull requests.",
+  "version": "0.3.0",
+  "description": "AI-powered full-stack software engineering orchestration: requirements, architecture and dependency-aware plans, parallel agents, independent reviews (a task is verified after one clean review, with more only for findings and changes), change-aware tests, verified commits and pull requests.",
   "keywords": [
     "orchestration",
     "multi-agent",
