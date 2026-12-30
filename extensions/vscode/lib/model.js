@@ -115,7 +115,13 @@ function deliveryNodes(o) {
   }));
   const queue = list(d.queued).map((id) => node(`queue/${id}`, id, { icon: 'inbox', command: { id: 'devpilot.showDetails', args: [id] } }));
   const routes = list(d.routes).filter((r) => r.hold || r.error || (r.waiting && !r.active)).map((r) => node(`route/${r.id}`, `${r.id}: ${r.hold ? 'on hold' : r.error ? 'error' : 'waiting'}`, { icon: 'warning', tooltip: String(r.hold?.reason ?? r.hold ?? r.error ?? r.waiting) }));
-  return [section('prs', `Pull requests (${prs.length})`, prs, 'git-pull-request', 'None yet'), section('queue', `Queued for the next one (${queue.length})`, queue, 'inbox', 'Nothing queued'), ...routes];
+  // Whether each route delivers by itself, and from which branch to which target (VF-3).
+  // A runtime that does not send it shows nothing, rather than a guess.
+  const how = list(d.routes).filter((r) => typeof r.how === 'string').map((r) => node(`route-auto/${r.id}`, r.auto ? `${r.id}: automatic, ${clip(r.auto.source, 80)} → ${clip(r.auto.target, 80)}` : `${r.id}: to ${clip(r.target, 80)}`, {
+    description: { manual: 'commits added on request', relay: 'passes merged work on', 'other-branch': 'for another branch', none: 'nothing delivered' }[r.kind] ?? '', icon: r.auto ? 'rocket' : 'circle-large-outline',
+    tooltip: `${clip(r.how, 400)}. DevPilot never approves or merges.`,
+  }));
+  return [...how, section('prs', `Pull requests (${prs.length})`, prs, 'git-pull-request', 'None yet'), section('queue', `Queued for the next one (${queue.length})`, queue, 'inbox', 'Nothing queued'), ...routes];
 }
 
 /** Generated skills, agents and scripts. */

@@ -233,7 +233,7 @@ test("ext2 (iv): a file of the task that the user commits while it runs stays in
   });
   const sha = git(root, 'log', '-1', '--format=%H', '--', 'package.json'); const snap = ctx.state.snapshots[Object.values(ctx.state.snapshots).find((s) => s.item === 'T1').id];
   assert.ok(snap.files.includes('package.json')); assert.deepEqual(snap.elsewhere, [{ file: 'package.json', commits: [sha] }]);
-  assert.match(packet, /## Already in commits DevPilot did not make[\s\S]*package\.json: [0-9a-f]{10}/);
+  assert.match(packet, /## Already in commits DevPilot has not verified for this task[\s\S]*package\.json: [0-9a-f]{10}/);
 });
 
 // T11-a: a commit of the user with exactly the reviewed content is the task's commit (exact adoption, which also closes FO-9).

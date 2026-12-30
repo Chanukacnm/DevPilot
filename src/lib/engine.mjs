@@ -244,6 +244,9 @@ function ownershipWaits(ctx, d, emit) {
     const snap = inside ? d.snapshots[i.snapshot] : null;
     const exact = inside && commits.find((sha) => { const c = d.commits[sha]; return (!c || (!c.item && ['unexpected', 'held'].includes(c.status) && c.label !== 'evaluation-failed')) && sameContent(ctx, snap, sha); });
     if (exact) { adoptCommit(ctx, d, emit, i.id, exact, { how: 'its exact reviewed content, in a commit DevPilot had not verified for it' }); continue; }
+    // A held commit that holds the content gets its blocker: one that a commit hook changed and that was tested again has none
+    // of its own yet, and the task would otherwise wait without a word. A blocker the user already resolved is not raised again.
+    if (inside) for (const sha of commits) if (d.commits[sha]?.status === 'held' && !openBlockers(d).some((b) => b.source === 'commit-held' && b.commit === sha)) heldBlocker(ctx, d, emit, sha);
     if (inside && i.contentIn?.commits?.join() !== commits.join()) { i.contentIn = { commits, at: nowIso(ctx.now()) }; emit('task.content-in', { item: i.id, commits, summary: `${i.id} is verified, and all of its content is already in ${commits.map((c) => c.slice(0, 10)).join(', ')}, which ${commits.length > 1 ? 'are not commits' : 'is not a commit'} DevPilot verified for it. It is not committed again` }); }
     else if (!inside && i.contentIn) delete i.contentIn;
   }
