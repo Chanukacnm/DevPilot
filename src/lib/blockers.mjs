@@ -6,6 +6,7 @@ import { ancestors, decisionOfGate, dependencyMap, effectiveDeps, leaves, MANDAT
 import { heldBy, move, isVerified, openGates, readiness, satisfiesDependents } from './lifecycle.mjs';
 import { approvalCheck, closeRequest, requestApproval } from './approvals.mjs';
 import { addFinding, findingsOf, isBlocking } from './review.mjs';
+import { branchWay } from './branch-policy.mjs';
 import { currentDecision, decisionBasis, decisionConflicts, decisionRecord, decisionRef, decisionState, findDecision, withDecisionIndex } from './decisions.mjs';
 
 export const openBlockers = (d) => Object.values(d.blockers).filter((b) => b.status === 'open');
@@ -100,8 +101,28 @@ export function blockerRisks(b) {
 export const touchedAt = (b) => [b.at, ...(b.history ?? []).map((h) => h.at)].filter(Boolean).sort().at(-1);
 /** An open blocker nobody touched for blockers.staleHours. Shown as stale, so it is looked at again instead of waited on. */
 export const isStale = (ctx, b) => b.status === 'open' && ctx.now() - Date.parse(touchedAt(b)) > (ctx.config.blockers?.staleHours ?? 24) * 3_600_000;
+/** A branch blocker saved by 0.2.3, which stored no code and told the user to switch back. */
+export const legacyBranch = (x) => !x.code && /^Work started on ".*", but the project is now on /.test(x.title);
+/**
+ * A branch blocker saved by 0.2.3 says to switch back, which is not the only way. The next pass replaces it (noticeBranch);
+ * until then it is shown with what works on the checked-out branch. With no branch checked out, it is shown as saved.
+ * A branch that holds every commit DevPilot saw is continued by itself on the next pass (findUnexpectedCommits), so it needs no adoption.
+ */
+function shownAs(ctx, d, b) {
+  const from = d?.meta?.branch?.name; if (b.status !== 'open' || !from || !legacyBranch(b)) return b;
+  try {
+    const branch = ctx.git?.branch(); if (!branch || branch === from) return b;
+    // A branch with no commit yet is not continued by the next pass either (findUnexpectedCommits waits for a HEAD).
+    const head = ctx.git.head(); if (!head) return b;
+    const seen = d.meta.branch.lastSeen;
+    if (!seen || ctx.git.isAncestor(seen, head)) return { ...b, title: clip(`Work started on "${from}". "${branch}" is checked out and holds every commit DevPilot made on "${from}", so work continues on "${branch}" by itself, without an adoption`, 500), recommended: '' };
+    const way = branchWay(ctx, d, branch);
+    return { ...b, title: clip(`Work started on "${from}", but the project is now on "${branch}". ${way}`, 500), recommended: /devpilot branch adopt/.test(way) ? 'devpilot branch adopt' : b.recommended };
+  } catch { return b; }
+}
 /** A blocker as it is shown. Records from earlier versions get the same fields. affected and alternatives are live. */
-export const blockerView = (ctx, b, d = ctx.state) => {
+export const blockerView = (ctx, saved, d = ctx.state) => {
+  const b = shownAs(ctx, d, saved);
   const live = d?.items ? blockerImpact(ctx, d, b) : { affected: b.affected ?? [], alternatives: b.alternatives ?? [] };
   return { ...b, class: blockerClass(b), rootCause: b.rootCause || b.title, choices: b.choices ?? optionChoices(b.options), owner: suggestedOwner(b), risks: blockerRisks(b), risk: blockerRiskLevel(b, live.affected), ...live, stale: isStale(ctx, b), touchedAt: touchedAt(b) };
 };

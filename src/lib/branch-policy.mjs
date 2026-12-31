@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { clip, fail, matchesAny, nowIso, readJson, uniq } from './util.mjs';
 import { requestApproval } from './approvals.mjs';
-import { addBlocker, openBlockers, resolveBlocker } from './blockers.mjs';
+import { addBlocker, legacyBranch, openBlockers, resolveBlocker } from './blockers.mjs';
 import { rangeCommits, recordCommits } from './commit.mjs';
 import { configFile, saveConfig } from './config.mjs';
 
@@ -284,8 +284,6 @@ export function applyAdoption(ctx, d, emit, a) {
   for (const x of openBlockers(d)) if (BRANCH_CODES.has(x.code) || legacyBranch(x)) resolveBlocker(ctx, d, emit, x.id, { resolution: `The branch was adopted in ${a.id}`, by: 'user' });
 }
 const BRANCH_CODES = new Set(['WRONG_BRANCH', 'BRANCH_DIVERGED']);
-/** A branch blocker saved by 0.2.3, which stored no code and told the user to switch back. */
-const legacyBranch = (x) => !x.code && /^Work started on ".*", but the project is now on /.test(x.title);
 
 /**
  * The branch notices of each pass: a diverged branch gets one blocker that names the command, before more work is done;

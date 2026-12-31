@@ -13,6 +13,7 @@ import { Git } from '../src/lib/git.mjs';
 import { resolveApproval } from '../src/lib/approvals.mjs';
 import { reconcile } from '../src/lib/engine.mjs';
 import { doctor } from '../src/lib/doctor.mjs';
+import { overview, statusText } from '../src/lib/report.mjs';
 import * as policy from '../src/lib/branch-policy.mjs';
 
 // Added by T9; looked up when used, so that the tests run (and fail) on the code before it.
@@ -86,6 +87,11 @@ test('T9 with 0.2.3: a branch blocker that 0.2.3 saved, which says to switch bac
     delete d.meta.branch.diverged; delete d.meta.branch.adoptions;
   });
   const before = { approvals: Object.values(ctx.state.approvals).map((a) => [a.id, a.status]), findings: Object.values(ctx.state.findings).map((f) => [f.id, f.status]) };
+  // Before the first pass the views already say what works on the checked-out branch, not to switch back; the saved record is unchanged.
+  const shown = overview(ctx).blockers.find((b) => b.id === 'B-90');
+  assert.match(shown.title, /^Work started on "main", but the project is now on "feature\/existing"\. To continue on "feature\/existing", run "devpilot branch adopt"/);
+  assert.equal(shown.recommended, 'devpilot branch adopt'); assert.doesNotMatch(statusText(ctx), /Switch back/i);
+  assert.equal(ctx.state.blockers['B-90'].title, old);
   reconcile(ctx);
   const legacy = ctx.state.blockers['B-90']; assert.notEqual(legacy.status, 'open', 'the blocker of 0.2.3 is closed');
   assert.match(legacy.resolution, /devpilot branch adopt/);
@@ -111,8 +117,26 @@ test('T9 with 0.2.3: with no branch checked out, the blocker that 0.2.3 saved st
   });
   git(root, 'checkout', '-q', '--detach'); reconcile(ctx); reconcile(ctx);
   assert.equal(ctx.state.blockers['B-90'].status, 'open', 'verified work waits, and a blocker still says so');
+  assert.equal(overview(ctx).blockers.find((b) => b.id === 'B-90').title, old, 'with no branch checked out it is shown as saved');
   git(root, 'switch', '-q', 'feature/existing'); reconcile(ctx);
   assert.notEqual(ctx.state.blockers['B-90'].status, 'open'); assert.ok(openBlockers(ctx.state).some((b) => b.code === 'BRANCH_DIVERGED'));
+});
+
+test('T9 with 0.2.3: on a branch that holds every DevPilot commit, the blocker that 0.2.3 saved is shown as work that continues by itself, and the next pass continues', async (t) => {
+  const { root, ctx } = await verifiedThenSwitched(t);
+  git(root, 'switch', '-q', '-c', 'mine', 'main');
+  const old = 'Work started on "main", but the project is now on "mine". Switch back to continue.';
+  ctx.store.transact((d) => {
+    for (const b of Object.values(d.blockers)) if (b.status === 'open' && (b.code === 'WRONG_BRANCH' || b.code === 'BRANCH_DIVERGED')) { b.status = 'resolved'; b.resolution = 'not in 0.2.3'; }
+    const at = new Date(ctx.now()).toISOString();
+    d.blockers['B-90'] = { id: 'B-90', item: 'T1', kind: 'technical', title: old, evidence: '', source: 'commit', options: [], recommended: '', findings: [], decision: null, codes: [], affects: ['T2'], status: 'open', at, history: [{ at, event: 'opened' }], risks: [], owner: 'coordinator' };
+    delete d.meta.branch.diverged;
+  });
+  const shown = overview(ctx).blockers.find((b) => b.id === 'B-90');
+  assert.match(shown.title, /"mine" is checked out and holds every commit DevPilot made on "main", so work continues on "mine" by itself/);
+  assert.doesNotMatch(shown.title, /branch adopt|Switch back/i); assert.equal(shown.recommended, '');
+  reconcile(ctx);
+  assert.equal(ctx.state.meta.branch.name, 'mine'); assert.notEqual(ctx.state.blockers['B-90'].status, 'open');
 });
 
 test('T9 (b, c): only a typed answer adopts, and a HEAD that moved since the request supersedes it', async (t) => {
