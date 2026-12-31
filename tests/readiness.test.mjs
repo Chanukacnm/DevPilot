@@ -2,7 +2,8 @@
 // Provider data is written into the state as delivery records it; nothing here reaches a network.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { drive, makeProject, start, task } from './helpers.mjs';
+import { drive, git, makeProject, start, task, write } from './helpers.mjs';
+import { checkWhole } from '../src/lib/engine.mjs';
 import { checkDeployment, phaseProgress, readinessRecord, readinessText, requestDeploymentApproval } from '../src/lib/readiness.mjs';
 import { requestApproval, resolveApproval } from '../src/lib/approvals.mjs';
 import { finalReport, overview } from '../src/lib/report.mjs';
@@ -134,4 +135,39 @@ test('progress per phase counts each task once; deferred, cancelled and on-hold 
   assert.deepEqual([by['user acceptance'].done, by['user acceptance'].applies], [0, 1]); assert.equal(by.production.applies, 0);
   const rec = readinessRecord(fake('none'), d, { rows, release: release(true) });
   assert.equal(rec.scope.tasks, 3); assert.equal(status(rec)['locally-implemented'], 'not-reached'); assert.match(rec.states[0].reason, /on hold: T2/);
+});
+
+test('without pull requests the run of every check on the committed branch verifies the integration, when it covers every task', async (t) => {
+  const { ctx } = makeProject(t); start(ctx, [task('T1'), task('T2', { dependsOn: ['T1'] })]); await drive(ctx);
+  const state = (d) => readinessRecord(ctx, d).states.find((s) => s.id === 'integration-verified'); const whole = ctx.state.meta.wholeChecked;
+  assert.ok(whole.checks > 0); assert.deepEqual([...whole.commits].sort(), [ctx.state.items.T1.commit, ctx.state.items.T2.commit].sort());
+  assert.equal(state(ctx.state).status, 'reached', state(ctx.state).reason); assert.match(state(ctx.state).evidence.join(), /on the committed branch at/);
+  assert.match(finalReport(ctx), /\| Integration verification \| reached \|/);
+  const having = (change) => { const d = structuredClone(ctx.state); Object.assign(d.meta.wholeChecked, change); return state(d); };
+  assert.match(having({ commits: [ctx.state.items.T1.commit] }).reason, /does not cover: T2/);
+  assert.match(having({ failed: ['tests/x.test.mjs'] }).reason, /failed on the committed branch: tests\/x/);
+  assert.match(having({ alreadyFailing: ['tests/old.test.mjs'] }).reason, /failed on the committed branch: tests\/old/);
+  assert.match(having({ checks: 0 }).reason, /no run of the combined change/);
+  assert.match(having({ commits: undefined, checks: undefined }).reason, /no run of the combined change/, 'a record of an earlier version does not say what it covered');
+  // Of this run and a check for delivery, the later one decides; a passing integration check does not hide an uncovered task.
+  const withRun = (e, change = {}) => { const d = structuredClone(ctx.state); d.evidence['E-90'] = { id: 'E-90', n: 90, status: 'PASSED', state: 'PASSED', ...e }; Object.assign(d.meta.wholeChecked, change); return state(d); };
+  const old = { unit: 'tests/t1.test.mjs', purpose: 'delivery', endedAt: '2020-01-01T00:00:00.000Z' };
+  assert.match(withRun(old, { failed: ['tests/b.test.mjs'] }).reason, /failed on the committed branch: tests\/b/);
+  assert.equal(withRun({ ...old, status: 'FAILED', state: 'FAILED' }).status, 'reached'); assert.equal(withRun({ ...old, endedAt: '2999-01-01T00:00:00.000Z' }, { failed: ['tests/b.test.mjs'] }).status, 'reached');
+  assert.match(withRun({ unit: 'tests/integration.test.mjs', purpose: 'task' }, { commits: [ctx.state.items.T1.commit] }).reason, /does not cover: T2/);
+  // Where the whole branch is no longer checked, its old record does not count against a passing integration check.
+  const passing = { unit: 'tests/integration.test.mjs', purpose: 'task' }; const settings = (config) => ({ ...ctx, state: ctx.state, config: { ...ctx.config, ...config } });
+  const other = (config) => { const d = structuredClone(ctx.state); d.evidence['E-90'] = { id: 'E-90', n: 90, status: 'PASSED', state: 'PASSED', ...passing }; d.meta.wholeChecked.failed = ['tests/b.test.mjs']; return readinessRecord(settings(config), d).states.find((s) => s.id === 'integration-verified').status; };
+  assert.equal(other({}), 'not-reached'); assert.equal(other({ tests: { ...ctx.config.tests, deliveryScope: 'affected' } }), 'reached');
+  assert.equal(other({ delivery: { ...ctx.config.delivery, authorized: true, provider: 'simulated', routes: [{ id: 'main', target: 'main' }] } }), 'reached');
+  // A failed run that a later delivery run replaced does not come back when that delivery run is left out.
+  const back = structuredClone(ctx.state); back.evidence['E-90'] = { id: 'E-90', n: 90, unit: 'e2e', kind: 'e2e', purpose: 'task', status: 'FAILED', state: 'FAILED' }; back.evidence['E-91'] = { ...old, id: 'E-91', n: 91, unit: 'e2e', kind: 'e2e', status: 'PASSED', state: 'PASSED' };
+  assert.equal(state(back).status, 'reached', state(back).reason);
+  // A generated agent has its commit in another repository. It neither counts as a task nor hides the tasks that are covered.
+  ctx.store.transact((d) => { d.items['CAP-1'] = { ...structuredClone(d.items.T1), id: 'CAP-1', space: 'capabilities', commit: 'a'.repeat(40) }; delete d.meta.wholeChecked.commits; });
+  await checkWhole(ctx); assert.equal(ctx.state.meta.wholeChecked.commits.length, 2, 'a record without its commits is made again'); assert.equal(state(ctx.state).status, 'reached', state(ctx.state).reason);
+  // One commit that is gone, or a task that got its commit later at the same HEAD, changes only its own part.
+  const sha = ctx.state.items.T2.commit; ctx.store.transact((d) => { d.items.T2.commit = 'b'.repeat(40); }); await checkWhole(ctx); assert.match(state(ctx.state).reason, /does not cover: T2/);
+  ctx.store.transact((d) => { d.items.T2.commit = sha; }); await checkWhole(ctx); assert.equal(state(ctx.state).status, 'reached');
+  write(ctx.root, 'later.txt', 'x'); git(ctx.root, 'add', 'later.txt'); git(ctx.root, 'commit', '-qm', 'later'); assert.match(state(ctx.state).reason, /the branch has moved/);
 });

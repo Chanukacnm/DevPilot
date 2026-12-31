@@ -83,7 +83,7 @@ The figures are counts and durations only, with no file names or content. They a
 The implementation report and `devpilot readiness show` keep five levels apart, each with its own evidence:
 
 1. **Local verification**: tasks implemented and verified, and the latest result of each check, with its command, exit code, duration, attempts and failure class.
-2. **Integration verification**: the combined change before delivery, integration and end-to-end checks.
+2. **Integration verification**: the combined change before delivery (without pull requests, every check on the committed branch), integration and end-to-end checks.
 3. **Remote delivery**: CI results, pull request reviews and merges, from a real provider only.
 4. **Human acceptance**: the user acceptance gates of the plan. When no task has one, the level says "not required" rather than "reached".
 5. **Production readiness**: release conditions, the deployment authorization you typed, and the configured deployment checks.

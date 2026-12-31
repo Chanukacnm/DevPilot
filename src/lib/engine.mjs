@@ -3,7 +3,7 @@
 // run() does the slow parts in one background process and ends as soon as the coordinator has something to start.
 import fs from 'node:fs';
 import path from 'node:path';
-import { clip, DevPilotError, fail, hashOf, nowIso, readJson, toPosix } from './util.mjs';
+import { clip, DevPilotError, fail, hashOf, nowIso, readJson, toPosix, uniq } from './util.mjs';
 import { leaves, scopeHash } from './plan.mjs';
 import { heldBy, isVerified, move, openGates } from './lifecycle.mjs';
 import { UNCHECKED, acceptRisk, addFinding, findingsOf, foreignEdits, openBlocking, readyToVerify, verificationProblems } from './review.mjs';
@@ -25,7 +25,7 @@ import { progress, runnerAlive } from './report.mjs';
 import { desktopNotices } from './notify.mjs';
 import { autoRefreshKnowledge } from './knowledge.mjs';
 import { overlapIndex } from './graph.mjs';
-import { applyBranchAnswer, applyAdoption, noticeBranch } from './branch-policy.mjs';
+import { applyBranchAnswer, applyAdoption, noticeBranch, notIn } from './branch-policy.mjs';
 import { applyDeliveryConfig } from './delivery-config.mjs';
 import { askForFixes } from './ci-failures.mjs';
 
@@ -515,6 +515,10 @@ export function failingTests(ctx, f) {
   return [...names].sort().slice(0, 300);
 }
 
+/** The commits of the project's own tasks. Those of generated skills and agents are in a repository of their own. */
+const taskCommits = (d) => uniq(leaves(d.items).filter((i) => !isCapability(i)).map((i) => i.commit).filter(Boolean)).sort();
+const coveredBy = (ctx, d, head) => { const all = taskCommits(d); const out = new Set(notIn(ctx, all.map((sha) => ({ sha })), head).map((c) => c.sha)); return { of: hashOf(all), commits: all.filter((c) => !out.has(c)) }; };
+
 export async function checkWhole(ctx) {
   const d0 = ctx.state; const head = ctx.git.head(); const base = d0.meta.branch?.baseline;
   if (deliveryEnabled(ctx, d0) || ctx.config.tests.deliveryScope !== 'all' || !base || !head || head === base) {
@@ -522,7 +526,12 @@ export async function checkWhole(ctx) {
     if (openBlockers(d0).some((b) => b.source === 'whole')) ctx.store.transact((d, emit) => { for (const b of openBlockers(d)) if (b.source === 'whole') resolveQuietly(ctx, d, emit, b, 'The check of the whole branch no longer applies'); });
     return false;
   }
-  if (d0.meta.wholeChecked?.head === head) return false;
+  const last = d0.meta.wholeChecked;
+  if (last?.head === head && last.commits) {
+    // A task whose content was already in the branch gets its commit without a new one: only what the run covered is worked out again.
+    if (last.of !== hashOf(taskCommits(d0))) { const now = coveredBy(ctx, d0, head); ctx.store.transact((d) => { ctx.assertCoordinator(d); if (d.meta.wholeChecked?.head === head) Object.assign(d.meta.wholeChecked, now); }); }
+    return false;
+  }
   if (activeWorkers(d0).length || pendingTests(d0).length || !Object.values(d0.commits).some((c) => c.item && !isCapability(d0.items[c.item] ?? {}))) return false;
   if (!ctx.config.tests.units.length && !ctx.config.tests.discover.length) return false;
   let r; try { r = await checkCombined(ctx, { base, head, purpose: 'branch', scope: 'delivery' }); } catch (e) { r = { failed: [{ unit: 'checks', evidence: null, note: e.message }] }; }
@@ -532,8 +541,11 @@ export async function checkWhole(ctx) {
   if (r.failed.length && !before) { try { before = Object.fromEntries((await checkCombined(ctx, { base, head: base, purpose: 'baseline', scope: 'delivery' })).failed.map((f) => [f.unit, failingTests(ctx, f)])); } catch { before = null; } } // unknown: nothing is excused
   const same = (f) => { const was = before?.[f.unit]; if (!was) return false; const now = failingTests(ctx, f); return now.length ? now.every((n) => was.includes(n)) : !was.length; };
   const already = r.failed.filter(same); r.failed = r.failed.filter((f) => !same(f));
+  const covered = coveredBy(ctx, d0, head);
   ctx.store.transact((d, emit) => {
-    ctx.assertCoordinator(d); if (before) d.meta.baselineFailed = before; d.meta.wholeChecked = { head, at: nowIso(ctx.now()), failed: r.failed.map((f) => f.unit), alreadyFailing: already.map((f) => f.unit) };
+    ctx.assertCoordinator(d); if (before) d.meta.baselineFailed = before; d.meta.wholeChecked = { head, at: nowIso(ctx.now()), failed: r.failed.map((f) => f.unit), alreadyFailing: already.map((f) => f.unit),
+      // What the run covered, for the readiness record: how many checks, and the task commits in the checked branch.
+      checks: r.results?.length ?? 0, ...covered };
     if (already.length) emit('branch.checked', { summary: `Still failing as before the work started: ${already.map((f) => f.unit).slice(0, 5).join(', ')}` });
     const open = openBlockers(d).find((b) => b.source === 'whole');
     if (!r.failed.length) { if (open) resolveQuietly(ctx, d, emit, open, 'All checks pass on the branch now'); emit('branch.checked', { summary: `All ${r.results?.length ?? 0} checks pass on the branch` }); return; }

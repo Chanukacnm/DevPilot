@@ -362,25 +362,28 @@ export function guidanceOutcome(d, items) {
   return out.join('\n');
 }
 
+/** One line in the log for each ticket whose agent started, also when agents of one type were mixed up at first. */
+const logStart = (emit, w) => { if (!w.startLogged) { w.startLogged = true; emit('worker.started', { item: w.item, summary: `${w.id}: ${w.agent} started` }); } };
 /**
  * Tie an agent to its ticket. Start events carry no ticket, so agents of one type that start in another order than they
  * were launched are mixed up at first. Claude Code's answer to the launch, the first file an agent touches and the ticket
  * in its result each settle it.
  */
-function bind(ctx, d, w, agentId, { exact = false } = {}) {
+function bind(ctx, d, emit, w, agentId, { exact = false } = {}) {
   if (w.agentId === agentId) { w.bound = true; return true; }
   const other = Object.values(d.workers).find((x) => x !== w && x.agentId === agentId && ACTIVE.has(x.status));
   if (other ? other.agent !== w.agent || other.bound : w.agentId && !exact) return false;
   const mine = { agentId: w.agentId ?? null, status: w.status, startedAt: w.startedAt ?? null, lastSeen: w.lastSeen };
   Object.assign(w, other ? { agentId, status: other.status, startedAt: other.startedAt, lastSeen: other.lastSeen } : { agentId, status: 'running', startedAt: w.startedAt ?? nowIso(ctx.now()), lastSeen: nowIso(ctx.now()) }, { bound: true });
   if (other) Object.assign(other, mine);
+  logStart(emit, w); // the launch is often answered before the start event arrives, which then finds the agent known
   const item = d.items[w.item]; if (item && w.role === 'builder' && item.impl === 'assigned') move(item, 'impl', 'in_progress', '', ctx.now());
   return true;
 }
 /** The launch was answered with the ID of the new agent, which is the exact connection. */
 export function agentLaunched(ctx, { toolUseId, agentId }) {
   const known = (d) => Object.values(d.workers).find((x) => x.toolUseId === toolUseId && ACTIVE.has(x.status)); const now = toolUseId && agentId && known(ctx.state);
-  if (now && !(now.agentId === agentId && now.bound)) ctx.store.transact((d) => { const w = known(d); if (w) bind(ctx, d, w, agentId, { exact: true }); });
+  if (now && !(now.agentId === agentId && now.bound)) ctx.store.transact((d, emit) => { const w = known(d); if (w) bind(ctx, d, emit, w, agentId, { exact: true }); });
 }
 /** The launch itself failed or was refused, so the ticket can be used again at once. */
 export function launchFailed(ctx, toolUseId) {
@@ -395,7 +398,7 @@ export function settleAgent(ctx, agentId, text, { packetOnly = false } = {}) {
   const d0 = ctx.state; const w = Object.values(d0.workers).find((x) => x.agentId === agentId && x.status === 'running'); if (!w || w.bound || w.untracked) return w ?? null;
   const t = String(text).replace(/\\+/g, '/').toLowerCase(); const named = (x) => t.includes(`/packets/${x.id}.`.toLowerCase()) || (!packetOnly && x.item && d0.items[x.item]?.workspace && `${t}/`.includes(`/${d0.items[x.item].workspace}/`.toLowerCase()));
   const hits = activeWorkers(d0).filter((x) => x.agent === w.agent && x.toolUseId && !(x.bound && x !== w) && named(x)); if (hits.length !== 1) return w;
-  ctx.store.transact((d) => { const x = d.workers[hits[0].id]; if (x && ACTIVE.has(x.status)) bind(ctx, d, x, agentId); });
+  ctx.store.transact((d, emit) => { const x = d.workers[hits[0].id]; if (x && ACTIVE.has(x.status)) bind(ctx, d, emit, x, agentId); });
   return Object.values(ctx.state.workers).find((x) => x.agentId === agentId && x.status === 'running') ?? null;
 }
 
@@ -416,7 +419,7 @@ export function agentStarted(ctx, { agentId, agentType, model = null }) {
       if (typeof model === 'string' && MODEL_NAME.test(model)) w.model = { ...modelRecord(w.model), reported: model };
       const item = d.items[w.item];
       if (item && w.role === 'builder' && item.impl === 'assigned') move(item, 'impl', 'in_progress', '', ctx.now());
-      emit('worker.started', { item: w.item, summary: `${w.id}: ${w.agent} started` });
+      logStart(emit, w);
       return w.id;
     }
     const n = (d.meta.workerSeq ?? 0) + 1; d.meta.workerSeq = n;
@@ -491,7 +494,7 @@ export function completeWorker(ctx, ticket, result, { runtime = false, agentId =
     if (!w) return { accepted: false, reason: `There is no ticket ${ticket}.` };
     if (w.status === 'finished') return { accepted: true, repeated: true, next: w.next };
     if (!ACTIVE.has(w.status)) return { accepted: false, final: true, reason: `${ticket} is ${w.status}. Its work has been handed on.` };
-    if (agentId && !bind(ctx, d, w, agentId)) return { accepted: false, reason: `${ticket} belongs to a different agent.` };
+    if (agentId && !bind(ctx, d, emit, w, agentId)) return { accepted: false, reason: `${ticket} belongs to a different agent.` };
     const c = scoped({ ...ctx, state: d }, d.items[w.item]);
     let next;
     try {

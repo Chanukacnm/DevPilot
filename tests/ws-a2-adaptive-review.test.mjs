@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { defaults, drive, makeProject, start, task, write } from './helpers.mjs';
 import { createContext } from '../src/lib/context.mjs';
 import { configFile, normaliseConfig, policyFingerprint } from '../src/lib/config.mjs';
-import { reviewsOf } from '../src/lib/review.mjs';
+import { aboutPerformance, reviewsOf } from '../src/lib/review.mjs';
 
 const finding = (extra = {}) => ({ severity: 'high', title: 'Wrong value', file: 'src/t1.mjs', line: 1, requirement: 'AC-1', expected: 'good', actual: 'bad', evidence: 'src/t1.mjs:1', ...extra });
 const reviews = (ctx, id = 'T1') => reviewsOf(ctx.state, ctx.state.items[id]);
@@ -155,4 +155,10 @@ test('AR-7: clean reviews that never finish the task end in a blocker at the rou
   const one = makeProject(t, { settings: { review: { minReviews: 1, maxRounds: 1 } } }); start(one.ctx, [task('T1', { risk: 'high' })]); await drive(one.ctx);
   assert.equal(reviews(one.ctx).length, 1); assert.notEqual(one.ctx.state.items.T1.delivery, 'committed');
   assert.ok(Object.values(one.ctx.state.blockers).some((b) => b.item === 'T1' && b.status === 'open' && /1 review cycle ran and the task still needs another review/.test(b.title) && b.recommended === 'Allow another review'));
+});
+
+test('adaptive review: an index module or page is not about speed, the index of a database is', () => {
+  const about = (title) => aboutPerformance({ title, acceptance: [] });
+  for (const x of ['Add index module re-exporting all conversions', 'src/index.mjs exports all three', 'Import all three from src/index.mjs', 'Change index.html', 'Show the index page', 'Split the index file']) assert.equal(about(x), false, x);
+  for (const x of ['Add an index on orders.customer_id', 'Add an index to the orders table', 'Index the orders table by date', 'Create the needed indexes', 'CREATE INDEX idx_o ON orders (customer_id)', 'Add an index to orders.customer_id', 'Add missing index to orders', 'Index orders by customer_id', 'Add a B-tree index', 'Add a foreign key index', 'Index pages by slug', 'Read db/schema.sql and add an index', 'Keep the response time under 200 ms']) assert.equal(about(x), true, x);
 });

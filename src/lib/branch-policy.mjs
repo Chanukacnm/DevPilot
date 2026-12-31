@@ -159,8 +159,8 @@ export function branchText(v) {
 const midOperation = (ctx) => (ctx.git.try(['rev-parse', ...['MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'].flatMap((n) => ['--git-path', n])]) ?? '').split('\n').some((p) => p && fs.existsSync(path.resolve(ctx.root, p)));
 /** Commits DevPilot made that are not merged yet: each must be in the adopted branch. */
 const ownUnmerged = (d) => Object.values(d.commits ?? {}).filter((c) => c.item && c.status === 'verified' && d.items[c.item]?.delivery !== 'merged');
-/** Those of them that HEAD does not hold: one rev-list for all, and one check each only when one of them is gone (BA-9). */
-function notIn(ctx, list, head) {
+/** Those of the listed commits ({ sha }) that `head` does not hold: one rev-list for all, and one check each only when one of them is gone (BA-9). */
+export function notIn(ctx, list, head) {
   if (!list.length) return [];
   const r = ctx.git.run(['rev-list', '--stdin'], { input: `${list.map((c) => c.sha).join('\n')}\n^${head}\n`, ok: true });
   if (r.code !== 0) return list.filter((c) => !ctx.git.isAncestor(c.sha, head));

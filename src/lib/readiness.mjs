@@ -68,7 +68,6 @@ export function phaseProgress(ctx, d = ctx.state, { rows: given = null } = {}) {
 
 // ---- evidence ---------------------------------------------------------------------------------------------------------
 
-const STALE = new Set(['INVALIDATED', 'REQUIRES_RETEST']);
 const stateOf = (e) => e.state ?? e.status;
 const newestByUnit = (list) => { const m = new Map(); for (const e of list) if (!m.has(e.unit) || m.get(e.unit).n < e.n) m.set(e.unit, e); return [...m.values()]; };
 const isIntegration = (e) => e.purpose === 'delivery' || e.kind === 'e2e' || /integration/i.test(String(e.unit ?? ''));
@@ -105,10 +104,23 @@ export function readinessRecord(ctx, d = ctx.state, { release = null, rows: give
     [`${verified.length} of ${n} task(s) verified`, `${passing.length} check(s) whose latest recorded run passed${passing.length ? `: ${passing.slice(0, 6).map((e) => `${e.unit} (${e.id})`).join(', ')}` : ''}`],
     none || (!passing.length ? 'no passing test run is recorded' : open.length ? `latest runs not passing: ${open.slice(0, 6).map((e) => `${e.unit} ${String(stateOf(e)).toLowerCase()}`).join(', ')}` : verified.length < n ? 'not every task is verified' : ''));
 
-  const integ = newestByUnit(ev.filter(isIntegration)); const integOk = integ.filter((e) => stateOf(e) === 'PASSED');
-  put('integration-verified', integ.length && integOk.length === integ.length && !integ.some((e) => STALE.has(stateOf(e))) ? 'reached' : 'not-reached',
-    integ.map((e) => `${e.unit}: ${String(stateOf(e)).toLowerCase()} (${e.id}${e.purpose === 'delivery' ? ', combined change before delivery' : ''})`),
-    !integ.length ? 'no run of the combined change, an integration check or an end-to-end check is recorded' : integOk.length < integ.length ? 'a combined, integration or end-to-end check did not pass in its latest run' : '');
+  // Without pull requests every check runs on the committed branch instead. That run counts while the branch is still at the
+  // commit it checked, and when it covers every approved task. Of that run and a check for delivery, the later one decides.
+  // Where that run is no longer made (pull requests on, or only affected checks), an old one says nothing.
+  const w = d.meta?.wholeChecked; const wholeBad = [...(w?.failed ?? []), ...(w?.alreadyFailing ?? [])]; const del = ctx.config.delivery ?? {};
+  const delivers = del.authorized && (del.provider ?? 'none') !== 'none' && (del.routes?.length ?? 0) > 0; const applies = !delivers && (ctx.config.tests?.deliveryScope ?? 'all') === 'all'; const deliveryRuns = ev.filter((e) => e.purpose === 'delivery');
+  const whole = applies && w?.commits && (w.checks > 0 || wholeBad.length) && !deliveryRuns.some((e) => !(e.endedAt < w.at)) ? w : null;
+  const integ = newestByUnit(ev.filter(isIntegration)).filter((e) => !(whole && e.purpose === 'delivery')); const integOk = integ.filter((e) => stateOf(e) === 'PASSED');
+  const tip = whole ? ctx.git?.head?.() : null; const moved = !!tip && tip !== whole.head;
+  const uncovered = whole ? scope.filter((r) => !whole.commits.includes(r.item.commit)).map((r) => r.item.id) : [];
+  const why = integOk.length < integ.length ? 'a combined, integration or end-to-end check did not pass in its latest run'
+    : !whole ? (integ.length ? '' : 'no run of the combined change, an integration check or an end-to-end check is recorded')
+      : none || (moved ? `the branch has moved since every check ran on it at ${String(whole.head).slice(0, 10)}`
+        : wholeBad.length ? `checks failed on the committed branch: ${wholeBad.slice(0, 6).join(', ')}`
+          : uncovered.length ? `the run on the committed branch does not cover: ${uncovered.slice(0, 6).join(', ')}` : '');
+  put('integration-verified', why ? 'not-reached' : 'reached',
+    [...integ.map((e) => `${e.unit}: ${String(stateOf(e)).toLowerCase()} (${e.id}${e.purpose === 'delivery' ? ', combined change before delivery' : ''})`),
+      ...(whole ? [`${whole.checks} check(s) run on the committed branch at ${String(whole.head).slice(0, 10)}, ${wholeBad.length} failed`] : [])], why);
 
   // Pull request facts, from the provider only.
   const provider = ctx.config.delivery?.provider ?? 'none'; const live = LIVE.has(provider);
