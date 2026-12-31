@@ -164,3 +164,57 @@ test('settings files with many blank lines are read in linear time', (t) => {
   const g = new ImpactGraph(dir, ['tsconfig.json'], {}); const t0 = performance.now(); const o = g.json('tsconfig.json');
   assert.equal(o?.compilerOptions?.baseUrl, '.'); assert.ok(performance.now() - t0 < 2000, `took ${Math.round(performance.now() - t0)} ms`);
 });
+
+test('before delivery a passing result counts while its check, the content it depends on and its environment are unchanged; tests.deliveryEvidence "tree" keeps the whole-tree rule', async (t) => {
+  const { makeProject } = await import('./helpers.mjs'); const { runChecks } = await import('../src/lib/testing.mjs');
+  const { policyFingerprint } = await import('../src/lib/config.mjs'); const { complianceOf } = await import('../src/lib/policy.mjs');
+  const pass = (n) => `${T}import assert from 'node:assert'; import { v } from '../src/${n}.mjs'; test('${n}', () => assert.equal(v, 1));\n`;
+  const { root, ctx } = makeProject(t, { settings: { tests: { discover: [{ pattern: 'tests/**/*.test.mjs', command: ['node', '--test', '{file}'] }] } }, files: {
+    'tests/a.test.mjs': pass('a'), 'tests/b.test.mjs': pass('b'), 'src/a.mjs': 'export const v = 1;\n', 'src/b.mjs': 'export const v = 1;\n',
+    // Loads a module by a computed name: its dependencies are uncertain, so it depends on every file.
+    'tests/c.test.mjs': `${T}const name = ['..', 'src', 'a.mjs'].join('/'); test('c', async () => { await import(name); });\n`,
+  } });
+  assert.equal(ctx.config.tests.deliveryEvidence, 'content'); ctx.config.concurrency.testRunners = 1; // one runner, so the order is the order of the queue
+  const deliver = (tree) => selectChecks(ctx, { dir: root, changed: [], scope: 'delivery', tree });
+  const mine = (rows) => Object.fromEntries(rows.filter(([u]) => /^tests\/[abc]\.test\.mjs$/.test(u)));
+  const actions = (sel) => mine(sel.selected.map((s) => [s.unit.id, s.action]));
+  // The project folder stands in for a check copy here (clean); a result made elsewhere is tested below.
+  const statuses = async (sel, clean = true) => mine((await runChecks(ctx, { dir: root, selection: sel, purpose: 'delivery', clean })).map((r) => [r.unit, r.status]));
+  const first = deliver('tree-1'); assert.ok(first.selected.find((s) => s.unit.id === 'tests/c.test.mjs').reason, 'every check is selected');
+  assert.deepEqual(await statuses(first), { 'tests/a.test.mjs': 'PASSED', 'tests/b.test.mjs': 'PASSED', 'tests/c.test.mjs': 'PASSED' });
+  // A small change in b: a is reused for the new delivered content, b runs, and c (uncertain) runs because some file changed.
+  write(root, 'src/b.mjs', 'export const v = 1; // changed\n');
+  const second = deliver('tree-2'); assert.deepEqual(actions(second), { 'tests/a.test.mjs': 'reuse', 'tests/b.test.mjs': 'run', 'tests/c.test.mjs': 'run' });
+  const ran = await statuses(second); assert.deepEqual(ran, { 'tests/a.test.mjs': 'VALID_REUSED', 'tests/b.test.mjs': 'PASSED', 'tests/c.test.mjs': 'PASSED' });
+  const reusedRow = Object.values(ctx.store.read().evidence).find((e) => e.unit === 'tests/a.test.mjs'); assert.ok(reusedRow.deliveredAt, 'the reused result counts for this delivery');
+  // Not reused for a delivery: a pass made outside a check copy, a pass on a retry, and a check with a flaky record.
+  const aPrint = second.selected.find((s) => s.unit.id === 'tests/a.test.mjs').fingerprint; const setA = (change) => ctx.store.transact((d) => { const e = Object.values(d.evidence).filter((x) => x.unit === 'tests/a.test.mjs' && x.fingerprint === aPrint).sort((x, y) => y.n - x.n)[0]; Object.assign(e, change); });
+  for (const [change, why] of [[{ clean: undefined }, 'made outside a check copy'], [{ outcome: 'passed-on-retry' }, 'passed on a retry']]) { setA(change); assert.equal(actions(deliver('tree-2'))['tests/a.test.mjs'], 'run', why); setA({ clean: true, outcome: 'passed' }); }
+  ctx.store.transact((d) => { d.meta.flaky = { x: { unit: 'tests/a.test.mjs', fingerprint: 'other' } }; }); assert.equal(actions(deliver('tree-2'))['tests/a.test.mjs'], 'run', 'a check with a flaky record');
+  ctx.store.transact((d) => { delete d.meta.flaky; }); assert.equal(actions(deliver('tree-2'))['tests/a.test.mjs'], 'reuse');
+  assert.equal(selectChecks(ctx, { dir: root, changed: ['src/b.mjs'] }).selected.find((s) => s.unit.id === 'tests/c.test.mjs')?.action, 'reuse', 'outside delivery the content alone decides, as before');
+  // A failure is never reused as a pass: b fails, and the next delivery runs it again.
+  write(root, 'src/b.mjs', 'export const v = 2;\n'); assert.equal((await statuses(deliver('tree-3')))['tests/b.test.mjs'], 'FAILED');
+  assert.equal(actions(deliver('tree-3'))['tests/b.test.mjs'], 'run');
+  write(root, 'src/b.mjs', 'export const v = 1; // fixed\n');
+  // After the fix the failed check runs first, then the other affected ones; the summary counts each kind and never a skip as a pass.
+  const { runSummary } = await import('../src/lib/testing.mjs');
+  const fixed = await runChecks(ctx, { dir: root, selection: deliver('tree-3b'), purpose: 'delivery', clean: true }); const row = (u) => fixed.find((r) => r.unit === u);
+  assert.equal(row('tests/b.test.mjs').status, 'PASSED'); assert.equal(row('tests/b.test.mjs').afterFailure, true); assert.equal(row('tests/c.test.mjs').afterFailure, undefined);
+  const started = (u) => ctx.store.read().evidence[row(u).evidence].startedAt; assert.ok(started('tests/b.test.mjs') <= started('tests/c.test.mjs') && ctx.store.read().evidence[row('tests/b.test.mjs').evidence].endedAt <= started('tests/c.test.mjs'), 'the failed check ran first');
+  const sum = runSummary(ctx.store.read(), fixed.filter((r) => /^tests\/[abc]\./.test(r.unit)));
+  assert.deepEqual([sum.failedRerun, sum.impactedRun, sum.reused], [1, 1, 1]); assert.ok(sum.avoidedMs > 0); assert.match(sum.text, /^1 failed check\(s\) run again, 1 affected check\(s\) run, 1 result\(s\) reused$/);
+  // "tree": only results for exactly this delivered content count, so a new tree runs every check again.
+  const before = policyFingerprint(ctx.config);
+  ctx.config.tests.deliveryEvidence = 'tree';
+  assert.notEqual(policyFingerprint(ctx.config), before, 'the stricter rule is part of the approved policy');
+  assert.deepEqual(actions(deliver('tree-4')), { 'tests/a.test.mjs': 'run', 'tests/b.test.mjs': 'run', 'tests/c.test.mjs': 'run' });
+  await statuses(deliver('tree-4')); assert.deepEqual(actions(deliver('tree-4')), { 'tests/a.test.mjs': 'reuse', 'tests/b.test.mjs': 'reuse', 'tests/c.test.mjs': 'reuse' }, 'the same delivered content reuses its own results');
+  // A policy that asks for "tree" is met only by it.
+  assert.deepEqual(complianceOf(ctx.config, { tests: { deliveryEvidence: 'tree' } }), []);
+  ctx.config.tests.deliveryEvidence = 'content';
+  assert.equal(policyFingerprint(ctx.config), before);
+  assert.match(complianceOf(ctx.config, { tests: { deliveryEvidence: 'tree' } })[0]?.message ?? '', /policy\.tests\.deliveryEvidence is "?tree"?, but the project has "?content"?/);
+  // A configuration written before the setting existed keeps its approval.
+  const { deliveryEvidence, ...older } = ctx.config.tests; assert.equal(policyFingerprint({ ...ctx.config, tests: older }), before);
+});

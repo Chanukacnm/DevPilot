@@ -111,8 +111,8 @@ export async function checkCombined(ctx, { base, head, purpose = 'delivery', sco
   const clean = () => closeCheckCopy(ctx, dir);
   try {
     const selection = selectChecks(ctx, { dir, changed: ctx.git.changedBetween(base, head), scope, tree: ctx.git.tree(head) });
-    const results = await runChecks(ctx, { dir, selection, purpose, commit: head });
-    return { results, failed: results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status)), executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length };
+    const results = await runChecks(ctx, { dir, selection, purpose, commit: head, clean: true });
+    return { results, failed: results.filter((r) => !['PASSED', 'VALID_REUSED'].includes(r.status)), executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length, failedRerun: results.filter((r) => r.afterFailure && ['PASSED', 'FAILED', 'FLAKY'].includes(r.status)).length };
   } finally { clean(); }
 }
 
@@ -132,7 +132,7 @@ function describe(ctx, d, commits, checks) {
     // What reviewers check the change against: each task's requirements and acceptance criteria.
     items.length ? `## Requirements and acceptance criteria\n\n${items.map((i) => [`- **${i.id}**`, ...(i.requirements ?? []).map((r) => `  - ${r}${d.instructions?.[r]?.text ? `: ${clip(d.instructions[r].text, 200)}` : ''}`), ...(i.acceptance ?? []).map((a) => `  - ${a.id}: ${clip(a.text, 200)}${a.result ? ` (${a.result === 'MET' ? 'met' : String(a.result).toLowerCase()})` : ''}`)].join('\n')).join('\n')}` : '',
     `## Commits\n\n${commits.map((s) => d.commits[s]).filter(Boolean).map((c) => `- ${c.sha.slice(0, 10)} ${commitLine(d, c)}`).join('\n')}`,
-    `## Checks\n\n${items.length ? `- The tasks in this pull request (${items.map((i) => i.id).join(', ')}) each passed ${ctx.config.review.minReviews === 1 ? 'at least one independent review' : `up to ${Math.max(0, ...items.map((i) => i.cycle))} independent review cycles`}, and all of their blocking findings are fixed` : '- No DevPilot task is in this pull request'}\n- Combined result: ${checks ? `${checks.results.length} checks pass (${checks.executed} run for this pull request, ${checks.reused} with a result that is still valid)` : 'no checks are configured'}`,
+    `## Checks\n\n${items.length ? `- The tasks in this pull request (${items.map((i) => i.id).join(', ')}) each passed ${ctx.config.review.minReviews === 1 ? 'at least one independent review' : `up to ${Math.max(0, ...items.map((i) => i.cycle))} independent review cycles`}, and all of their blocking findings are fixed` : '- No DevPilot task is in this pull request'}\n- Combined result: ${checks ? `${checks.results.length} checks pass (${checks.executed} run for this pull request${checks.failedRerun ? `, ${checks.failedRerun} of them after a failure` : ''}, ${checks.reused} with a result that is still valid)` : 'no checks are configured'}`,
     `## Limitations\n\n${limitationsOf(d, items, commits).map((x) => `- ${x}`).join('\n') || '- None recorded for the tasks in this pull request'}`,
     items.some((i) => i.activation === 'gated') ? `## Before production\n\n${items.filter((i) => i.activation === 'gated').map((i) => `- ${i.id} needs approval before it is used in production`).join('\n')}` : '',
     // Risks the user accepted are named, so the reviewers of the pull request see them too. The gate may have applied an
@@ -390,7 +390,7 @@ async function open(ctx, provider, route) {
     ctx.assertCoordinator(x); const t = routeState(x, route.id); if (t.active) return null;
     t.seq += 1; while (x.prs[`${route.id}-${t.seq}`]) t.seq += 1;
     t.stuck = null; const id = `${route.id}-${t.seq}`;
-    x.prs[id] = { key: id, route: route.id, branch, target: route.target, base: target, head: plan.tip, commits: plan.taken, items: plan.taken.map((c) => x.commits[c]?.item).filter(Boolean), pushes, ...(pushes ? { remoteId: remoteIdOf(ctx.git.try(['remote', 'get-url', ctx.config.delivery.remote]) ?? '') } : {}), ...text, state: 'creating', review: 'none', checks: 'none', tests: checks ? { executed: checks.executed, reused: checks.reused } : null, createdAt: nowIso(ctx.now()) };
+    x.prs[id] = { key: id, route: route.id, branch, target: route.target, base: target, head: plan.tip, commits: plan.taken, items: plan.taken.map((c) => x.commits[c]?.item).filter(Boolean), pushes, ...(pushes ? { remoteId: remoteIdOf(ctx.git.try(['remote', 'get-url', ctx.config.delivery.remote]) ?? '') } : {}), ...text, state: 'creating', review: 'none', checks: 'none', tests: checks ? { executed: checks.executed, reused: checks.reused, ...(checks.failedRerun ? { failedRerun: checks.failedRerun } : {}) } : null, createdAt: nowIso(ctx.now()) };
     emit('delivery.prepared', { summary: `${plan.taken.length} verified commit(s) are ready for ${route.target}` });
     return id;
   });
@@ -601,7 +601,7 @@ async function describeAgain(ctx, provider, key) {
   // request says so with a notice, and the update is tried again, after a lasting refusal only once commits are added.
   const df = rec.describeFailed?.head === rec.head ? rec.describeFailed : null;
   if (df?.lasting || (df?.retryAt && Date.parse(df.retryAt) > ctx.now())) return false;
-  const t = rec.tests; const text = describe(ctx, ctx.state, rec.commits, t ? { results: { length: t.count ?? t.executed + t.reused }, executed: t.executed, reused: t.reused } : null);
+  const t = rec.tests; const text = describe(ctx, ctx.state, rec.commits, t ? { results: { length: t.count ?? t.executed + t.reused }, executed: t.executed, reused: t.reused, failedRerun: t.failedRerun ?? 0 } : null);
   safeDescription(ctx, text);
   try { await provider.updatePullRequest(rec.id, text); } catch (e) {
     if (e.code !== 'PROVIDER') throw e; // ProviderError of the real services, and the simulated one's
@@ -745,7 +745,7 @@ function finishAmend(ctx, key, plan, { checks = undefined, by = null } = {}) {
   ctx.store.transact((x, emit) => {
     const r = x.prs[key]; r.amending = null; r.head = plan.tip; r.commits = [...r.commits, ...plan.taken]; r.items = [...new Set([...r.items, ...plan.taken.map((c) => x.commits[c].item).filter(Boolean)])]; r.amend = null;
     // The description names the added tasks too; follow() writes it to the service. The checks are those of the new head.
-    r.bodyPending = true; if (checks !== undefined) r.tests = checks ? { executed: checks.executed, reused: checks.reused, count: checks.results.length } : null;
+    r.bodyPending = true; if (checks !== undefined) r.tests = checks ? { executed: checks.executed, reused: checks.reused, count: checks.results.length, ...(checks.failedRerun ? { failedRerun: checks.failedRerun } : {}) } : null;
     for (const c of plan.taken) (x.commits[c].routes ??= {})[r.route] = { status: 'pr_open', pr: key }; setItems(x, plan.taken, 'pr_open', 'added to the open pull request', ctx.now());
     const added = [...new Set(plan.taken.map((c) => x.commits[c].item ?? c.slice(0, 10)))].join(', ');
     // Added under the delivery configuration: a reviewer's request or a failing check stays until the service no longer reports it.

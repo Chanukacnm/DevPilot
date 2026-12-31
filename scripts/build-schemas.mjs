@@ -86,6 +86,7 @@ const policyDef = obj({
   tests: obj({
     required: policyFlag('true: at least one check must be configured (tests.units or tests.discover)'),
     deliveryScope: { type: 'string', enum: ['affected', 'all'], description: 'all: tests.deliveryScope must be all' },
+    deliveryEvidence: { type: 'string', enum: ['content', 'tree'], description: 'tree: tests.deliveryEvidence must be tree' },
     lint: policyFlag('true: a check of kind lint must be configured'),
     types: policyFlag('true: a check of kind types must be configured'),
   }),
@@ -190,6 +191,7 @@ const schemas = {
         broadTriggers: list(['**/package.json', '**/{package-lock,npm-shrinkwrap}.json', '**/pnpm-{lock,workspace}.yaml', '**/yarn.lock', '**/bun.lock*', '.npmrc', '**/{tsconfig,jsconfig}*.json', '**/{vite,vitest,jest,playwright,cypress,babel,karma}*.config.*', '**/.babelrc*', '**/.mocharc*', '**/__mocks__/**', '**/*.{csproj,fsproj,sln,slnx}', '**/Directory.*.{props,targets}', '**/{global,nuget}.{json,config}', '**/{pyproject.toml,setup.py,setup.cfg,tox.ini,pytest.ini,poetry.lock,uv.lock}', '**/requirements*.txt', '**/Pipfile*', '**/go.{mod,sum,work}', '**/pom.xml', '**/*.gradle*', '**/gradle.properties', '**/Cargo.{toml,lock}', '**/Gemfile*', '**/composer.{json,lock}', '**/Dockerfile*', '**/docker-compose*', '.github/**', 'azure-pipelines*', '**/migrations/**'], undefined, 'A change here runs every check'),
         environment: list([], undefined, 'Names of environment variables that can change test results'),
         deliveryScope: oneOf('all', ['all', 'affected'], 'Checks that must hold for the combined change before delivery'),
+        deliveryEvidence: oneOf('content', ['content', 'tree'], 'Results that count before delivery. content: a result for the same check, the same content of every file it depends on and the same environment. tree: only a result for exactly the delivered content of the whole project'),
       }),
       commits: obj({ auto: bool(true), trailer: str('') }),
       delivery: obj({

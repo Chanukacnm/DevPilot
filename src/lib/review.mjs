@@ -19,7 +19,7 @@ import { loadSchema, validate } from './schema.mjs';
 import { move } from './lifecycle.mjs';
 import { approvalCheck, earlyExitApproved, requestApproval } from './approvals.mjs';
 import { currentTree, openTaskCopy } from './workspace.mjs';
-import { latestResult, taskSelection } from './testing.mjs';
+import { latestResult, proseOnly, taskSelection } from './testing.mjs';
 import { VISUAL_CATEGORY } from './visual.mjs';
 import { relatedWork } from './graph.mjs';
 import { refsOf } from './artifacts.mjs';
@@ -367,7 +367,7 @@ export function verificationProblems(ctx, d, item) {
     const invalid = sel.selected.filter((s) => s.action !== 'reuse' && latestResult(d, s.unit, s.fingerprint)?.status !== 'PASSED');
     if (invalid.length) add('TESTS', `Checks have no valid passing result: ${invalid.slice(0, 5).map((s) => s.unit.id).join(', ')}`);
     if (sel.missing.length) add('MISSING_TESTS', `Required tests do not exist: ${sel.missing.join(', ')}`);
-    if (!sel.selected.length && item.role !== 'documentation' && !item.inclusion) add('NO_CHECK', 'No check covers this change');
+    if (!sel.selected.length && item.role !== 'documentation' && !item.inclusion && !proseOnly(snap.files)) add('NO_CHECK', 'No check covers this change');
   }
   return out;
 }

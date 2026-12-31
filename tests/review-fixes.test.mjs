@@ -22,7 +22,8 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 function earlier(c) {
   const { pollSeconds, backoffSeconds, retries, simulatedStore, ...delivery } = c.delivery; const workflow = activeWorkflow(c);
   const { minReviews, maxRounds, ...review } = c.review; /* the review policy in the words it had then */
-  return hashOf({ mode: c.mode, review, workspace: c.workspace.strategySet ? c.workspace.strategy : 'worktree', maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests: c.tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities, ...(workflow !== 'auto' ? { workflow } : {}) });
+  const { deliveryEvidence, ...tests } = c.tests; /* a setting added later did not exist then */ if (deliveryEvidence !== 'content') tests.deliveryEvidence = deliveryEvidence;
+  return hashOf({ mode: c.mode, review, workspace: c.workspace.strategySet ? c.workspace.strategy : 'worktree', maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities, ...(workflow !== 'auto' ? { workflow } : {}) });
 }
 
 test('the design settings count in the scope approval only with design first or design stages; other projects keep their fingerprint (review finding 1)', () => {

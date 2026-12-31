@@ -220,7 +220,8 @@ Projects set up with 0.2.3 keep their earlier number of reviews, normally five, 
 
 - For each check, the engine follows imports, named files and your mappings to find what can influence it. This is precise for JavaScript, TypeScript and Python; in other languages every check counts as affected unless you add `tests.mappings`.
 - A result is reused only for the same content, command, runtime version and named environment variables.
-- A task's checks run in a temporary copy that holds exactly the content to be committed. By default every check runs on the delivered content before a pull request.
+- A task's checks run in a temporary copy that holds exactly the content to be committed. By default every check must hold for the delivered content before a pull request. A passing result from a check copy counts there while the files the analysis found for it are unchanged, so only the affected checks run again (`tests.deliveryEvidence`; `tree` runs every check again for new content). Results of tasks built in separate working copies are not from a check copy, so the first delivery still runs those checks unless it delivers exactly the content they ran on; later deliveries and branch checks reuse its results.
+- After a correction, the checks that failed run first, then the other affected checks, and the result says how many of each ran and how many results were reused. A change of documentation only needs no check; it is recorded as such, never as passed.
 - A check that fails for a transient reason is retried once by default. A flaky check never counts as passing.
 
 A task is verified when its last review is clean on the current content, its acceptance criteria are met, no blocking finding is open, every affected check has passed and no secret was found. Details: [test reliability](docs/test-reliability.md).
@@ -419,6 +420,7 @@ Settings are in each project's `.devpilot/config.json`; only differences from th
 | `review.minReviews` *, `review.maxRounds` * | 1, 8 | Fewest reviews; rounds before a blocker |
 | `review.blocking` * | critical, high, medium | Findings that must be fixed |
 | `tests.deliveryScope` * | `all` | Checks before a pull request |
+| `tests.deliveryEvidence` * | `content` | Before a pull request, reuse results whose dependencies are unchanged (`content`), or only results for exactly the delivered content (`tree`) |
 | `commits.auto` * | on | Commit verified tasks without asking each time |
 | `delivery.*` * | off | Pull requests |
 | `team.enabled` * | off | Several developers on one plan |

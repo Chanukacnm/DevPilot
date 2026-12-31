@@ -57,6 +57,7 @@ const FIELDS = [
   { key: 'review.allowEarlyExit', rule: 'offWins', check: (c, v) => !v && c.review.earlyExit && { actual: 'review.earlyExit is on', fix: set('review.earlyExit', false) } },
   { key: 'tests.required', rule: 'onWins', check: (c, v) => v && !c.tests.units.length && !c.tests.discover.length && { actual: 'no check is configured', fix: 'Add a check to tests.units or tests.discover (devpilot init finds the usual ones)' } },
   { key: 'tests.deliveryScope', rule: 'rank', order: ['affected', 'all'], check: (c, v) => v === 'all' && c.tests.deliveryScope !== 'all' && { actual: c.tests.deliveryScope, fix: set('tests.deliveryScope', 'all') } },
+  { key: 'tests.deliveryEvidence', rule: 'rank', order: ['content', 'tree'], check: (c, v) => v === 'tree' && c.tests.deliveryEvidence !== 'tree' && { actual: c.tests.deliveryEvidence, fix: set('tests.deliveryEvidence', 'tree') } },
   { key: 'tests.lint', rule: 'onWins', check: (c, v) => v && !c.tests.units.some((u) => u.kind === 'lint') && { actual: 'no check of kind lint', fix: 'Add the project\'s linter to tests.units with "kind": "lint"' } },
   { key: 'tests.types', rule: 'onWins', check: (c, v) => v && !c.tests.units.some((u) => u.kind === 'types') && { actual: 'no check of kind types', fix: 'Add the project\'s type check to tests.units with "kind": "types"' } },
   { key: 'security.scans', rule: 'union' },

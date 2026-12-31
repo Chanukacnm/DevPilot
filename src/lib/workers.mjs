@@ -26,7 +26,7 @@ import { renewLease } from './context.mjs';
 import { inspectCapability, matchCapabilities, recordProcedures, recordUse, requestCapability } from './capabilities.mjs';
 import { refsOf } from './artifacts.mjs';
 import { designOverlap, overlapIndex } from './graph.mjs';
-import { visualProblems } from './testing.mjs';
+import { proseOnly, runSummary, visualProblems } from './testing.mjs';
 import { contractProblems } from './contract.mjs';
 import { noticeNewDefault, taskStrategy } from './branch-policy.mjs';
 
@@ -702,7 +702,8 @@ export function recordTests(ctx, itemId, selection, results) {
       ...(selection.outside?.own ?? []).map((f) => ({ key: `outside:${f}`, severity: 'high', title: `${f} is used by the change but is not part of it`, expected: 'Every new file the change needs is part of its commit', actual: 'It exists only in the working folder, so the commit would not work for anybody else', correction: 'Name it in the files of your result if it belongs to the task, or stop using it', evidence: 'Imports of the changed files' })),
       ...(selection.ignored ?? []).map((f) => ({ key: `ignored:${f}`, severity: 'high', title: `${f} is left out by an ignore rule`, expected: 'Every file the task needs is part of the commit', actual: 'Git ignores it, so it would be missing for everybody else', correction: 'Move it to a place that is not ignored, or add an exception to .gitignore. Delete it if it is not needed', evidence: 'git ls-files --ignored' })),
       // Commits DevPilot did not make that no check covers are judged by their review; the combined checks still run (T11-a).
-      ...(!selection.selected.length && item.role !== 'documentation' && !item.inclusion && d.snapshots[item.snapshot].files.length ? [{ key: 'uncovered', severity: 'high', title: 'No test or check covers this change', expected: 'At least one automated check exercises the change', actual: 'Impact analysis found none', evidence: 'Test selection' }] : []),
+      // A change of documentation only needs no check: it is recorded as such (item.testing.notNeeded), never as passed.
+      ...(!selection.selected.length && item.role !== 'documentation' && !item.inclusion && d.snapshots[item.snapshot].files.length && !proseOnly(d.snapshots[item.snapshot].files) ? [{ key: 'uncovered', severity: 'high', title: 'No test or check covers this change', expected: 'At least one automated check exercises the change', actual: 'Impact analysis found none', evidence: 'Test selection' }] : []),
     ];
     // Files of the user that the change needs: the user commits them, then the task is checked again.
     // In a check copy another task's tracked change was not there. The commit does not need it when a check that passed there
@@ -749,10 +750,11 @@ export function recordTests(ctx, itemId, selection, results) {
       item.checkWait = { tasks, files: files.slice(0, 50), units: [...waitUnits].slice(0, 50), snapshot: item.snapshot, since: was?.snapshot === item.snapshot ? was.since : at, ...(together ? { together: { with: together.with, key: together.key } } : {}) };
       if (!was || was.snapshot !== item.snapshot || was.tasks.join() !== tasks.join()) emit('task.waits', { item: item.id, tasks, files, summary: `${item.id} waits for ${tasks.join(', ')}: ${[...waitUnits].slice(0, 3).join(', ')} fail${waitUnits.size === 1 ? 's' : ''} while ${files.slice(0, 3).join(', ')} hold${files.length === 1 ? 's' : ''} uncommitted changes of ${tasks.join(', ')}. Checked again when ${tasks.length === 1 ? 'it is' : 'they are'} committed or give the files up` });
     } else delete item.checkWait;
-    item.testing = { at, selected: selection.selected.length, total: selection.total, executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length, avoided: selection.total - selection.selected.length, selectionMs: selection.selectionMs, results: results.map((r) => ({ unit: r.unit, status: r.status, evidence: r.evidence, why: waitUnits.has(r.unit) ? `waits for ${uniq(waiting.filter((w) => w.unit === r.unit).map((w) => w.owner)).join(', ')}` : r.why ?? r.reason })) };
+    const cost = runSummary(d, results);
+    item.testing = { at, failedRerun: cost.failedRerun, avoidedMs: cost.avoidedMs, ...(!selection.selected.length && proseOnly(d.snapshots[item.snapshot]?.files ?? []) ? { notNeeded: 'documentation only: no check needed' } : {}), selected: selection.selected.length, total: selection.total, executed: results.filter((r) => r.status !== 'VALID_REUSED').length, reused: results.filter((r) => r.status === 'VALID_REUSED').length, avoided: selection.total - selection.selected.length, selectionMs: selection.selectionMs, results: results.map((r) => ({ unit: r.unit, status: r.status, evidence: r.evidence, why: waitUnits.has(r.unit) ? `waits for ${uniq(waiting.filter((w) => w.unit === r.unit).map((w) => w.owner)).join(', ')}` : r.why ?? r.reason })) };
     const t = d.meta.testTotals ?? { executed: 0, reused: 0, avoided: 0, ms: 0 };
     d.meta.testTotals = { executed: t.executed + item.testing.executed, reused: t.reused + item.testing.reused, avoided: t.avoided + item.testing.avoided, ms: t.ms + results.reduce((s, r) => s + (r.durationMs ?? 0), 0) };
-    emit('task.tested', { item: item.id, summary: `${item.id}: ${item.testing.executed} check(s) run, ${item.testing.reused} reused, ${problems.length} problem(s)` });
+    emit('task.tested', { item: item.id, summary: `${item.id}: ${item.testing.notNeeded ?? cost.text}, ${problems.length} problem(s)` });
     // Before the first review, failures go to the reviewer too, so one fix round can cover everything.
     // A visual difference within three times the threshold blocks only when the severity setting says so. One that does not
     // block is not sent to a fixer (who would have nothing to fix); the reviewers and the user see it.

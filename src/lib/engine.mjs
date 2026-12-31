@@ -498,7 +498,8 @@ export async function checkBranch(ctx) {
 
 /**
  * Without pull requests nothing would run all checks on the committed result. Test selection cannot see every way a test
- * uses a file, so when the work is quiet every check runs once on the branch as it is, unless that exact content passed.
+ * uses a file, so when the work is quiet every check must hold once on the branch as it is: a result made in a check copy is
+ * reused while what the analysis found for it is unchanged, unless tests.deliveryEvidence is "tree" (selectChecks).
  */
 /** Names of the failing tests in a check's saved output, in the forms common runners print. Empty when none is recognised. */
 export function failingTests(ctx, f) {
@@ -545,7 +546,7 @@ export async function checkWhole(ctx) {
   ctx.store.transact((d, emit) => {
     ctx.assertCoordinator(d); if (before) d.meta.baselineFailed = before; d.meta.wholeChecked = { head, at: nowIso(ctx.now()), failed: r.failed.map((f) => f.unit), alreadyFailing: already.map((f) => f.unit),
       // What the run covered, for the readiness record: how many checks, and the task commits in the checked branch.
-      checks: r.results?.length ?? 0, ...covered };
+      checks: r.results?.length ?? 0, ...(r.executed != null ? { executed: r.executed } : {}), ...covered };
     if (already.length) emit('branch.checked', { summary: `Still failing as before the work started: ${already.map((f) => f.unit).slice(0, 5).join(', ')}` });
     const open = openBlockers(d).find((b) => b.source === 'whole');
     if (!r.failed.length) { if (open) resolveQuietly(ctx, d, emit, open, 'All checks pass on the branch now'); emit('branch.checked', { summary: `All ${r.results?.length ?? 0} checks pass on the branch` }); return; }
@@ -584,7 +585,7 @@ export async function testTask(ctx, id) {
     try {
       const selection = taskSelection(s, it, { complete: true, copy });
       // Commits DevPilot did not make get a fresh run: earlier results are not reused for them (T11-a).
-      const results = await runChecks(s, { dir: copy.dir, selection, item: it, force: !!it.inclusion });
+      const results = await runChecks(s, { dir: copy.dir, selection, item: it, force: !!it.inclusion, clean: true });
       if (ctx.state.items[id].snapshot !== it.snapshot) return null;
       await checkTogether(s, it, selection, results); // two tasks that wait for each other (FO-4)
       if (ctx.state.items[id].snapshot !== it.snapshot) return null;

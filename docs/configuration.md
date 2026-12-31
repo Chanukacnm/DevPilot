@@ -29,7 +29,8 @@ Settings marked * are part of what you approve. Changing one asks for a new appr
 | `tests.discover` * | found in the project | File-based tests: a pattern and a command with `{file}` |
 | `tests.units` * | found in the project | Other checks, such as lint and build |
 | `tests.mappings` * | | Extra knowledge: these paths affect these checks |
-| `tests.deliveryScope` * | `all` | Checks before a pull request: `all` runs every check on exactly the delivered content, `affected` only what the change touches. Without pull requests, `all` runs every check once on the committed branch when the work is quiet |
+| `tests.deliveryScope` * | `all` | Checks before a pull request: with `all` every check must hold for exactly the delivered content, with `affected` only what the change touches. Without pull requests, with `all` every check must hold once on the committed branch when the work is quiet |
+| `tests.deliveryEvidence` * | `content` | Results that count for `tests.deliveryScope` `all`. `content`: a passing result of the same check, for the same content of every file the analysis found for it and the same environment, made in a check copy, at the first attempt, by a check with no flaky record, or a passing result for exactly the delivered content. So only checks whose dependencies changed run again. A check whose dependencies are uncertain depends on every file. A file the analysis cannot see is not part of this (see limitations). `tree`: only results for exactly the delivered content of the whole project, so every check runs again for each new delivered content |
 | `commits.auto` * | on | Commit verified tasks. Off: each verified task asks first |
 | `commits.trailer` * | | A line to add to every commit message. Lines of the form `Name: value` join the trailers, other text goes above them |
 | `delivery.*` * | off | See below |

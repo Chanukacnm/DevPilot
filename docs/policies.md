@@ -35,6 +35,7 @@ The policy does not duplicate the settings. Most fields say what the settings mu
 | `review.requireRuntimeEvidence`, `review.allowEarlyExit` | true, false | the setting of the same name |
 | `tests.required`, `tests.lint`, `tests.types` | true | a configured check (of kind `lint` or `types`) |
 | `tests.deliveryScope` | `all` | `tests.deliveryScope` is `all` |
+| `tests.deliveryEvidence` | `tree` | `tests.deliveryEvidence` is `tree` |
 | `security.scans` | more scans | the scans recorded, complete and current before delivery: `dependencies`, `licences`, `secrets`, and (in development) `sast`, `iac`, `config`, `auth`, `tools` |
 | `security.maxAllowedSeverity` | lower (`high`, `medium`, `low`, `none`) | unresolved findings above it block delivery. `medium` when not set |
 | `security.allowRiskAcceptance`, `security.maxAcceptanceDays` | false, fewer days | limits on accepted risks. 90 days when not set |

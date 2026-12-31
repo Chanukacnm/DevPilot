@@ -70,7 +70,15 @@ export function phaseProgress(ctx, d = ctx.state, { rows: given = null } = {}) {
 
 const stateOf = (e) => e.state ?? e.status;
 const newestByUnit = (list) => { const m = new Map(); for (const e of list) if (!m.has(e.unit) || m.get(e.unit).n < e.n) m.set(e.unit, e); return [...m.values()]; };
-const isIntegration = (e) => e.purpose === 'delivery' || e.kind === 'e2e' || /integration/i.test(String(e.unit ?? ''));
+// Of integration results, the latest by sequence: a result reused for a delivery counts where it was delivered (deliveredN).
+const countedAt = (e) => e.deliveredN ?? e.n;
+const latestCounted = (list) => { const m = new Map(); for (const e of list) { const o = m.get(e.unit); if (!o || countedAt(e) > countedAt(o)) m.set(e.unit, e); } return [...m.values()]; };
+// A reused pass ran on exactly the delivered content, so it is that delivery's result even when another task's newer content
+// superseded it since.
+const integState = (e) => (e.deliveredAt && e.status === 'PASSED' ? 'PASSED' : stateOf(e));
+// A result reused for a delivery (testing.mjs runChecks) counts as that delivery's result.
+const forDelivery = (e) => e.purpose === 'delivery' || !!e.deliveredAt;
+const isIntegration = (e) => forDelivery(e) || e.kind === 'e2e' || /integration/i.test(String(e.unit ?? ''));
 
 /** The pull request a task was delivered in last, if any: an open or merged one. One closed without a merge never counts. */
 const prOf = (d, id) => Object.values(d.prs ?? {}).filter((p) => (p.items ?? []).includes(id) && !['creating', 'closed'].includes(p.state)).sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt))).at(-1) ?? null;
@@ -108,9 +116,9 @@ export function readinessRecord(ctx, d = ctx.state, { release = null, rows: give
   // commit it checked, and when it covers every approved task. Of that run and a check for delivery, the later one decides.
   // Where that run is no longer made (pull requests on, or only affected checks), an old one says nothing.
   const w = d.meta?.wholeChecked; const wholeBad = [...(w?.failed ?? []), ...(w?.alreadyFailing ?? [])]; const del = ctx.config.delivery ?? {};
-  const delivers = del.authorized && (del.provider ?? 'none') !== 'none' && (del.routes?.length ?? 0) > 0; const applies = !delivers && (ctx.config.tests?.deliveryScope ?? 'all') === 'all'; const deliveryRuns = ev.filter((e) => e.purpose === 'delivery');
-  const whole = applies && w?.commits && (w.checks > 0 || wholeBad.length) && !deliveryRuns.some((e) => !(e.endedAt < w.at)) ? w : null;
-  const integ = newestByUnit(ev.filter(isIntegration)).filter((e) => !(whole && e.purpose === 'delivery')); const integOk = integ.filter((e) => stateOf(e) === 'PASSED');
+  const delivers = del.authorized && (del.provider ?? 'none') !== 'none' && (del.routes?.length ?? 0) > 0; const applies = !delivers && (ctx.config.tests?.deliveryScope ?? 'all') === 'all'; const deliveryRuns = ev.filter(forDelivery);
+  const whole = applies && w?.commits && (w.checks > 0 || wholeBad.length) && !deliveryRuns.some((e) => !((e.deliveredAt ?? e.endedAt) < w.at)) ? w : null;
+  const integ = latestCounted(ev.filter(isIntegration)).filter((e) => !(whole && forDelivery(e))); const integOk = integ.filter((e) => integState(e) === 'PASSED');
   const tip = whole ? ctx.git?.head?.() : null; const moved = !!tip && tip !== whole.head;
   const uncovered = whole ? scope.filter((r) => !whole.commits.includes(r.item.commit)).map((r) => r.item.id) : [];
   const why = integOk.length < integ.length ? 'a combined, integration or end-to-end check did not pass in its latest run'
@@ -119,8 +127,8 @@ export function readinessRecord(ctx, d = ctx.state, { release = null, rows: give
         : wholeBad.length ? `checks failed on the committed branch: ${wholeBad.slice(0, 6).join(', ')}`
           : uncovered.length ? `the run on the committed branch does not cover: ${uncovered.slice(0, 6).join(', ')}` : '');
   put('integration-verified', why ? 'not-reached' : 'reached',
-    [...integ.map((e) => `${e.unit}: ${String(stateOf(e)).toLowerCase()} (${e.id}${e.purpose === 'delivery' ? ', combined change before delivery' : ''})`),
-      ...(whole ? [`${whole.checks} check(s) run on the committed branch at ${String(whole.head).slice(0, 10)}, ${wholeBad.length} failed`] : [])], why);
+    [...integ.map((e) => `${e.unit}: ${String(integState(e)).toLowerCase()} (${e.id}${e.purpose === 'delivery' ? ', combined change before delivery' : e.deliveredAt ? ', reused for the combined change before delivery' : ''})`),
+      ...(whole ? [`${whole.checks} check(s) on the committed branch at ${String(whole.head).slice(0, 10)}${whole.executed != null ? ` (${whole.executed} run, ${whole.checks - whole.executed} reused)` : ''}, ${wholeBad.length} failed`] : [])], why);
 
   // Pull request facts, from the provider only.
   const provider = ctx.config.delivery?.provider ?? 'none'; const live = LIVE.has(provider);

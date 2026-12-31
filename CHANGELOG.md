@@ -1,5 +1,13 @@
 # Changes
 
+## Unreleased
+
+### Changed
+
+- **Results reused before delivery.** Before a pull request, and on the committed branch without pull requests, every check must still hold for the delivered content, but a passing result now counts there while the check, the content of every file the analysis found for it and its environment are unchanged, when it was made in a check copy, at the first attempt, by a check with no flaky record; a result for exactly the delivered content counts as before. Before, every check ran again for each new delivered content. A check whose dependencies are uncertain depends on every file, so any change runs it again. A file the analysis cannot see is not covered by this (`docs/limitations.md`). `tests.deliveryEvidence` `tree` keeps the earlier rule, and a policy can require it. The default leaves the approved policy unchanged, so no approval is asked again; the scope approval now says that results are reused. A reused result counts as the delivery's result in the readiness record. Results of tasks built in separate working copies are not from a check copy, so the first delivery still runs those checks unless it delivers exactly the content they ran on.
+- **After a correction, failed checks first.** Checks whose last result failed run first, then the longest. Each task's test run says how many failed checks ran again, how many other affected checks ran and how many results were reused; the pull request says how many checks ran, how many of them after a failure, and how many results were reused.
+- **Documentation-only changes.** A task that changes only documentation, licences or notices no longer gets the blocking finding "No test or check covers this change". It is recorded as needing no check, never as passed. Files that programs read are not treated as documentation: code with a notice-like name, plain text files, MDX, and files in examples, fixtures, snippets, templates, prompts, site content, skills, agents, commands, translations and contracts, and schemas.
+
 ## 0.3.0 (release candidate)
 
 This candidate is checked by its automated tests and the scripted demonstrations only. It has not yet been installed or seen working in a real Claude Code session. It reads projects saved by 0.2.3; see `docs/updating.md`, "Moving a project from 0.2.3 to this version".

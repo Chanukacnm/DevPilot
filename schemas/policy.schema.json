@@ -66,6 +66,14 @@
           ],
           "description": "all: tests.deliveryScope must be all"
         },
+        "deliveryEvidence": {
+          "type": "string",
+          "enum": [
+            "content",
+            "tree"
+          ],
+          "description": "tree: tests.deliveryEvidence must be tree"
+        },
         "lint": {
           "type": "boolean",
           "description": "true: a check of kind lint must be configured"

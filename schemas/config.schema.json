@@ -597,6 +597,15 @@
           ],
           "default": "all",
           "description": "Checks that must hold for the combined change before delivery"
+        },
+        "deliveryEvidence": {
+          "type": "string",
+          "enum": [
+            "content",
+            "tree"
+          ],
+          "default": "content",
+          "description": "Results that count before delivery. content: a result for the same check, the same content of every file it depends on and the same environment. tree: only a result for exactly the delivered content of the whole project"
         }
       }
     },
@@ -1326,6 +1335,14 @@
                 "all"
               ],
               "description": "all: tests.deliveryScope must be all"
+            },
+            "deliveryEvidence": {
+              "type": "string",
+              "enum": [
+                "content",
+                "tree"
+              ],
+              "description": "tree: tests.deliveryEvidence must be tree"
             },
             "lint": {
               "type": "boolean",
