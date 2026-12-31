@@ -138,7 +138,7 @@ export function branchView(ctx, d = ctx.state) {
     protected: protectedBranches(ctx.config), guard, commits: state('commit'), pushes: state('push'),
     worktrees: { strategy: taskStrategy(ctx, d), allowed: worktreesAllowed(ctx, d), approval: iso?.status === 'approved' ? iso.id : null, requested: iso?.status === 'pending' ? iso.id : null, existing: existingCopies(ctx, d) },
     notice: d.meta.branchPolicy?.worktreeNotice ?? null,
-    continued: d.meta.branch?.continued ?? null, adopted: d.meta.branch?.adoptions?.at(-1) ?? null, diverged: active && d.meta.branch?.name && active !== d.meta.branch.name ? { working: d.meta.branch.name, active, way: branchWay(ctx, d, active) } : null,
+    continued: d.meta.branch?.continued ?? null, adopted: d.meta.branch?.adoptions?.at(-1) ?? null, diverged: active && d.meta.branch?.name && active !== d.meta.branch.name ? { working: d.meta.branch.name, active, ...(continuesItself(ctx, d, active) ? { continues: true, way: continuesText(ctx, d, active) } : { continues: false, way: branchWay(ctx, d, active) }) } : null,
   };
 }
 
@@ -148,7 +148,7 @@ export function branchText(v) {
   return [
     `Branch: ${v.active ?? 'none (detached HEAD)'}${v.guard ? ` (${v.guard === 'target' ? 'a pull request target' : 'protected'}; commits: ${v.commits}${targets.length ? `; pushes: ${v.guard === 'target' ? 'never' : v.pushes}` : ''})` : ''}`,
     `Pull request target: ${targets.length ? targets.join(', ') : 'none (delivery has no route)'}`,
-    ...(v.diverged ? [`Work belongs to "${v.diverged.working}", not to "${v.diverged.active}": verified work waits. ${v.diverged.way ?? `To continue on "${v.diverged.active}": devpilot branch adopt`}`] : []),
+    ...(v.diverged?.continues ? [v.diverged.way] : v.diverged ? [`Work belongs to "${v.diverged.working}", not to "${v.diverged.active}": verified work waits. ${v.diverged.way ?? `To continue on "${v.diverged.active}": devpilot branch adopt`}`] : []),
     ...(v.adopted && v.adopted.to === v.working ? [`Adopted from "${v.adopted.from}" in ${v.adopted.approval}`] : v.continued && v.continued.to === v.working ? [`Continued from "${v.continued.from}", which this branch holds`] : []),
   ];
 }
@@ -210,6 +210,22 @@ function foreignOnBranch(ctx, d, head) {
   return { ...range, rows, theirs: [...rows.values()].filter((c) => !d.commits?.[c.sha]).map((c) => c.sha) };
 }
 
+/** Another branch than the one work belongs to, which holds the last commit DevPilot saw: the next pass goes on there (findUnexpectedCommits). */
+function holdsSeen(ctx, d, branch) {
+  const b = d.meta.branch; if (!branch || !b?.name || branch === b.name) return false;
+  try { const head = ctx.git.head(); return !!head && (!b.lastSeen || ctx.git.isAncestor(b.lastSeen, head)); } catch { return false; }
+}
+/**
+ * Work continues by itself on the checked-out branch, so no adoption is needed. Of a pull request target this is said only
+ * when the user allowed commits there; otherwise branchWay names the better way.
+ */
+export const continuesItself = (ctx, d, branch = ctx.git.branch()) => (guardOf(ctx.config, branch) !== 'target' || commitAllowed(d, branch)) && holdsSeen(ctx, d, branch);
+export function continuesText(ctx, d, branch) {
+  const guard = guardOf(ctx.config, branch);
+  const more = guard === 'target' ? '. You allowed commits there, but it is the target of pull requests and never pushed: to deliver, check out your own branch' : guard && !commitAllowed(d, branch) ? '. The branch is protected, so commits there need your typed approval' : '';
+  return `"${branch}" holds the last commit DevPilot saw on "${d.meta.branch.name}", so work continues on "${branch}" by itself, without an adoption${more}`;
+}
+
 /**
  * What the user can do while another branch than the one work belongs to is checked out (BA-4): adopt it, or, where an
  * adoption would be refused, check out their own branch or merge the work into this one. Used by the blocker, the commit
@@ -219,7 +235,9 @@ export function branchWay(ctx, d, branch = ctx.git.branch()) {
   const from = d.meta.branch?.name; let p;
   try { p = adoptionProblem(ctx, d); } catch { p = null; }
   if (p?.code === 'DETACHED') return `Check out "${from}", or a branch that holds its work, to continue`;
-  if (p?.code === 'TARGET') return `"${branch}" is the target of pull requests, so work does not continue there. Check out your own branch to continue`;
+  const target = guardOf(ctx.config, branch) === 'target'; /* also while a merge is in progress: an adoption is refused there either way */
+  if (target && holdsSeen(ctx, d, branch)) return `"${branch}" is the target of pull requests, so commits there need your typed approval and it is never pushed. Check out your own branch to continue without that`;
+  if (target) return `"${branch}" is the target of pull requests, so work does not continue there. Check out your own branch to continue`;
   if (p?.code === 'HISTORY') return `"${branch}" does not hold the commits DevPilot made on "${from}" and has not delivered. Merge "${from}" into "${branch}" yourself, and work then continues`;
   if (p && p.code !== 'SAME') return `${p.text}. Then, to continue on "${branch}", run "devpilot branch adopt": it asks for your typed approval`;
   return `To continue on "${branch}", run "devpilot branch adopt": it asks for your typed approval`;

@@ -8,6 +8,10 @@
 - **After a correction, failed checks first.** Checks whose last result failed run first, then the longest. Each task's test run says how many failed checks ran again, how many other affected checks ran and how many results were reused; the pull request says how many checks ran, how many of them after a failure, and how many results were reused.
 - **Documentation-only changes.** A task that changes only documentation, licences or notices no longer gets the blocking finding "No test or check covers this change". It is recorded as needing no check, never as passed. Files that programs read are not treated as documentation: code with a notice-like name, plain text files, MDX, and files in examples, fixtures, snippets, templates, prompts, site content, skills, agents, commands, translations and contracts, and schemas.
 
+### Fixed
+
+- **Branch line of `devpilot status` and `devpilot doctor`.** After you checked out another branch that already holds the last commit DevPilot saw, both asked for `devpilot branch adopt` until the next pass, although work continues there by itself. They now say that it continues, as the blocker saved by 0.2.3 already did. They name the typed approval that commits on a protected branch need. On a pull request target all three advise your own branch, and name that approval while it is missing.
+
 ## 0.3.0 (release candidate)
 
 This candidate is checked by its automated tests and the scripted demonstrations only. It has not yet been installed or seen working in a real Claude Code session. It reads projects saved by 0.2.3; see `docs/updating.md`, "Moving a project from 0.2.3 to this version".
