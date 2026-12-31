@@ -274,7 +274,7 @@ test('in the shared folder a file of the user that the change imports is asked a
 test('the branch check does not blame a task for a check that failed before the work started', async (t) => {
   const old = "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('old', () => assert.equal(1, 2));\n";
   const { ctx } = makeProject(t, { files: { 'tests/old.test.mjs': old } }); start(ctx, [task('T1')]); await drive(ctx);
-  assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.deepEqual(ctx.state.meta.wholeChecked?.alreadyFailing, ['tests/old.test.mjs']); assert.equal(openBlockers(ctx.state).filter((b) => b.source === 'whole').length, 0);
+  assert.equal(ctx.state.items.T1.delivery, 'committed'); assert.deepEqual(ctx.state.meta.wholeChecked?.alreadyFailing, ['tests/old.test.mjs']); assert.deepEqual(ctx.state.meta.wholeChecked.commits, [ctx.state.items.T1.commit]); assert.equal(openBlockers(ctx.state).filter((b) => b.source === 'whole').length, 0);
   // A new failure in a file that already had one is the work's.
   const both = `${old}import fs from 'node:fs';\nconst { file } = JSON.parse(fs.readFileSync('tests/data.json', 'utf8'));\ntest('mode', () => assert.equal(fs.readFileSync(file, 'utf8'), 'on'));\n`;
   const p = makeProject(t, { files: { 'tests/old.test.mjs': both, 'tests/data.json': '{ "file": "src/mode.txt" }', 'src/mode.txt': 'on' } }); start(p.ctx, [task('T1')]);

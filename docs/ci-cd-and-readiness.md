@@ -65,7 +65,7 @@ Limits: only GitHub and the simulated provider report check results. Azure DevOp
 |---|---|
 | Locally implemented | every approved task has a recorded worker result |
 | Locally verified | every approved task is verified and the latest run of each check passed |
-| Integration verified | the latest combined, integration and end-to-end runs passed |
+| Integration verified | the latest combined, integration and end-to-end runs passed. Without pull requests, the run of every check on the committed branch counts, when it covers every approved task and the branch has not moved since |
 | CI verified | the provider reports the pull request checks as passed, and no required check of these changes is failing |
 | PR approved | the provider reports the pull request as approved |
 | Merged | the provider reports the merge and the target branch contains the reviewed content |

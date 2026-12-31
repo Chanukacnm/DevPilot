@@ -446,3 +446,19 @@ test('decisions carry risks, the consequences of each option, who may decide and
   const old = decisionView(ctx.state, ctx.state.decisions[r.id]);
   assert.deepEqual([old.risks, old.authority, old.consequences], [[], 'user', [{ option: 'A', consequence: '' }, { option: 'B', consequence: '' }]]);
 });
+
+test('agents: the log says once that an agent started, whether its launch was answered before or after the start event', async (t) => {
+  const { ctx } = withCopies(t); start(ctx, [task('T1'), task('T2')]); const [a, b] = (await advance(ctx)).started;
+  for (const [w, use] of [[a, 'u-a'], [b, 'u-b']]) assert.equal(launchDecision(ctx, { prompt: w.prompt, agentType: `devpilot:${w.agent}`, toolUseId: use }).allow, true);
+  agentLaunched(ctx, { toolUseId: 'u-a', agentId: 'x' }); agentStarted(ctx, { agentId: 'x', agentType: `devpilot:${a.agent}` });
+  agentStarted(ctx, { agentId: 'y', agentType: `devpilot:${b.agent}` }); agentLaunched(ctx, { toolUseId: 'u-b', agentId: 'y' });
+  const log = ctx.store.recent(200).filter((e) => e.type === 'worker.started').map((e) => e.summary.split(':')[0]);
+  assert.deepEqual(log.sort(), [a.id, b.id].sort());
+  // The agent of the second ticket starts first and is taken for the first one's, until its launch is answered.
+  const p = withCopies(t); start(p.ctx, [task('T1'), task('T2')]); const [c, e] = (await advance(p.ctx)).started;
+  for (const [w, use] of [[c, 'u-c'], [e, 'u-e']]) assert.equal(launchDecision(p.ctx, { prompt: w.prompt, agentType: `devpilot:${w.agent}`, toolUseId: use }).allow, true);
+  agentStarted(p.ctx, { agentId: 'q', agentType: `devpilot:${e.agent}` }); agentLaunched(p.ctx, { toolUseId: 'u-e', agentId: 'q' });
+  agentStarted(p.ctx, { agentId: 'p', agentType: `devpilot:${c.agent}` }); agentLaunched(p.ctx, { toolUseId: 'u-c', agentId: 'p' });
+  assert.equal(p.ctx.state.workers[c.id].agentId, 'p'); assert.equal(p.ctx.state.workers[e.id].agentId, 'q');
+  assert.deepEqual(p.ctx.store.recent(200).filter((x) => x.type === 'worker.started').map((x) => x.summary.split(':')[0]).sort(), [c.id, e.id].sort());
+});

@@ -94,8 +94,12 @@ export const openBlocking = (ctx, d, item) => findingsOf(d, item).filter((f) => 
 export const reviewsOf = (d, item) => Object.values(d.reviews).filter((r) => r.item === item.id && r.round === (item.round ?? 0)).sort((a, b) => a.cycle - b.cycle);
 
 /** Changed files in a sensitive area. Tests and documents about such an area are not the area itself. */
-/** A task whose own words are about speed, load, resources or concurrency gets a performance reviewer for its performance and edge-case cycle. */
-export const aboutPerformance = (item) => /\b(?:performance|latency|throughput|scalab\w*|scal(?:e|ing) to|memory|cpu|slow\w*|faster|response times?|load times?|under load|caching|cache[ds]?|n\+1|pagination|indexe?s?|timeouts?|concurren\w*|race conditions?|deadlocks?|parallel\w*)\b/i
+/**
+ * A task whose own words are about speed, load, resources or concurrency gets a performance reviewer for its performance
+ * and edge-case cycle. "index" counts as the index of a database, except where the words say that it is a file, a module
+ * or a page.
+ */
+export const aboutPerformance = (item) => /\b(?:performance|latency|throughput|scalab\w*|scal(?:e|ing) to|memory|cpu|slow\w*|faster|response times?|load times?|under load|caching|cache[ds]?|n\+1|pagination|indexes|(?<![/\\])index(?!\.\w|[ -](?:modules?|pages?|files?|routes?|views?|screens?|components?|templates?|barrels?|scripts?|exports?|entry|entries)\b(?! by\b))|timeouts?|concurren\w*|race conditions?|deadlocks?|parallel\w*)\b/i
   .test([item.title, item.objective, item.description, ...(item.acceptance ?? []).map((a) => a.text)].filter(Boolean).join(' '));
 /**
  * The specialist reviews the standard cycles gave a task, which the default of one review keeps (AR-3): security for a
