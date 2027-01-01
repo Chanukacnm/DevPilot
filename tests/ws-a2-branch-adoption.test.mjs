@@ -133,10 +133,39 @@ test('T9 with 0.2.3: on a branch that holds every DevPilot commit, the blocker t
     delete d.meta.branch.diverged;
   });
   const shown = overview(ctx).blockers.find((b) => b.id === 'B-90');
-  assert.match(shown.title, /"mine" is checked out and holds every commit DevPilot made on "main", so work continues on "mine" by itself/);
+  assert.match(shown.title, /"mine" holds the last commit DevPilot saw on "main", so work continues on "mine" by itself/);
   assert.doesNotMatch(shown.title, /branch adopt|Switch back/i); assert.equal(shown.recommended, '');
   reconcile(ctx);
   assert.equal(ctx.state.meta.branch.name, 'mine'); assert.notEqual(ctx.state.blockers['B-90'].status, 'open');
+});
+
+test('T9: before the next pass, status, doctor and an old blocker say the same: work continues by itself on a branch that holds it, and an own branch is advised on a pull request target', async (t) => {
+  const { root, ctx } = await verifiedThenSwitched(t); const old = (to) => `Work started on "main", but the project is now on "${to}". Switch back to continue.`;
+  const views = async () => ({ status: statusText(ctx), doctor: (await doctor(createContext(root))).find((c) => c.name === 'Branch') });
+  // A new branch at the commit DevPilot saw last: the next pass goes on there, so nothing asks for an adoption.
+  git(root, 'switch', '-q', '-c', 'mine', 'main'); let v = await views();
+  assert.match(v.status, /"mine" holds the last commit DevPilot saw on "main", so work continues on "mine" by itself/); assert.doesNotMatch(v.status, /^Work belongs|verified work waits/m);
+  assert.match(v.doctor.text, /work continues on "mine" by itself/); assert.notEqual(v.doctor.ok, false, 'not a problem'); assert.doesNotMatch(v.doctor.text, /branch adopt/);
+  reconcile(ctx); assert.equal(ctx.state.meta.branch.name, 'mine', 'and the pass does that'); v = await views(); assert.equal(v.doctor, undefined);
+  // Back on main, the pull request target, which holds everything too. The setup allowed commits there, so the next pass goes on without a question, and all three say that.
+  git(root, 'switch', '-q', 'main');
+  ctx.store.transact((d) => { d.blockers['B-91'] = { id: 'B-91', item: 'T1', kind: 'technical', title: old('main').replace('Work started on "main"', 'Work started on "mine"'), evidence: '', source: 'commit', options: [], recommended: '', findings: [], decision: null, codes: [], affects: [], status: 'open', at: new Date(ctx.now()).toISOString(), history: [], risks: [], owner: 'coordinator' }; });
+  const three = async () => { const x = await views(); return [x.status, x.doctor.text, overview(ctx).blockers.find((b) => b.id === 'B-91').title]; };
+  assert.equal(policy.commitAllowed(ctx.state, 'main'), true);
+  for (const x of await three()) { assert.match(x, /work continues on "main" by itself.*You allowed commits there.*check out your own branch/); assert.doesNotMatch(x, /need your typed approval|branch adopt/); }
+  // Without that approval the advice is to use an own branch.
+  ctx.store.transact((d) => { for (const [id, x] of Object.entries(d.approvals)) if (x.kind === 'protected-branch') delete d.approvals[id]; });
+  for (const x of await three()) { assert.match(x, /"main" is the target of pull requests.*Check out your own branch/); assert.match(x, /commits there need your typed approval/); assert.doesNotMatch(x, /by itself|branch adopt|does not continue/); }
+  // The same while a merge is in progress there, because an adoption of a target is always refused.
+  const mergeHead = path.join(root, '.git', 'MERGE_HEAD'); fs.writeFileSync(mergeHead, `${git(root, 'rev-parse', 'feature/existing')}\n`);
+  assert.doesNotMatch((await views()).status, /branch adopt/); fs.rmSync(mergeHead);
+  reconcile(ctx); assert.equal(ctx.state.meta.branch.name, 'main', 'the pass goes on there, and a commit then needs the approval');
+  // A protected branch that is no target: work continues, and the approval it needs is named.
+  git(root, 'switch', '-q', '-c', 'develop'); v = await views();
+  for (const x of [v.status, v.doctor.text]) assert.match(x, /work continues on "develop" by itself.*protected, so commits there need your typed approval/);
+  // A branch without DevPilot's work still needs the adoption.
+  git(root, 'switch', '-q', 'feature/existing'); v = await views();
+  assert.match(v.status, /Work belongs to "main", not to "feature\/existing": verified work waits.*devpilot branch adopt/); assert.equal(v.doctor.ok, false);
 });
 
 test('T9 (b, c): only a typed answer adopts, and a HEAD that moved since the request supersedes it', async (t) => {

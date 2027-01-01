@@ -64,12 +64,20 @@ function programOf(bin) {
 const environmentOf = (config, unit) => ({ platform: process.platform, arch: process.arch, node: process.version, program: programOf(unit.command[0]), vars: Object.fromEntries(config.tests.environment.map((k) => [k, hashOf(process.env[k] ?? null)])) });
 export const fingerprint = (ctx, graph, unit) => hashOf({ unit: unit.id, command: unit.command, cwd: unit.cwd, content: graph.contentHash(unit), environment: environmentOf(ctx.config, unit) });
 
-/** The newest result for a check with this fingerprint, if it can be relied on. `tree` accepts only results for exactly this content of the whole project. */
-export function validEvidence(state, unit, print, tree = null) {
+/**
+ * The newest result for a check with this fingerprint, if it can be relied on. `tree` accepts only results for exactly this
+ * content of the whole project. `delivery` is the delivered content: a pass for exactly that content counts as before; another
+ * pass counts only when it was made in a check copy (no ignored or uncommitted file could influence it), passed at its first
+ * attempt, and its check has no flaky record; otherwise the check runs again.
+ */
+export function validEvidence(state, unit, print, tree = null, delivery = null) {
   if (unit.deterministic === false) return null;
   // A flaky result is the newest of its content too, so an older pass of the same content is not reused past it.
   const found = Object.values(state.evidence).filter((e) => e.unit === unit.id && e.fingerprint === print && ['PASSED', 'FAILED', 'FLAKY'].includes(e.status) && (!tree || e.tree === tree));
-  return found.sort((a, b) => b.n - a.n)[0] ?? null;
+  const newest = found.sort((a, b) => b.n - a.n)[0] ?? null;
+  // A result for exactly the delivered content counts as it always did; only reuse by the fingerprint asks more.
+  if (delivery && newest?.status === 'PASSED' && newest.tree !== delivery && (newest.clean !== true || newest.outcome === 'passed-on-retry' || Object.values(state.meta?.flaky ?? {}).some((f) => f.unit === unit.id))) return null;
+  return newest;
 }
 
 /** The newest result for exactly this content. Checks that may not be reused still count for the content they ran on. */
@@ -85,16 +93,23 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
   const sensitive = sensitiveFiles(ctx, changed);
   const gone = changed.filter((f) => !graph.files.has(f)); // a deleted file is in nobody's closure, so look at names too
   const mapped = new Set(ctx.config.tests.mappings.filter((m) => changed.some((f) => matchesAny(f, m.paths))).flatMap((m) => m.units));
-  // The full run before delivery is the safety net for everything the analysis cannot see, so there it is not asked.
-  const whole = scope === 'delivery' && ctx.config.tests.deliveryScope === 'all' ? tree ?? 'unknown' : null; const selected = []; const skipped = [];
+  // Before delivery every check must hold for the delivered content, whatever the analysis says, so there it is not asked.
+  // A passing result counts when the check, the content of every file the analysis found for it and its environment are
+  // unchanged (its fingerprint), and it was made in a check copy, at the first attempt, by a check with no flaky record, or
+  // for exactly the delivered content (validEvidence). A check whose dependencies are uncertain depends on every file, so
+  // any change runs it again. A file the analysis cannot see is not in the fingerprint (docs/limitations.md);
+  // tests.deliveryEvidence "tree" counts only results for exactly the delivered content of the whole project, so every check
+  // runs again for new content.
+  const whole = scope === 'delivery' && ctx.config.tests.deliveryScope === 'all' && ctx.config.tests.deliveryEvidence === 'tree' ? tree ?? 'unknown' : null;
+  const delivery = scope === 'delivery' && ctx.config.tests.deliveryScope === 'all' && !whole ? tree ?? 'unknown' : null; const selected = []; const skipped = [];
   for (const u of units) {
     if (u.scope === 'delivery' && scope !== 'delivery') continue;
     if (u.kind === 'visual') {
       const v = selectVisual(ctx, u, { dir, changed, named, mapped, scope, screens });
       if (v.skip) { skipped.push({ unit: u.id, reason: v.skip }); continue; }
       const print = hashOf({ check: fingerprint(ctx, graph, u), design: v.visual.design.hash, screens: v.visual.screens, viewports: v.visual.viewports, threshold: v.visual.threshold });
-      const prior = validEvidence(state, u, print, whole);
-      selected.push({ whole, tree, unit: u, reason: v.reason, fingerprint: print, files: graph.closure(u).files.size, prior, action: prior?.status === 'PASSED' ? 'reuse' : 'run', visual: v.visual });
+      const prior = validEvidence(state, u, print, whole, delivery);
+      selected.push({ whole, delivery, tree, unit: u, reason: v.reason, fingerprint: print, files: graph.closure(u).files.size, prior, action: prior?.status === 'PASSED' ? 'reuse' : 'run', visual: v.visual });
       continue;
     }
     const c = graph.closure(u);
@@ -111,8 +126,8 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
     if (!reason) reason = related.find((r) => r.all || r.pattern === u.id || (u.file && matchesAny(u.file, r.pattern)))?.reason ?? null;
     if (!reason) continue;
     const print = fingerprint(ctx, graph, u);
-    const prior = validEvidence(state, u, print, whole);
-    selected.push({ whole, tree, unit: u, reason, fingerprint: print, files: c.files.size, prior, action: prior?.status === 'PASSED' ? 'reuse' : 'run' });
+    const prior = validEvidence(state, u, print, whole, delivery);
+    selected.push({ whole, delivery, tree, unit: u, reason, fingerprint: print, files: c.files.size, prior, action: prior?.status === 'PASSED' ? 'reuse' : 'run' });
   }
   const missing = named.filter((n) => !units.some((u) => n === u.id || (u.file && matchesAny(u.file, n))));
   const out = { selected, skipped, total: units.filter((u) => scope === 'delivery' || u.scope !== 'delivery').length, missing, selectionMs: Math.round(performance.now() - started), broad: broad.length > 0 || sensitive.length > 0 };
@@ -321,15 +336,24 @@ export const evidenceLinks = (e) => ({ acceptance: e.acceptance ?? [], findings:
  * Make the selected checks hold: reuse what is valid, run the rest. Two processes never run the same check on the same
  * content at once: the second waits for the first result. Returns one row per check.
  */
-export async function runChecks(ctx, { dir, selection, item = null, purpose = 'task', commit = null, force = false }) {
-  const results = []; const queue = [...selection.selected]; const reliability = retrySettings(ctx.config);
+export async function runChecks(ctx, { dir, selection, item = null, purpose = 'task', commit = null, force = false, clean = false }) {
+  const results = []; const reliability = retrySettings(ctx.config);
+  // Checks whose last result failed go first, so a fix is known to hold soonest; then the longest, so runners finish together.
+  const last = new Map(); for (const e of Object.values(ctx.store.read().evidence ?? {})) if (!last.has(e.unit) || last.get(e.unit).n < e.n) last.set(e.unit, e);
+  const failedLast = (s) => ['FAILED', 'FLAKY'].includes(last.get(s.unit.id)?.status);
+  const queue = [...selection.selected].sort((a, b) => failedLast(b) - failedLast(a) || (last.get(b.unit.id)?.durationMs ?? 0) - (last.get(a.unit.id)?.durationMs ?? 0));
   const limit = ctx.config.concurrency.testRunners; const me = `${process.pid}-${shortId(3)}`;
   const claim = (s) => ctx.store.transact((d) => {
     const key = `${s.unit.id}@${s.fingerprint.slice(0, 16)}`;
     const now = ctx.now();
     for (const [k, r] of Object.entries(d.runs)) if (now - Date.parse(r.at) > (r.timeoutSeconds + 60) * 1000 || !processAlive(r.pid)) delete d.runs[k];
-    const prior = force ? null : validEvidence(d, s.unit, s.fingerprint, s.whole);
-    if (prior?.status === 'PASSED') return { prior };
+    const prior = force ? null : validEvidence(d, s.unit, s.fingerprint, s.whole, s.delivery);
+    if (prior?.status === 'PASSED') {
+      // A result reused for a delivery counts as that delivery's result too, for the readiness record (readiness.mjs).
+      // deliveredN places it among the results by sequence, between the last recorded one and the next.
+      if (purpose === 'delivery' && (s.delivery || s.whole)) Object.assign(prior, { deliveredAt: nowIso(now), deliveredN: (d.meta.evidenceSeq ?? 0) + 0.5 });
+      return { prior };
+    }
     const active = Object.values(d.runs);
     if (d.runs[key] || active.length >= limit) return { wait: true };
     for (const res of s.unit.resources ?? []) if (active.filter((r) => r.resources.includes(res)).length >= (ctx.config.concurrency.resources[res] ?? 1)) return { wait: true };
@@ -346,7 +370,7 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
     fs.writeFileSync(path.join(ctx.root, log), `$ ${s.unit.command.join(' ')}\n${r.output}\n[exit ${r.exitCode}${r.note ? `: ${r.note}` : ''}]\n`);
     d.evidence[id] = {
       id, n, unit: s.unit.id, kind: s.unit.kind, item: item?.id ?? null, cycle: item?.cycle ?? null, purpose, acceptance: (d.items[item?.id]?.acceptance ?? []).map((a) => a.id), findings: relatedFindings(d, item, s.unit), phase: purpose === 'delivery' ? 'delivery suite' : purpose === 'together' ? 'run together with the files of another task' : failedBefore ? 'corrected or repeated run' : 'first run', reason: s.reason, command: s.unit.command.join(' '),
-      commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, environment: environmentOf(ctx.config, s.unit), status: r.status, state: r.status === 'CHANGED' ? 'REQUIRES_RETEST' : r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, ...(r.elapsedMs != null ? { elapsedMs: r.elapsedMs } : {}), ...(r.overBudgetMs ? { overBudgetMs: r.overBudgetMs } : {}), log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
+      commit, fingerprint: s.fingerprint, tree: r.status === 'CHANGED' ? null : s.tree ?? null, ...(clean ? { clean: true } : {}), environment: environmentOf(ctx.config, s.unit), status: r.status, state: r.status === 'CHANGED' ? 'REQUIRES_RETEST' : r.status, exitCode: r.exitCode, counts: r.counts, note: r.note, startedAt: r.startedAt, endedAt: r.endedAt, durationMs: r.durationMs, ...(r.elapsedMs != null ? { elapsedMs: r.elapsedMs } : {}), ...(r.overBudgetMs ? { overBudgetMs: r.overBudgetMs } : {}), log, validity: r.status === 'CHANGED' ? 'not usable: files changed during the run' : 'valid',
       ...(r.visual ? { visual: r.visual } : {}),
       // A run that DevPilot's own total time budget cut short keeps its result and says so: it is no evidence about the check.
       ...(r.budgetStopped && r.status === 'FAILED' ? { budgetStopped: true } : {}),
@@ -390,13 +414,33 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
         if (c.wait) { await new Promise((r) => setTimeout(r, 150)); continue; }
         let r; try { r = moved(s.unit) ?? (s.visual ? await runVisual(ctx, s, dir, { item, purpose }) : await executeWithRetries(s.unit, dir, { settings: reliability, moved: () => moved(s.unit), cancelled, owned: () => owned(c.key) })); const now = r.status === 'CHANGED' ? null : moved(s.unit); if (now) r = { ...r, status: 'CHANGED', note: now.note }; } catch (e) { r = { status: 'FAILED', exitCode: null, counts: null, note: e.message, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, output: redact(e.message), failure: classifyFailure({ error: e.message }) }; }
         const ev = record(s, r, c.key);
-        results.push({ unit: s.unit.id, status: ev.status, evidence: ev.id, reason: s.reason, durationMs: ev.durationMs, note: ev.note, ...(ev.failure ? { failure: ev.failure.class } : {}), ...(ev.outcome === 'passed-on-retry' ? { outcome: ev.outcome } : {}) });
+        results.push({ unit: s.unit.id, status: ev.status, evidence: ev.id, reason: s.reason, durationMs: ev.durationMs, note: ev.note, ...(failedLast(s) ? { afterFailure: true } : {}), ...(ev.failure ? { failure: ev.failure.class } : {}), ...(ev.outcome === 'passed-on-retry' ? { outcome: ev.outcome } : {}) });
         break;
       }
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, worker));
   return results.sort((a, b) => (a.unit < b.unit ? -1 : 1));
+}
+// Prose that programs do not read: documentation and notices. Notice files count only without an extension or with a text
+// one (src/Notice.tsx is code). Other plain .txt files (requirements.txt) and MDX (compiled) are left out, and so are files
+// that programs read as text: examples, samples, fixtures, snippets, templates, prompts, site content, skills, agents,
+// commands, translations, contracts and schemas.
+const PROSE = /\.(?:md|markdown|rst|adoc|asciidoc)$|(?:^|\/)(?:LICEN[CS]E|COPYING|NOTICE|AUTHORS)(?:\.(?:md|txt|rst))?$/i;
+const NOT_PROSE = /(?:^|\/)(?:examples?|samples?|fixtures?|__fixtures__|testdata|test-data|snippets?|templates?|prompts?|content|_posts|posts|skills?|agents?|commands?|locales?|i18n|translations?|contracts?)\/|(?:^|\/)(?:openapi|swagger|asyncapi)\b|schema|(?:^|\/)(?:SKILL|AGENT)\.md$/i;
+/** Whether a change is documentation only, so that no check is needed for it. A check that covers one of the files still runs. */
+export const proseOnly = (files) => files.length > 0 && files.every((f) => PROSE.test(f) && !NOT_PROSE.test(f));
+
+/**
+ * What a set of results cost against running every one: failed checks run again, other affected checks run, results reused,
+ * and the time the reused ones took when they last ran. Results that did not pass are counted as run, never as passed.
+ */
+export function runSummary(state, results) {
+  // Only checks that ran to a result count as run; one stopped before it started (files changed) is not run.
+  const ran = results.filter((r) => ['PASSED', 'FAILED', 'FLAKY'].includes(r.status)); const reused = results.filter((r) => r.status === 'VALID_REUSED');
+  const out = { failedRerun: ran.filter((r) => r.afterFailure).length, impactedRun: ran.filter((r) => !r.afterFailure).length, reused: reused.length, notRun: results.length - ran.length - reused.length, ranMs: ran.reduce((a, r) => a + (r.durationMs ?? 0), 0), avoidedMs: reused.reduce((a, r) => a + (state?.evidence?.[r.evidence]?.durationMs ?? 0), 0) };
+  out.text = `${out.failedRerun} failed check(s) run again, ${out.impactedRun} affected check(s) run, ${out.reused} result(s) reused${out.notRun ? `, ${out.notRun} not run` : ''}`;
+  return out;
 }
 const processAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 

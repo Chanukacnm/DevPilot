@@ -101,7 +101,10 @@ export function policyFingerprint(c, d = null) {
   const protectedSet = c.branch?.protected?.length ? { protectedBranches: [...new Set(c.branch.protected)].sort() } : {};
   // The review policy counts in the words it had before minReviews and maxRounds, so an unchanged policy keeps its approval.
   const { minReviews, maxRounds, ...review } = c.review; review.cycles = minReviews; review.extraCycles = maxRounds - minReviews;
-  const base = hashOf({ mode: c.mode, review, workspace: 'worktree', maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests: c.tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities, ...(workflow !== 'auto' ? { workflow } : {}), ...protectedSet });
+  // Results reused by their content before delivery are the default and count as before tests.deliveryEvidence existed, so
+  // an unchanged policy keeps its approval. The stricter whole-tree rule counts once set: going back from it needs a new approval.
+  const { deliveryEvidence, ...tests } = c.tests; if (deliveryEvidence && deliveryEvidence !== 'content') tests.deliveryEvidence = deliveryEvidence;
+  const base = hashOf({ mode: c.mode, review, workspace: 'worktree', maxWorkers: c.concurrency.maxWorkers, commits: c.commits, delivery, tests, team: c.team.enabled ? [c.team.remote, c.team.branch] : false, capabilities: c.capabilities, ...(workflow !== 'auto' ? { workflow } : {}), ...protectedSet });
   const design = designPolicy(c, d);
   return design ? hashOf({ policy: base, design }) : base;
 }

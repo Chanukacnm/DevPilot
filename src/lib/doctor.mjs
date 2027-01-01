@@ -7,7 +7,7 @@ import { openBlockers } from './blockers.mjs';
 import { runnerAlive } from './report.mjs';
 import { CHANGED, FOREIGN, copyOf, settingsMissing } from './context.mjs';
 import { verifyChain } from './audit.mjs';
-import { branchWay } from './branch-policy.mjs';
+import { branchWay, continuesItself, continuesText } from './branch-policy.mjs';
 
 export async function doctor(ctx, { repair = false, restore = false, orphan = null } = {}) {
   const out = []; const add = (name, ok, text) => out.push({ name, ok, text });
@@ -33,7 +33,8 @@ export async function doctor(ctx, { repair = false, restore = false, orphan = nu
   try { const l = ctx.store.loadAny(); const copy = copyOf(ctx, l.state); if (!l.stopped && copy !== 'own') add('Copy of the project', false, copy === 'changed' ? CHANGED : FOREIGN); } catch { /* not a repository */ }
   let d; try { d = ctx.state; } catch { return out; }
   add('Repository', ctx.git.isRepo() && !!ctx.git.head(), ctx.git.branch() ? `branch ${ctx.git.branch()}` : 'not on a branch');
-  if (d.meta.branch && ctx.git.branch() !== d.meta.branch.name) add('Branch', false, `Work belongs to "${d.meta.branch.name}", but "${ctx.git.branch() ?? 'no branch'}" is checked out, so verified work is not committed. ${branchWay(ctx, d)}`); /* the same advice as the blocker (BA-4) */
+  if (continuesItself(ctx, d)) add('Branch', null, continuesText(ctx, d, ctx.git.branch()));
+  else if (d.meta.branch && ctx.git.branch() !== d.meta.branch.name) add('Branch', false, `Work belongs to "${d.meta.branch.name}", but "${ctx.git.branch() ?? 'no branch'}" is checked out, so verified work is not committed. ${branchWay(ctx, d)}`); /* the same advice as the blocker (BA-4) */
   const seen = d.meta.activation?.checkedAt; add('Activation', d.meta.activation?.status === 'ACTIVE' ? true : null, d.meta.activation?.status === 'ACTIVE' ? `${d.meta.activation.mode.toLowerCase().replaceAll('_', ' ')}, checked ${seen}` : 'not active. Use /devpilot:activate');
   const observed = Object.values(d.workers).some((w) => w.runtime); add('Hooks', observed ? true : null, observed ? 'Claude Code has reported finished agents' : 'No agent result has arrived through a hook yet. This is confirmed with the first agent');
   const log = path.join(ctx.root, '.devpilot', 'logs', 'hooks.log'); if (fs.existsSync(log)) { const lines = fs.readFileSync(log, 'utf8').trim().split('\n'); const recent = lines.filter((l) => Date.now() - Date.parse(l.slice(0, 24)) < 86_400_000); add('Hook errors', recent.length ? false : null, recent.length ? `${recent.length} in the last day. Latest: ${recent.at(-1).slice(0, 300)}` : `${lines.length} older entries in .devpilot/logs/hooks.log`); }
