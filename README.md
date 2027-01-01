@@ -218,7 +218,7 @@ Projects set up with 0.2.3 keep their earlier number of reviews, normally five, 
 
 ### Affected testing and verification
 
-- For each check, the engine follows imports, named files and your mappings to find what can influence it. This is precise for JavaScript, TypeScript and Python; in other languages every check counts as affected unless you add `tests.mappings`.
+- For each check, the engine follows imports, named files and your mappings to find what can influence it. This is precise for JavaScript, TypeScript and Python; in other languages every check counts as affected unless you add `tests.mappings`. A module path built while the program runs is followed when it can be worked out, and a file that is only read or mentioned counts by its content, not by what it imports. Where the analysis cannot tell, the check depends on every file.
 - A result is reused only for the same content, command, runtime version and named environment variables.
 - A task's checks run in a temporary copy that holds exactly the content to be committed. By default every check must hold for the delivered content before a pull request. A passing result from a check copy counts there while the files the analysis found for it are unchanged, so only the affected checks run again (`tests.deliveryEvidence`; `tree` runs every check again for new content). Results of tasks built in separate working copies are not from a check copy, so the first delivery still runs those checks unless it delivers exactly the content they ran on; later deliveries and branch checks reuse its results.
 - Checks run beside each other within the processors and the free memory; builds, end-to-end checks and whole suites run alone (`concurrency.testRunners`).

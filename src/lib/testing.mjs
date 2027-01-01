@@ -124,6 +124,9 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
     else if (c.uncertain && changed.some((f) => !isProse(f) || c.files.has(f))) reason = `impact uncertain: ${c.uncertain}`;
     else if (gone.length) reason = `file removed: ${gone[0]}`;
     else { const hit = [...c.files].find((f) => touched.has(f)); if (hit) reason = hit === u.file ? 'the test changed' : `uses ${hit}`; }
+    // A file that counts only by its name (a folder that markdown mentions): the fingerprint holds whether it is there, so a
+    // result stays valid when only its content changed, and a new file makes the check run.
+    if (!reason) { const hit = [...c.present ?? []].find((f) => touched.has(f)); if (hit) reason = `mentions ${hit}`; }
     // The dependency graph can only add a check (tests of verified tasks the change may affect), never drop one.
     if (!reason) reason = related.find((r) => r.all || r.pattern === u.id || (u.file && matchesAny(u.file, r.pattern)))?.reason ?? null;
     if (!reason) continue;
@@ -560,7 +563,8 @@ export function foreignClosure(ctx, item, selection, units) {
     const c = (selection.sharedGraph ?? selection.graph).closure(s.unit);
     for (const h of held) {
       // An uncertain closure lists every file, so only a certain one names the held file for sure.
-      if (!c.uncertain && c.files.has(h.file)) { out.push({ unit: id, file: h.file, owner: h.owner }); continue; }
+      // A new file in a folder that counts by its names (present) changes the check too.
+      if (!c.uncertain && (c.files.has(h.file) || (h.untracked && c.present?.has(h.file)))) { out.push({ unit: id, file: h.file, owner: h.owner }); continue; }
       // A check copy holds the committed version of a tracked file, so only a new file of the other task, missing there, can be
       // the cause behind an uncertain closure. When the other task waits for this one, checkTogether decides (FO-4).
       if (c.uncertain && (!selection.copy || h.untracked)) out.push({ unit: id, file: h.file, owner: h.owner, uncertain: true });
