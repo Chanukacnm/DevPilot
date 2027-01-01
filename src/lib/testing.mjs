@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { ImpactGraph, frontendChanges } from './impact.mjs';
+import { ImpactGraph, frontendChanges, isProse } from './impact.mjs';
 import { clip, fail, hashOf, insideRoot, matchesAny, nowIso, redact, sha256, shortId, toPosix, uniq } from './util.mjs';
 import { closeCheckCopy, combinedContent, leftOut, openCheckCopy, taskDir } from './workspace.mjs';
 import { sensitiveFiles } from './review.mjs';
@@ -119,7 +119,9 @@ export function selectChecks(ctx, { dir, changed, named = [], scope = 'affected'
     else if (sensitive.length) reason = `sensitive area changed: ${sensitive[0]}`;
     else if (mapped.has('*') || mapped.has(u.id) || (u.file && [...mapped].some((m) => matchesAny(u.file, m)))) reason = 'project mapping';
     else if (named.some((n) => n === u.id || (u.file && matchesAny(u.file, n)))) reason = 'named by the task';
-    else if (c.uncertain && changed.length) reason = `impact uncertain: ${c.uncertain}`;
+    // Documentation that nothing could read is left out of a test's uncertain closure (impact.mjs), so changing only such
+    // documentation does not select it. Any other change does, also of a file outside the project list.
+    else if (c.uncertain && changed.some((f) => !isProse(f) || c.files.has(f))) reason = `impact uncertain: ${c.uncertain}`;
     else if (gone.length) reason = `file removed: ${gone[0]}`;
     else { const hit = [...c.files].find((f) => touched.has(f)); if (hit) reason = hit === u.file ? 'the test changed' : `uses ${hit}`; }
     // The dependency graph can only add a check (tests of verified tasks the change may affect), never drop one.
@@ -422,14 +424,8 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
   await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, worker));
   return results.sort((a, b) => (a.unit < b.unit ? -1 : 1));
 }
-// Prose that programs do not read: documentation and notices. Notice files count only without an extension or with a text
-// one (src/Notice.tsx is code). Other plain .txt files (requirements.txt) and MDX (compiled) are left out, and so are files
-// that programs read as text: examples, samples, fixtures, snippets, templates, prompts, site content, skills, agents,
-// commands, translations, contracts and schemas.
-const PROSE = /\.(?:md|markdown|rst|adoc|asciidoc)$|(?:^|\/)(?:LICEN[CS]E|COPYING|NOTICE|AUTHORS)(?:\.(?:md|txt|rst))?$/i;
-const NOT_PROSE = /(?:^|\/)(?:examples?|samples?|fixtures?|__fixtures__|testdata|test-data|snippets?|templates?|prompts?|content|_posts|posts|skills?|agents?|commands?|locales?|i18n|translations?|contracts?)\/|(?:^|\/)(?:openapi|swagger|asyncapi)\b|schema|(?:^|\/)(?:SKILL|AGENT)\.md$/i;
 /** Whether a change is documentation only, so that no check is needed for it. A check that covers one of the files still runs. */
-export const proseOnly = (files) => files.length > 0 && files.every((f) => PROSE.test(f) && !NOT_PROSE.test(f));
+export const proseOnly = (files) => files.length > 0 && files.every(isProse);
 
 /**
  * What a set of results cost against running every one: failed checks run again, other affected checks run, results reused,

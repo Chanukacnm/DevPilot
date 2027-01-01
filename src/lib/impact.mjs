@@ -8,6 +8,64 @@ import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { globToRegExp, matchesAny, sha256, toPosix, uniq } from './util.mjs';
 
+// Prose that programs do not read: documentation and notices. Notice files count only without an extension or with a text
+// one (src/Notice.tsx is code). Other plain .txt files (requirements.txt) and MDX (compiled) are left out, and so are files
+// that programs read as text: examples, samples, fixtures, snippets, templates, prompts, site content, skills, agents,
+// commands, translations, contracts and schemas.
+const PROSE = /\.(?:md|markdown|rst|adoc|asciidoc)$|(?:^|\/)(?:LICEN[CS]E|COPYING|NOTICE|AUTHORS)(?:\.(?:md|txt|rst))?$/i;
+const NOT_PROSE = /(?:^|\/)(?:examples?|samples?|fixtures?|__fixtures__|testdata|test-data|snippets?|templates?|prompts?|content|_posts|posts|skills?|agents?|commands?|locales?|i18n|translations?|contracts?)\/|(?:^|\/)(?:openapi|swagger|asyncapi)\b|schema|(?:^|\/)(?:SKILL|AGENT)\.md$/i;
+export const isProse = (f) => PROSE.test(f) && !NOT_PROSE.test(f);
+// Documentation a test or type check takes in only because its closure covers the whole project (inputs "**", the default,
+// or a closure that is uncertain only because an import could not be found or is loaded by a computed name) is left out, so
+// editing it neither selects the check nor makes its result invalid, when two things hold.
+// - The check runs nothing but known test runners and type checkers (runsOnly): its command, with package scripts written out.
+//   A command that runs anything else, such as a formatter or spelling checker over the project, make or a shell script, keeps
+//   all documentation, because it may read it in ways no analysis sees. So does a command for several packages (workspaces,
+//   --prefix, --filter, -r).
+// - Nothing could read the document. The text of every project file that could read one (READS_NOTHING lists those that
+//   cannot) and of the check's command is looked at; web addresses in it do not count. A document stays in when that
+//   text mentions its file name or the name of a folder above it, or when a document that stays in mentions it. All
+//   documentation stays in when any such text starts programs (a test could run a formatter or site generator that way), lists
+//   folders or reads files by a pattern, mentions a documentation ending
+//   ('.md', *.{md,mdx}, /\.mdx?$/, 'md'), runs documentation (doctests and similar tools), or is code in a language that is
+//   not analysed (Rust, Go, Java and others can embed a document), or when the closure is uncertain for any other reason.
+// A name put together only from data while the program runs is not seen. Documents that tests.mappings, the command or an input
+// pattern other than the whole project give stay in. Lint, build, end-to-end and other checks keep everything.
+const skipsProse = (unit) => ['test', 'types'].includes(unit.kind ?? 'test');
+const WHOLE_PROJECT = /^(?:\.\/)?\*\*(?:\/\*)?$/;
+const DOCTEST = /doctest(?!-modules\b|_optionflags|_encoding|-continue-on-failure|-report)|--doc\b|include_str|go:embed|sybil|markdown-docs|mktestdocs|phmdoctest|readme-assert|typescript-docs-verifier|embedme|codeblocks|byexample|pytest-examples|find_examples|markdown-exec|check-links|markdown-link/i;
+const LISTING = /\b(?:readdirp?(?:Sync)?|readDir(?:Sync)?|opendir(?:Sync)?|listdir|scandir|iterdir|i?glob(?:Sync)?|rglob|walkSync|globby|fast-glob|fdir|klaw|ls-files)\b|\.walk\s*\(|\bos\.walk\b|\brequire\.context\b|\bDir\.(?:entries|children|each_child)\b|\bFiles\.(?:walk|list|newDirectoryStream)\b|\bfind\s+\.\s|\bgit\s+(?:ls|grep)\b|\bgrep\s+-\w*[rR]|\brg\s/i;
+const STARTS = /\b(?:child_process|execa|tinyexec|nano-spawn|shelljs|cross-spawn|zx|Popen|pexpect|os\.(?:system|popen|spawn\w*|exec\w*|posix_spawn\w*)|pty\.spawn|Bun\.spawn(?:Sync)?|Deno\.(?:run|Command))\b|subprocess|(?<![\w$])\$\s*`/;
+const SHELL_GLOB = /(?:^|[\s=(])["']?[\w./@-]*\*{1,2}(?:\/\*{1,2})?["']?(?=[\s;)]|$)/m; // a word ending in * or /**: it lists a folder; **/*.test.mjs does not
+const ANY_DOC = /(?:(?<![\w$-])|%\(?\w*\)?s|\$\{?\w+\}?|\}|\$\d)\.(?:md|markdown|rst|adoc|asciidoc)x?\b|@\((?:\w+\|)*(?:md|markdown|rst|adoc|asciidoc)x?\b|\.\((?:\?:)?(?:\w+\|)*(?:md|markdown|rst|adoc|asciidoc)x?\b|\.\{[^}\n]*\b(?:md|markdown|rst|adoc|asciidoc)\b|['"`](?:md|mdx|markdown|rst|adoc|asciidoc)['"`]/i;
+const NOTICE = /^(?:LICEN[CS]E|COPYING|NOTICE|AUTHORS)$/i;
+/**
+ * Files that read nothing (documentation itself is skipped by isProse; Markdown that programs read is looked at): media, archives, lock files, ignore, attribute and editor settings, and the settings of
+ * CI services, which CI runs and tests do not. Scripts in the folders of CI services are read.
+ */
+const READS_NOTHING = /\.(?:png|jpe?g|gif|webp|avif|ico|bmp|tiff?|pdf|zip|gz|tgz|bz2|xz|7z|rar|jar|woff2?|ttf|otf|eot|mp[34]|wav|ogg|webm|mov|avi|wasm|exe|dll|so|dylib|class|pyc)$|(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|poetry\.lock|Pipfile\.lock|uv\.lock|Cargo\.lock|go\.sum|composer\.lock|Gemfile\.lock|\.gitlab-ci\.yml|azure-pipelines\.ya?ml|\.travis\.yml|bitbucket-pipelines\.yml|Jenkinsfile|\.editorconfig|\.gitattributes|\.[\w-]*ignore|CODEOWNERS)$|^\.github\/(?:workflows\/[^/]+|dependabot|FUNDING|ISSUE_TEMPLATE\/[^/]+)\.ya?ml$|^\.circleci\/config\.ya?ml$|^\.gitlab\/ci\/[^/]+\.ya?ml$/i;
+/** Test runners and type checkers that read only the code, settings and tests they are given (see runsOnly). */
+const TEST_TOOLS = new Set(['jest', 'vitest', 'mocha', 'ava', 'tap', 'tape', 'uvu', 'jasmine', 'karma', 'pytest', 'py.test', 'tsc', 'vue-tsc', 'svelte-check', 'mypy', 'pyright', 'nose2']);
+/** The command that a coverage or environment wrapper (c8, nyc, dotenv, env) runs after its own flags; w itself when there is none. A flag value that looks like a command makes it unknown. */
+const unwrapped = (w) => {
+  if (!['c8', 'nyc', 'dotenv', 'env'].includes(path.posix.basename(w[0].replace(/\\/g, '/')).replace(/\.(?:cmd|exe|ps1)$/i, ''))) return w;
+  let k = 1; while (k < w.length && w[k] !== '--' && (w[k].startsWith('-') || /^[A-Za-z_]\w*=/.test(w[k]))) k++;
+  if (w[k] === '--') k++;
+  return k < w.length ? unwrapped(w.slice(k)) : [];
+};
+const testTool = (w) => {
+  const name = path.posix.basename(w[0].replace(/\\/g, '/')).replace(/\.(?:cmd|exe|ps1)$/i, '');
+  if (TEST_TOOLS.has(name)) return true;
+  const inner = unwrapped(w); if (inner !== w) return inner.length > 0 && testTool(inner);
+  if (['uv', 'poetry', 'pipenv', 'hatch', 'pdm', 'rye'].includes(name)) return w[1] === 'run' && w.length > 2 && testTool(w.slice(2));
+  if (name === 'node' || name === 'tsx') { const valued = new Set(['--import', '--require', '-r', '--loader', '--experimental-loader', '--env-file', '--conditions', '-C']); const arg = w.findIndex((x, k) => k > 0 && !x.startsWith('-') && !valued.has(w[k - 1])); const t = w.indexOf('--test'); return t > 0 && (arg < 0 || t < arg); } // --test for node, not for a script
+  if (name === 'deno') return ['test', 'check'].includes(w[1]);
+  if (/^(?:python[\d.]*|py)$/.test(name)) return w[1] === '-m' && ['pytest', 'unittest', 'mypy', 'pyright'].includes(w[2]);
+  return false;
+};
+const UNANALYSED = /\.(?:rs|go|java|kt|kts|scala|groovy|cs|fs|vb|rb|php|lua|pl|swift|c|cc|cpp|cxx|h|hh|hpp|m|mm|ex|exs|erl|hs|clj|dart|zig|nim|jl|r|ml|elm|cr|coffee|ipynb)$/i;
+const IMPORT_DOUBT = /loads modules by a computed name|imports ".*", which could not be found/;
+
 const JS = /\.(?:[cm]?[jt]sx?|vue|svelte|astro)$/i;
 const PY = /\.pyi?$/i;
 const MARKUP = /\.(?:html?|css|svg|xml|md|ya?ml)$/i; // can name other files
@@ -179,6 +237,18 @@ export function frontendChanges(changed, unit = {}) {
 }
 
 const uniqList = (l) => [...new Set(l)];
+/** JSON with comments to plain JSON: comments outside strings are removed, and commas before a closing bracket. */
+function stripJsonc(src) {
+  let out = '';
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"') { let j = i + 1; while (j < src.length && src[j] !== '"' && src[j] !== '\n') j += src[j] === '\\' ? 2 : 1; out += src.slice(i, j + 1); i = j; }
+    else if (c === '/' && src[i + 1] === '/') { while (i < src.length && src[i] !== '\n') i++; out += '\n'; }
+    else if (c === '/' && src[i + 1] === '*') { const e = src.indexOf('*/', i + 2); i = e < 0 ? src.length : e + 1; }
+    else out += c;
+  }
+  return out.replace(/,(\s*[}\]])/g, '$1');
+}
 export class ImpactGraph {
   /** files: every project file, as forward-slash paths relative to dir. */
   constructor(dir, files, { mappings = [], broadTriggers = [] } = {}) {
@@ -200,10 +270,21 @@ export class ImpactGraph {
   }
 
   text(f) { try { const p = path.join(this.dir, f); return fs.statSync(p).size > MAX_TEXT ? null : fs.readFileSync(p, 'utf8'); } catch { return null; } }
-  json(f) { try { return JSON.parse((this.text(f) ?? '').replace(/^\uFEFF/, '').replace(/^[ \t]*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/,(\s*[}\]])/g, '$1')); } catch { return null; } }
+  /** A JSON file, also with comments and trailing commas (tsconfig). Plain JSON is read as it is, so text in strings is never taken for a comment. */
+  json(f) { const src = (this.text(f) ?? '').replace(/^\uFEFF/, ''); try { return JSON.parse(src); } catch { /* perhaps comments */ } try { return JSON.parse(stripJsonc(src)); } catch { return null; } }
   hash(f) {
     if (!this.hashes.has(f)) { this.stamps.set(f, this.stamp(f)); let h; try { h = sha256(fs.readFileSync(path.join(this.dir, f))); } catch { h = 'missing'; } this.hashes.set(f, h); }
     return this.hashes.get(f);
+  }
+
+  /**
+   * The text of a file for the documentation scan. The same read gives its content hash, as hash() would work it out, so the
+   * fingerprint does not read the file again. null for a file that is too large or cannot be read.
+   */
+  scanText(f) {
+    const p = path.join(this.dir, f); let buf;
+    try { const st = fs.statSync(p); if (st.size > MAX_TEXT) return null; buf = fs.readFileSync(p); if (!this.hashes.has(f)) { this.stamps.set(f, `${st.mtimeMs}:${st.size}`); this.hashes.set(f, sha256(buf)); } } catch { return null; }
+    return buf.toString('utf8');
   }
 
   stamp(f) { const s = fs.statSync(path.join(this.dir, f), { throwIfNoEntry: false }); return s ? `${s.mtimeMs}:${s.size}` : 'missing'; }
@@ -342,32 +423,33 @@ export class ImpactGraph {
   /** Files that `f` uses directly, and whether anything about it could not be worked out. */
   direct(f) {
     if (this.parsed.has(f)) return this.parsed.get(f);
-    const res = { deps: new Set(), imports: new Set(), uncertain: null };
+    const res = { deps: new Set(), imports: new Set(), uncertain: null, reasons: [] };
+    const note = (why, replace = false) => { res.reasons.push(why); if (replace || !res.uncertain) res.uncertain = why; }; // uncertain: the reason shown; reasons: all of them
     this.parsed.set(f, res);
     const isJs = JS.test(f); const isPy = PY.test(f);
     // Runner settings in JSON or YAML name setup files too. Of package.json only the sections of test runners count.
     if (RUNNER.test(f) && !isJs) { let src = this.text(f) ?? ''; if (/(^|\/)package\.json$/.test(f)) { try { const j = JSON.parse(src); src = JSON.stringify(['jest', 'mocha', 'ava', 'vitest', 'c8', 'nyc'].map((k) => j[k] ?? null), null, 1); } catch { src = ''; } } const p = fileNames(settingsText(src)); for (const s of p.names) this.named(f, s).forEach((x) => res.deps.add(x)); return res; }
-    if (OPAQUE.test(f)) res.uncertain = `what ${f} uses is not analysed`;
+    if (OPAQUE.test(f)) note(`what ${f} uses is not analysed`, true);
     const shell = SHELL.test(f);
     if (!isJs && !isPy && !shell && !MARKUP.test(f)) return res; // data files name nothing. Other languages are handled in closure()
     const src = RUNNER.test(f) ? this.text(f)?.replace(/<rootDir>\/?/g, './') ?? null : this.text(f); // settings of a runner written as code
-    if (src === null) { res.uncertain = `${f} could not be read`; return res; }
-    const script = shell ? src.replace(HERE, './') : null; if (script && /(?:\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%)[\\/]/.test(script)) res.uncertain = `${f} builds file names from variables`;
+    if (src === null) { note(`${f} could not be read`, true); return res; }
+    const script = shell ? src.replace(HERE, './') : null; if (script && /(?:\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%)[\\/]/.test(script)) note(`${f} builds file names from variables`, true);
     const p = isJs ? parseJs(src) : isPy ? parsePy(src) : shell ? { specs: [], dynamic: false, ...fileNames(script.replace(/(^|[\s=])((?:\.{1,2}[\\/])?[\w@-][\w@.-]*(?:[\\/][\w@.-]+)+)(?=$|[\s;"'])/gm, '$1"$2"')) } : { specs: [], dynamic: false, ...fileNames(`${src}\n${[...src.matchAll(/url\(\s*([^'")\s]+)\s*\)/g)].map((m) => JSON.stringify(m[1])).join('\n')}`) };
-    if (p.dynamic) res.uncertain = `${f} loads modules by a computed name`;
-    if (p.everything) res.uncertain = `${f} reads whatever is in its folder`;
+    if (p.dynamic) note(`${f} loads modules by a computed name`, true);
+    if (p.everything) note(`${f} reads whatever is in its folder`, true);
     for (const s of p.specs) {
       const r = isJs ? this.resolveJs(f, s) : this.resolvePy(f, s);
-      if (r === 'unknown') res.uncertain ??= `${f} imports "${s}", which could not be found`;
+      if (r === 'unknown') note(`${f} imports "${s}", which could not be found`);
       else r.forEach((x) => { res.deps.add(x); res.imports.add(x); });
     }
-    for (const s of p.imported ?? []) { const r = this.matching(f, path.posix.join(path.posix.dirname(f), s), { exact: true }); if (r?.length) r.forEach((x) => res.deps.add(x)); else res.uncertain ??= `${f} loads modules by a computed name`; }
+    for (const s of p.imported ?? []) { const r = this.matching(f, path.posix.join(path.posix.dirname(f), s), { exact: true }); if (r?.length) r.forEach((x) => res.deps.add(x)); else note(`${f} loads modules by a computed name`); }
     for (const s of p.names) this.named(f, s).forEach((x) => res.deps.add(x));
     // "npm run cli" runs what package.json says, so the files of that script count.
     // Only in strings: a comment that says "npm test" runs nothing.
     const strings = isJs || isPy ? [...src.matchAll(/(['"`])((?:(?!\1)[^\\\n]|\\.)*)\1/g), ...(isJs ? src.matchAll(/(`)((?:[^`\\]|\\.)*)`/g) : [])].map((m) => m[2]).join('\n') : '';
     for (const m of strings.matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)/g)) for (const pkg of this.packagesAbove(f)) { let j = null; try { j = JSON.parse(this.text(pkg) ?? 'null'); } catch { /* not JSON */ } const cmd = j?.scripts?.[m[1]]; if (typeof cmd === 'string') for (const w of cmd.split(/\s+/)) if (pathLike(w) && /\w/.test(w)) this.named(pkg, w).forEach((x) => res.deps.add(x)); }
-    for (const s of p.patterns) { const r = this.matching(f, s); if (r === null) res.uncertain ??= `${f} reads files by the pattern "${s}"`; else r.forEach((x) => res.deps.add(x)); }
+    for (const s of p.patterns) { const r = this.matching(f, s); if (r === null) note(`${f} reads files by the pattern "${s}"`); else r.forEach((x) => res.deps.add(x)); }
     if (isPy) { let d = path.posix.dirname(f); for (;;) { const c = path.posix.join(d, 'conftest.py'); if (this.files.has(c) && c !== f) res.deps.add(c); if (d === '.') break; d = path.posix.dirname(d); } }
     return res;
   }
@@ -385,26 +467,176 @@ export class ImpactGraph {
   closure(unit) {
     if (this.closures.has(unit.id)) return this.closures.get(unit.id);
     const files = new Set(); let uncertain = null; const cwd = path.posix.normalize(unit.cwd || '.');
-    const follow = (queue) => { while (queue.length) { const f = queue.pop(); if (files.has(f)) continue; files.add(f); const d = this.direct(f); uncertain ??= d.uncertain; queue.push(...d.deps); } };
+    const doubts = []; const doubt = (why) => { if (why) { doubts.push(why); uncertain ??= why; } }; // every reason, not only the first
+    const explicit = new Set(); const wholeOnly = new Set(); // documentation by how it came in
+    const follow = (queue) => { while (queue.length) { const f = queue.pop(); explicit.add(f); if (files.has(f)) continue; files.add(f); const d = this.direct(f); doubt(d.uncertain); doubts.push(...(d.reasons ?? [])); queue.push(...d.deps); } }; // the shown reason as before; every reason counts for leavesDocs
+    const whole = (f) => { if (isProse(f) && !files.has(f)) wholeOnly.add(f); files.add(f); };
     const mapped = this.mappings.filter((m) => m.units.some((u) => u === '*' || u === unit.id || (unit.file && matchesAny(unit.file, u))));
     if (unit.file) {
       follow([unit.file]);
-      if (!JS.test(unit.file) && !PY.test(unit.file)) uncertain ??= `dependencies of ${path.posix.extname(unit.file) || 'this kind of'} files are not analysed`;
+      if (!JS.test(unit.file) && !PY.test(unit.file)) doubt(`dependencies of ${path.posix.extname(unit.file) || 'this kind of'} files are not analysed`);
       // Runner settings apply to the tests below their folder. What they name, such as setup files, belongs to every one of these tests.
       follow(this.runners.filter((f) => { const d = path.posix.dirname(f); return d === '.' || unit.file.startsWith(`${d}/`); }));
     } else {
-      for (const f of this.sorted) if (matchesAny(f, unit.inputs ?? ['**'])) files.add(f);
-      if (cwd !== '.') for (const d of this.localNeeds(cwd)) this.under(d).forEach((f) => files.add(f));
+      const inputs = unit.inputs ?? ['**']; const named = inputs.filter((p) => !WHOLE_PROJECT.test(p)); const all = named.length < inputs.length;
+      for (const f of this.sorted) if (named.length && matchesAny(f, named)) { files.add(f); explicit.add(f); } else if (all) whole(f);
+      if (cwd !== '.') for (const d of this.localNeeds(cwd)) this.under(d).forEach((f) => { files.add(f); explicit.add(f); });
     }
     // Project files in the command itself, for example a setup file or the script that runs the tests.
-    follow((unit.command ?? []).flatMap((a) => [path.posix.join(cwd, toPosix(a).replace(/^--?[\w-]+=/, '')), path.posix.normalize(toPosix(a))]).filter((f) => this.files.has(f) && !files.has(f)));
-    if (unit.kind === 'e2e' && !mapped.length) uncertain ??= 'an end-to-end check uses the running product';
-    for (const m of mapped) for (const f of this.sorted) if (matchesAny(f, m.paths)) files.add(f);
-    if (uncertain) for (const f of this.sorted) files.add(f);
+    follow((unit.command ?? []).flatMap((a) => [path.posix.join(cwd, toPosix(a).replace(/^--?[\w-]+=/, '')), path.posix.normalize(toPosix(a))]).filter((f) => this.files.has(f) && !explicit.has(f)));
+    if (unit.kind === 'e2e' && !mapped.length) doubt('an end-to-end check uses the running product');
+    for (const m of mapped) for (const f of this.sorted) if (matchesAny(f, m.paths)) { files.add(f); explicit.add(f); }
+    if (uncertain) for (const f of this.sorted) whole(f);
+    const run = wholeOnly.size && this.leavesDocs(unit, doubts);
+    if (run) {
+      // Documents that the checks' readers mention stay, and so do documents that a document staying in mentions, in turn.
+      const index = this.docIndex(); const named = new Set(); const seen = new Set(); const queue = [];
+      const take = (f) => { if (!seen.has(f)) { seen.add(f); queue.push(f); } };
+      const mention = (t) => { if (!named.has(t)) { named.add(t); for (const d of index.get(t) ?? []) if (wholeOnly.has(d)) take(d); } };
+      for (const f of files) if (isProse(f) && (!wholeOnly.has(f) || explicit.has(f))) take(f);
+      for (const t of [...this.docReaders().hits, ...run.hits]) mention(t);
+      while (queue.length) for (const t of this.docMentions(queue.pop())) mention(t);
+      for (const f of wholeOnly) if (!seen.has(f)) files.delete(f);
+    }
     for (const t of this.triggers) files.add(t);
     const res = { files, uncertain };
     this.closures.set(unit.id, res);
     return res;
+  }
+
+  /**
+   * Whether documentation that only the whole-project part of a closure brought in can be left out (see skipsProse): null when
+   * it cannot, or the names of documents and folders that the check's command mentions.
+   */
+  leavesDocs(unit, doubts) {
+    if (!skipsProse(unit) || doubts.some((why) => !IMPORT_DOUBT.test(why))) return null;
+    const run = this.runsOnly(unit); if (!run.known) return null;
+    const scan = this.docScan(run.text, { shell: true }); if (scan.why || this.docReaders().why) return null;
+    return scan;
+  }
+
+  /**
+   * What a check runs: its command with the package scripts that it starts written out (with their pre and post scripts), and
+   * whether every command in it is a known test runner or type checker. Anything else, a script that is not found, or more than
+   * six levels of scripts makes it unknown.
+   */
+  runsOnly(unit) {
+    const cwd = path.posix.normalize(unit.cwd || '.'); const texts = []; let known = (unit.command ?? []).length > 0;
+    // Flags that run the scripts of other packages or folders, in any number of dashes and abbreviated as npm allows.
+    const MANY_FLAGS = ['w', 'ws', 'workspace', 'workspaces', 'prefix', 'r', 'recursive', 'filter', 'F', 'C', 'dir', 'cwd', 'if-present', 'include-workspace-root'];
+    const many = (x) => { if (['workspace', 'workspaces'].includes(x)) return true; if (!x.startsWith('-')) return false; const f = x.replace(/^-+/, '').split('=')[0]; return MANY_FLAGS.includes(f) || (f.length >= 3 && MANY_FLAGS.some((m) => m.length > 2 && m.startsWith(f))); };
+    const visit = (line, depth) => {
+      texts.push(line); if (depth > 6 || /\$\(|`|[<>]\(/.test(line)) { known = false; return; } // substituted commands run too
+      for (const seg of line.split(/&&|\|\||;|\||&|\r?\n/)) {
+        if (!known) return;
+        let w = seg.trim().split(/\s+/).filter(Boolean);
+        for (;;) {
+          if (w.length && (/^[A-Za-z_]\w*=/.test(w[0]) || ['cross-env', '--'].includes(w[0]))) w = w.slice(1);
+          else if (['npx', 'bunx'].includes(w[0]) || (w[0] === 'pnpm' && w[1] === 'exec')) { w = w.slice(w[0] === 'pnpm' ? 2 : 1); while (w[0]?.startsWith('-')) { if (['-p', '--package', '-c', '--call'].includes(w[0].split('=')[0])) { known = false; w = []; } else w = w.slice(1); } }
+          else break;
+        }
+        if (!w.length) continue;
+        const pm = ['npm', 'pnpm', 'yarn', 'bun'].includes(w[0]);
+        if (!pm) { if (!testTool(w) || this.ownCommand(w, cwd)) known = false; continue; }
+        const rest = w.slice(1); const dd = rest.indexOf('--'); const own = dd < 0 ? rest : rest.slice(0, dd); const words = own.filter((x) => !x.startsWith('-'));
+        if (own.some(many)) { known = false; continue; }
+        const [b, c] = words;
+        if (w[0] === 'bun' && b === 'test') continue; // Bun's own test runner
+        const name = ['test', 't'].includes(b) ? 'test' : ['run', 'run-script'].includes(b) ? c : w[0] !== 'npm' && b && !['exec', 'dlx', 'install', 'add', 'x'].includes(b) ? b : null;
+        const body = name && this.script(cwd, name); if (!body) { known = false; continue; }
+        for (const n of [`pre${name}`, name, `post${name}`]) { const x = this.script(cwd, n); if (x) visit(x, depth + 1); }
+      }
+    };
+    visit((unit.command ?? []).join(' '), 0);
+    return { known, text: texts.join('\n') };
+  }
+
+  /** A script of the package.json in a folder, or null. Each package.json is read once per graph. */
+  script(dir, name) {
+    const f = dir === '.' ? 'package.json' : `${dir}/package.json`; this._pkgs ??= new Map();
+    if (!this._pkgs.has(f)) this._pkgs.set(f, this.files.has(f) ? this.json(f) : null);
+    const v = this._pkgs.get(f)?.scripts?.[name]; return typeof v === 'string' ? v : null;
+  }
+
+  /**
+   * Whether a command that looks like a runner is the project's own: a path to a project file (bin/pytest) rather than an installed
+   * tool, or a name that the project's Python settings define as a script, which pdm, rye, hatch, pipenv and poetry run first.
+   */
+  ownCommand(w, cwd = '.') {
+    w = unwrapped(w); if (!w.length) return false;
+    // A file of the project, beside the check's folder or from the top (./bin/jest, bin\pytest); installed tools are not project files.
+    const at = (x) => /[\\/]/.test(x) && [path.posix.join(cwd, toPosix(x)), path.posix.normalize(toPosix(x))].some((f) => this.files.has(f));
+    if (at(w[0])) return true;
+    const py = ['pdm', 'rye', 'hatch', 'pipenv', 'poetry', 'uv'].includes(w[0]) && w[1] === 'run' ? w[2] : null; if (!py) return false;
+    if (at(py)) return true;
+    const esc = py.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // Keys in a section of scripts ([project.scripts], [tool.poetry.scripts], [tool.pdm.scripts], [scripts] of a Pipfile, a hatch.toml
+    // environment), a dotted key (mypy.cmd = ...), or a section of the script itself ([tool.pdm.scripts.pytest]).
+    const key = new RegExp(`^\\s*["']?${esc}["']?\\s*[=.]`); const own = new RegExp(`(?:^|\\.)scripts\\.["']?${esc}["']?$`);
+    return this.sorted.filter((f) => /(?:^|\/)(?:pyproject\.toml|Pipfile|hatch\.toml)$/.test(f)).some((f) => {
+      let inScripts = false;
+      for (const l of (this.text(f) ?? '').split(/\r?\n/)) { const h = /^\s*\[\[?\s*([\w."'-]+)\s*\]\]?\s*$/.exec(l); if (h) { const name = h[1].trim(); if (own.test(name)) return true; inScripts = /(?:^|\.)scripts$/.test(name); } else if (inScripts && key.test(l)) return true; }
+      return false;
+    });
+  }
+
+  /** The names that point at a document, in lower case: its file name, a notice file's name without its ending, and each folder above it. */
+  docTermsOf(d) {
+    const b = path.posix.basename(d); const out = [b.toLowerCase()]; const stem = b.replace(/\.[^.]+$/, ''); if (NOTICE.test(stem)) out.push(stem.toLowerCase());
+    for (let p = path.posix.dirname(d); p !== '.'; p = path.posix.dirname(p)) out.push(path.posix.basename(p).toLowerCase());
+    return out;
+  }
+
+  /**
+   * What a text says about documentation: why it could read any document (why), the document and folder names it mentions
+   * (terms), and the same names unless it could read any document (hits).
+   */
+  docScan(text, { shell = false } = {}) {
+    const why = DOCTEST.test(text) ? 'runs documentation' : STARTS.test(text) ? 'starts programs' : LISTING.test(text) || (shell && SHELL_GLOB.test(text)) ? 'lists folders or reads files by a pattern' : ANY_DOC.test(text) ? 'mentions a documentation ending' : null;
+    // Names are looked up as words of the text (letters, digits, _, . and -), so a name inside a longer one does not count; the few
+    // names with other characters are searched for as they are.
+    if (this._docTerms === undefined) { const all = uniqList(this.sorted.filter(isProse).flatMap((d) => this.docTermsOf(d))); this._docTerms = { words: new Set(all.filter((t) => /^[\w.-]+$/.test(t))), odd: all.filter((t) => !/^[\w.-]+$/.test(t)) }; }
+    const terms = new Set(); const { words, odd } = this._docTerms; const bare = text.replace(/\b(?!file:)[a-z][\w+.-]*:\/\/(?!localhost\b|127\.|0\.0\.0\.0\b|\[::1\]|\$|\{|%)[^\s'"`)<>]+/gi, ' '); // web addresses, not local ones
+    if (words.size) for (const m of bare.matchAll(/\.?\w[\w.-]*/g)) { const k = m[0].replace(/\.+$/, '').toLowerCase(); if (words.has(k)) terms.add(k); const first = k.split('.')[0]; if (first !== k && words.has(first)) terms.add(first); }
+    if (odd.length) { const low = bare.toLowerCase(); for (const t of odd) if (low.includes(t)) terms.add(t); }
+    return { why, terms, hits: why ? new Set() : terms };
+  }
+
+  /**
+   * The scan of every project file that could read documentation, once per graph. Of a package.json only the parts that resolve
+   * code and the settings of test runners count, so dependency names and the settings of other tools do not. Code that starts a
+   * package script starts programs, so it keeps everything anyway.
+   */
+  docReaders() {
+    if (this._docReaders) return this._docReaders;
+    const hits = new Set(); let why = null;
+    for (const f of this.sorted) {
+      if (isProse(f) || READS_NOTHING.test(f)) continue;
+      if (UNANALYSED.test(f)) { why = `${f} is code in a language that is not analysed`; break; }
+      let t = this.scanText(f);
+      if (t === null) { if (JS.test(f) || PY.test(f) || SHELL.test(f) || !this.binary(f)) { why = `${f} could not be read or is too large to look through`; break; } continue; }
+      if (t.slice(0, 8000).includes('\0')) continue; // binary
+      if (/(?:^|\/)package\.json$/.test(f)) { const j = this.json(f); t = j ? JSON.stringify(['main', 'module', 'bin', 'exports', 'imports', 'files', 'jest', 'mocha', 'ava', 'vitest', 'tap', 'c8', 'nyc'].map((k) => j[k] ?? null)) : t; }
+      const r = this.docScan(t, { shell: SHELL.test(f) }); if (r.why) { why = `${f} ${r.why}`; break; }
+      r.hits.forEach((h) => hits.add(h));
+    }
+    return (this._docReaders = { why, hits });
+  }
+
+  /** Whether a file starts with a zero byte in its first 8,000 bytes (binary data names nothing). A file that cannot be read is not. */
+  binary(f) { let fd; try { fd = fs.openSync(path.join(this.dir, f), 'r'); const b = Buffer.alloc(8000); const n = fs.readSync(fd, b, 0, 8000, 0); return b.subarray(0, n).includes(0); } catch { return false; } finally { if (fd !== undefined) fs.closeSync(fd); } }
+
+  /** Which documents each name points at (docTermsOf), once per graph. */
+  docIndex() {
+    if (!this._docIndex) { this._docIndex = new Map(); for (const d of this.sorted) if (isProse(d)) for (const t of this.docTermsOf(d)) { if (!this._docIndex.has(t)) this._docIndex.set(t, []); this._docIndex.get(t).push(d); } }
+    return this._docIndex;
+  }
+
+  /** The document and folder names a document mentions, once per graph. */
+  docMentions(d) {
+    this._mentions ??= new Map();
+    if (!this._mentions.has(d)) { const t = this.scanText(d); this._mentions.set(d, t ? this.docScan(t).terms : new Set()); }
+    return this._mentions.get(d);
   }
 
   /** Files on the disk that code imports by a relative path although they are not part of the project, usually because of an ignore rule. */
