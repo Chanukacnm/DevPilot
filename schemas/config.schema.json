@@ -187,10 +187,15 @@
           "maximum": 200
         },
         "testRunners": {
-          "type": "integer",
-          "default": 1,
+          "type": [
+            "integer",
+            "string"
+          ],
+          "default": "auto",
           "minimum": 1,
-          "maximum": 64
+          "maximum": 64,
+          "pattern": "^auto$",
+          "description": "Checks run at the same time, in all processes together, and tasks tested at once. auto: half the processors, at most 4, and no more than one for each free gigabyte of memory; builds, end-to-end, performance, visual and other checks and whole suites then run alone, and a check that failed beside another with a conflict between processes, resource exhaustion or a time limit runs again alone. A number: that many, as before"
         },
         "externalWorkers": {
           "type": "integer",

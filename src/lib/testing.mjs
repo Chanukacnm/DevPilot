@@ -17,7 +17,7 @@ import { ARTIFACT_DIR, approvedVersion, artifactFile, readManifest, refsOf } fro
 import { VISUAL_CATEGORY, comparePng, encodePng, percent, visualSettings, visualVerdict } from './visual.mjs';
 import { pruneVisualRuns } from './retention.mjs';
 import { relatedTests } from './graph.mjs';
-import { classifyFailure, flakyEvidence, mayRetry, recordFlaky, retrySettings, runOutcome } from './test-reliability.mjs';
+import { classifyFailure, flakyEvidence, mayRetry, recordFlaky, retrySettings, runOutcome, sharingMayCause } from './test-reliability.mjs';
 import { ownEnv } from './git.mjs';
 import { checkWaitOf, ownerOf } from './workers.mjs';
 
@@ -338,15 +338,17 @@ export const evidenceLinks = (e) => ({ acceptance: e.acceptance ?? [], findings:
  * Make the selected checks hold: reuse what is valid, run the rest. Two processes never run the same check on the same
  * content at once: the second waits for the first result. Returns one row per check.
  */
-export async function runChecks(ctx, { dir, selection, item = null, purpose = 'task', commit = null, force = false, clean = false }) {
+export async function runChecks(ctx, { dir, selection, item = null, purpose = 'task', commit = null, force = false, clean = false, machine = undefined }) {
   const results = []; const reliability = retrySettings(ctx.config);
   // Checks whose last result failed go first, so a fix is known to hold soonest; then the longest, so runners finish together.
   const last = new Map(); for (const e of Object.values(ctx.store.read().evidence ?? {})) if (!last.has(e.unit) || last.get(e.unit).n < e.n) last.set(e.unit, e);
   const failedLast = (s) => ['FAILED', 'FLAKY'].includes(last.get(s.unit.id)?.status);
   const queue = [...selection.selected].sort((a, b) => failedLast(b) - failedLast(a) || (last.get(b.unit.id)?.durationMs ?? 0) - (last.get(a.unit.id)?.durationMs ?? 0));
-  const limit = ctx.config.concurrency.testRunners; const me = `${process.pid}-${shortId(3)}`;
-  const claim = (s) => ctx.store.transact((d) => {
-    const key = `${s.unit.id}@${s.fingerprint.slice(0, 16)}`;
+  const limit = testRunnerLimit(ctx.config, machine); const me = `${process.pid}-${shortId(3)}`;
+  const auto = ctx.config.concurrency.testRunners === 'auto';
+  // solo: run it alone even if its kind may run beside others (a check that failed beside others runs again alone).
+  const claim = (s, solo = false) => ctx.store.transact((d) => {
+    const key = `${s.unit.id}@${s.fingerprint.slice(0, 16)}`; const wkey = `waiting:${key}`;
     const now = ctx.now();
     for (const [k, r] of Object.entries(d.runs)) if (now - Date.parse(r.at) > (r.timeoutSeconds + 60) * 1000 || !processAlive(r.pid)) delete d.runs[k];
     const prior = force ? null : validEvidence(d, s.unit, s.fingerprint, s.whole, s.delivery);
@@ -354,14 +356,27 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
       // A result reused for a delivery counts as that delivery's result too, for the readiness record (readiness.mjs).
       // deliveredN places it among the results by sequence, between the last recorded one and the next.
       if (purpose === 'delivery' && (s.delivery || s.whole)) Object.assign(prior, { deliveredAt: nowIso(now), deliveredN: (d.meta.evidenceSeq ?? 0) + 0.5 });
+      if (d.runs[wkey]?.owner === me) delete d.runs[wkey];
       return { prior };
     }
-    const active = Object.values(d.runs);
-    if (d.runs[key] || active.length >= limit) return { wait: true };
+    // The limit is worked out again for each start, so a run starts only while memory is free. A check that runs alone waits for
+    // the others to finish, and nothing starts beside it (runsAlone). While it waits it holds a reservation (an entry marked
+    // waiting, renewed at each try and removed with its process), so that no new check starts in the meantime and it is not
+    // passed over again and again. One reservation at a time; another check that must run alone waits for it.
+    const active = Object.values(d.runs).filter((r) => !r.waiting); const alone = solo || runsAlone(ctx.config, s.unit);
+    const reserved = Object.entries(d.runs).some(([k, r]) => r.waiting && k !== wkey);
+    if (alone && (active.length || reserved || d.runs[key])) {
+      if (!reserved) d.runs[wkey] = { unit: s.unit.id, item: item?.id ?? null, owner: me, pid: process.pid, at: nowIso(now), resources: [], alone: true, waiting: true, timeoutSeconds: 30 };
+      return { wait: true };
+    }
+    if (d.runs[key] || reserved || active.length >= testRunnerLimit(ctx.config, machine) || active.some((r) => r.alone)) return { wait: true };
     for (const res of s.unit.resources ?? []) if (active.filter((r) => r.resources.includes(res)).length >= (ctx.config.concurrency.resources[res] ?? 1)) return { wait: true };
+    // shared: another check ran while this one did. Set on both sides once this one starts, so that each knows at its end.
+    const shared = active.length > 0; for (const r of active) r.shared = true;
     const hold = s.unit.timeoutSeconds * (1 + reliability.retries) + Math.ceil(reliability.delayMs / 1000) * reliability.retries; // retries hold the claim too
-    d.runs[key] = { unit: s.unit.id, item: item?.id ?? null, owner: me, pid: process.pid, at: nowIso(now), resources: s.unit.resources ?? [], timeoutSeconds: reliability.totalMs ? Math.min(hold, Math.ceil(reliability.totalMs / 1000) + 5) : hold };
-    return { key };
+    delete d.runs[wkey];
+    d.runs[key] = { unit: s.unit.id, item: item?.id ?? null, owner: me, pid: process.pid, at: nowIso(now), resources: s.unit.resources ?? [], ...(alone ? { alone: true } : {}), ...(shared ? { shared: true } : {}), timeoutSeconds: reliability.totalMs ? Math.min(hold, Math.ceil(reliability.totalMs / 1000) + 5) : hold };
+    return { key, alone };
   });
   const record = (s, r, key) => ctx.store.transact((d, emit) => {
     const n = (d.meta.evidenceSeq ?? 0) + 1; d.meta.evidenceSeq = n;
@@ -377,7 +392,7 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
       // A run that DevPilot's own total time budget cut short keeps its result and says so: it is no evidence about the check.
       ...(r.budgetStopped && r.status === 'FAILED' ? { budgetStopped: true } : {}),
       result: ['PASSED', 'FAILED'].includes(r.status) ? r.status : null, outcome: r.outcome ?? (r.status === 'CHANGED' ? 'changed' : String(r.status).toLowerCase()), failure: r.status === 'FAILED' ? (r.failure && r.budgetStopped ? { ...r.failure, budgetStopped: true } : r.failure) ?? (r.visual?.commandOk && r.visual.results?.some((x) => !x.error && x.verdict && x.verdict !== 'pass') ? { class: 'application-defect', transient: false, reason: 'the screens differ from the approved design' } : classifyFailure({ output: r.output, exitCode: r.exitCode, counts: r.counts })) : null,
-      ...(r.attempts ? { attempts: r.attempts.slice(0, 6) } : {}),
+      ...(r.attempts ? { attempts: r.attempts.slice(0, 12) } : {}),
     };
     // Different results on exactly this content in separate runs: the check is flaky, and this result does not count as passing.
     // Checks declared non-deterministic and visual checks are left out: their results are expected to vary, or are compared by pixels.
@@ -407,14 +422,43 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
     return null;
   };
   const owned = (key) => ctx.store.transact((d) => { const r = d.runs[key]; if (!r || r.owner !== me) return false; r.at = nowIso(ctx.now()); return true; });
+  const execute = async (s, c, settings = reliability) => {
+    let r; try { r = moved(s.unit) ?? (s.visual ? await runVisual(ctx, s, dir, { item, purpose }) : await executeWithRetries(s.unit, dir, { settings, moved: () => moved(s.unit), cancelled, owned: () => owned(c.key) })); const now = r.status === 'CHANGED' ? null : moved(s.unit); if (now) r = { ...r, status: 'CHANGED', note: now.note }; } catch (e) { r = { status: 'FAILED', exitCode: null, counts: null, note: e.message, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, output: redact(e.message), failure: classifyFailure({ error: e.message }) }; }
+    return r;
+  };
+  // With auto, waits grow from 150 ms to 1 s, so many waiting checks do not keep the state busy; with a number they stay 150 ms.
+  // If a try fails (the state cannot be written), a reservation this run holds is given up before the error goes on.
+  const giveUp = () => { try { ctx.store.transact((d) => { for (const [k, r] of Object.entries(d.runs)) if (r.waiting && r.owner === me) delete d.runs[k]; }); } catch { /* the stale cleanup removes it */ } };
+  const claimed = async (s, solo = false) => { for (let n = 0; ; n++) { let c; try { c = claim(s, solo); } catch (e) { giveUp(); throw e; } if (!c.wait) return c; await new Promise((r) => setTimeout(r, auto ? Math.min(1000, Math.round(150 * 1.5 ** n)) : 150)); } };
+  // A run that another check shared and that failed in a way sharing can cause is handed over, in one step, to a reservation to
+  // run it again alone: nothing can start between the two, and a run that shared nothing is left as it is.
+  const handOver = (s, c) => ctx.store.transact((d) => {
+    const r = d.runs[c.key]; if (!r || r.owner !== me || !r.shared) return false;
+    delete d.runs[c.key]; const wkey = `waiting:${c.key}`;
+    if (!Object.values(d.runs).some((x) => x.waiting)) d.runs[wkey] = { unit: s.unit.id, item: item?.id ?? null, owner: me, pid: process.pid, at: nowIso(ctx.now()), resources: [], alone: true, waiting: true, timeoutSeconds: 30 };
+    return true;
+  });
   const worker = async () => {
     for (;;) {
       const s = queue.shift(); if (!s) return;
       for (;;) {
-        const c = claim(s);
+        let c = await claimed(s);
         if (c.prior) { results.push({ unit: s.unit.id, status: 'VALID_REUSED', evidence: c.prior.id, reason: s.reason, why: `Nothing this check depends on has changed since ${c.prior.id}` }); break; }
-        if (c.wait) { await new Promise((r) => setTimeout(r, 150)); continue; }
-        let r; try { r = moved(s.unit) ?? (s.visual ? await runVisual(ctx, s, dir, { item, purpose }) : await executeWithRetries(s.unit, dir, { settings: reliability, moved: () => moved(s.unit), cancelled, owned: () => owned(c.key) })); const now = r.status === 'CHANGED' ? null : moved(s.unit); if (now) r = { ...r, status: 'CHANGED', note: now.note }; } catch (e) { r = { status: 'FAILED', exitCode: null, counts: null, note: e.message, startedAt: nowIso(), endedAt: nowIso(), durationMs: 0, output: redact(e.message), failure: classifyFailure({ error: e.message }) }; }
+        let r = await execute(s, c);
+        // With auto, a check that failed while another check ran beside it, in a way that check can cause (a conflict between
+        // processes over a port, a file or a database, resource exhaustion, a time limit: sharingMayCause), runs once more alone,
+        // unless retries are off (reliability.retries 0). That run gets one attempt. Only its result is recorded, with both runs
+        // in it, and a check that also fails alone fails. A pass alone shows as a pass on a retry (a warning), like any other
+        // retry. An assertion, a race inside the code and any other failure are never run again (test-reliability.md). The run
+        // alone has what is left of the total time budget, and does not start when the work was stopped while it waited.
+        const f = r.status === 'FAILED' ? r.failure ?? classifyFailure({ output: r.output, exitCode: r.exitCode, counts: r.counts }) : null;
+        const left = reliability.totalMs ? reliability.totalMs - (r.durationMs ?? 0) : null;
+        if (auto && f && !c.alone && !s.visual && !r.budgetStopped && (left === null || left > 0) && reliability.retries > 0 && sharingMayCause(f, r.output) && !cancelled() && handOver(s, c)) {
+          const c2 = await claimed(s, true);
+          if (cancelled()) { const ev = record(s, r, c2.key); results.push({ unit: s.unit.id, status: ev.status, evidence: ev.id, reason: s.reason, durationMs: ev.durationMs, note: ev.note, ...(failedLast(s) ? { afterFailure: true } : {}), ...(ev.failure ? { failure: ev.failure.class } : {}) }); break; }
+          if (c2.prior) { results.push({ unit: s.unit.id, status: 'VALID_REUSED', evidence: c2.prior.id, reason: s.reason, why: `It failed beside other checks; meanwhile ${c2.prior.id} passed on the same content`, note: r.note ?? null }); break; }
+          r = againAlone(r, await execute(s, c2, { ...reliability, retries: 0, totalMs: left })); c = c2;
+        }
         const ev = record(s, r, c.key);
         results.push({ unit: s.unit.id, status: ev.status, evidence: ev.id, reason: s.reason, durationMs: ev.durationMs, note: ev.note, ...(failedLast(s) ? { afterFailure: true } : {}), ...(ev.failure ? { failure: ev.failure.class } : {}), ...(ev.outcome === 'passed-on-retry' ? { outcome: ev.outcome } : {}) });
         break;
@@ -424,6 +468,37 @@ export async function runChecks(ctx, { dir, selection, item = null, purpose = 't
   await Promise.all(Array.from({ length: Math.min(limit, queue.length) }, worker));
   return results.sort((a, b) => (a.unit < b.unit ? -1 : 1));
 }
+/** One result for a check that failed beside other checks and then ran alone: the second run decides, and both are kept. */
+export function againAlone(first, second) {
+  const one = (a) => (a.attempts ?? [{ status: a.status, exitCode: a.exitCode, failure: a.failure ?? null, durationMs: a.durationMs, note: a.note ?? null }]);
+  return { ...second, startedAt: first.startedAt, durationMs: (first.durationMs ?? 0) + (second.durationMs ?? 0),
+    note: [`The first run, beside other checks, failed${first.failure?.class ? ` (${first.failure.class})` : ''}; it ran again alone and ${String(second.status).toLowerCase()}`, second.note].filter(Boolean).join('. '),
+    ...(second.status === 'PASSED' ? { outcome: 'passed-on-retry' } : {}),
+    output: `[run 1 of 2, beside other checks: failed]\n${first.output ?? ''}\n[run 2 of 2, alone: ${String(second.status).toLowerCase()}]\n${second.output ?? ''}`,
+    attempts: [...one(first).map((a) => ({ ...a, besideOthers: true })), ...one(second)].map((a, i) => ({ ...a, n: i + 1 })) };
+}
+/**
+ * How many checks may run at once, in all processes of the project together. A number is used as it is. auto: half the
+ * processors, at most 4, and no more than one for each free gigabyte of memory at the moment; always at least 1. Free memory is
+ * what the process may still use where Node can tell (process.availableMemory, from Node 22), else what the system reports,
+ * capped by a container limit less this process's own use (process.constrainedMemory; on Node 20 the checks already running
+ * in the container are not subtracted).
+ */
+export function testRunnerLimit(config, { cpus = os.availableParallelism?.() ?? os.cpus().length, free = freeMemory() } = {}) {
+  const v = config.concurrency.testRunners;
+  if (v !== 'auto') return Math.max(1, Math.trunc(Number(v)) || 1);
+  return Math.max(1, Math.min(4, Math.floor(cpus / 2), Math.floor(free / 2 ** 30)));
+}
+function freeMemory() {
+  const limit = process.constrainedMemory?.() || Infinity;
+  return Math.min(process.availableMemory?.() ?? os.freemem(), limit > 0 ? Math.max(0, limit - process.memoryUsage().rss) : Infinity);
+}
+/**
+ * With auto, only file-based tests, lint and type checks run beside other checks. A build, an end-to-end, performance, visual or
+ * other check, and a test that is not a single file (a whole suite), may write output or use ports and services that the others
+ * use, so it runs alone. With a number, every check may run beside others, and declared resources keep them apart, as before.
+ */
+export const runsAlone = (config, unit) => config.concurrency.testRunners === 'auto' && !((unit.file && (unit.kind ?? 'test') === 'test') || ['lint', 'types'].includes(unit.kind));
 /** Whether a change is documentation only, so that no check is needed for it. A check that covers one of the files still runs. */
 export const proseOnly = (files) => files.length > 0 && files.every(isProse);
 

@@ -18,7 +18,7 @@
   "deferred": ["Native mobile apps", "Offline use"],
   "settings": {
     "mode": "autonomous",
-    "concurrency": { "maxWorkers": 4, "reviewers": 2, "testRunners": 1 },
+    "concurrency": { "maxWorkers": 4, "reviewers": 2, "testRunners": "auto" },
     "review": { "cycles": 5 },
     "tests": {
       "discover": [{ "pattern": "**/*.test.ts", "command": ["npx", "vitest", "run", "{file}"] }],
