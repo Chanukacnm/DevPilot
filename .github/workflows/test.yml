@@ -1,6 +1,8 @@
 name: Test
 # Pull requests are tested from every branch; pushes only on main, so a branch with an open pull request is not tested
-# twice for the same commit. Main is verified on every push, and the workflow can be started by hand.
+# twice for the same commit. A pull request runs the repository checks and the tests its changes can affect
+# (scripts/affected-tests.mjs), or every test when that cannot be worked out. Main runs every test on every push: a release
+# needs that run for its exact commit (release.yml). Started by hand, the workflow runs every test.
 on:
   push:
     branches: [main]
@@ -29,4 +31,9 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: node scripts/check.mjs
-      - run: npm test
+      - name: Tests
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then node scripts/affected-tests.mjs --base "$BASE"; else npm test; fi

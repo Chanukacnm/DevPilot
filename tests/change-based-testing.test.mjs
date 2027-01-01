@@ -131,3 +131,75 @@ test('documentation edits select no test or type check that runs only known runn
   const doctests = project({ 'tests/dyn.test.mjs': dyn, 'pytest.ini': '[pytest]\naddopts = --doctest-modules\ndoctest_optionflags = ELLIPSIS\n' }, [{ id: 'suite', command: ['node', '--test'], kind: 'test' }]);
   assert.deepEqual(doctests.picked(['docs/guide.md']), [], 'doctests of modules do not run documentation');
 });
+
+test('with concurrency.testRunners "auto", the default, checks run beside each other within the processors and the free memory, a build runs alone, and a check that failed because of another beside it runs again alone', async (t) => {
+  const { runChecks, selectChecks, testRunnerLimit, runsAlone, againAlone } = await import('../src/lib/testing.mjs');
+  const { sharingMayCause } = await import('../src/lib/test-reliability.mjs');
+  const { normaliseConfig } = await import('../src/lib/config.mjs');
+  const auto = { concurrency: { testRunners: 'auto' } }; const GB = 2 ** 30;
+  assert.equal(normaliseConfig({}).concurrency.testRunners, 'auto', 'auto is the default');
+  assert.throws(() => normaliseConfig({ concurrency: { testRunners: 'many' } }), /testRunners/, 'another word is refused');
+  assert.equal(testRunnerLimit(auto, { cpus: 16, free: 32 * GB }), 4, 'at most 4');
+  assert.equal(testRunnerLimit(auto, { cpus: 4, free: 32 * GB }), 2, 'half the processors');
+  assert.equal(testRunnerLimit(auto, { cpus: 16, free: 1.5 * GB }), 1, 'one for each free gigabyte');
+  assert.equal(testRunnerLimit(auto, { cpus: 1, free: 0 }), 1, 'always at least one');
+  assert.ok(testRunnerLimit(auto) >= 1, 'measured on this machine');
+  assert.equal(testRunnerLimit({ concurrency: { testRunners: 6 } }, { cpus: 1, free: 0 }), 6, 'a number is used as it is');
+  const kinds = [[{ file: 'tests/a.test.mjs', kind: 'test' }, false], [{ id: 'lint', kind: 'lint' }, false], [{ id: 'types', kind: 'types' }, false], [{ id: 'build', kind: 'build' }, true], [{ id: 'suite', kind: 'test' }, true], [{ file: 'e2e/a.spec.mjs', kind: 'e2e' }, true], [{ id: 'other', kind: 'other' }, true]];
+  for (const [unit, alone] of kinds) assert.equal(runsAlone(auto, unit), alone, JSON.stringify(unit));
+  assert.equal(runsAlone({ concurrency: { testRunners: 2 } }, { id: 'build', kind: 'build' }), false, 'with a number, as before');
+  const joined = againAlone({ status: 'FAILED', exitCode: 1, failure: { class: 'concurrency' }, durationMs: 5, output: 'busy', startedAt: 'a' }, { status: 'PASSED', exitCode: 0, durationMs: 7, output: 'fine', startedAt: 'b' });
+  assert.deepEqual([joined.status, joined.outcome, joined.durationMs, joined.startedAt, joined.attempts.map((a) => [a.n, a.status, !!a.besideOthers])], ['PASSED', 'passed-on-retry', 12, 'a', [[1, 'FAILED', true], [2, 'PASSED', false]]]);
+  const may = (cls, output, more = {}) => sharingMayCause({ class: cls, ...more }, output);
+  assert.deepEqual([may('concurrency', 'Error: listen EADDRINUSE: address already in use :::3000'), may('concurrency', 'SqliteError: database is locked'), may('resource', 'ENOMEM'), may('runtime-limit', 'test timed out')], [true, true, true, true], 'what another process can cause');
+  assert.deepEqual([may('concurrency', 'WARNING: DATA RACE'), may('concurrency', 'deadlock detected'), may('application-defect', 'EBUSY'), may('resource', 'ENOMEM', { permanent: 'x' }), may('concurrency', 'EBUSY', { mixed: true }), may('concurrency', 'WARNING: DATA RACE\nError: EBUSY: resource busy or locked, unlink')], [false, false, false, false, false, false], 'a race inside the code, an assertion or a permanent cause');
+
+  const machine = { cpus: 8, free: 16 * GB };
+  const settings = (more = {}) => ({ concurrency: { maxWorkers: 4, reviewers: 2, testRunners: 'auto' }, tests: { discover: [{ pattern: 'tests/**/*.test.mjs', command: ['node', '--test', '{file}'] }], ...more } });
+  const run = async (files, more, m = machine) => {
+    const { root, ctx } = makeProject(t, { settings: settings(more), files });
+    const rows = await runChecks(ctx, { dir: root, selection: selectChecks(ctx, { dir: root, changed: [], scope: 'delivery', tree: 't-1' }), purpose: 'delivery', clean: true, machine: m });
+    const d = ctx.store.read(); const ev = (u) => d.evidence[rows.find((r) => r.unit === u).evidence];
+    assert.deepEqual(Object.keys(d.runs), [], 'no run or reservation is left behind');
+    return { d, rows, ev, span: (u) => [Date.parse(ev(u).startedAt), Date.parse(ev(u).endedAt)] };
+  };
+  const wait = `import test from 'node:test';\ntest('w', () => new Promise((r) => setTimeout(r, 400)));\n`;
+  const defect = `import test from 'node:test'; import assert from 'node:assert/strict';\ntest('b', () => assert.equal(1, 2));\n`;
+  const fails = (text) => `import test from 'node:test';\ntest('f', () => { throw new Error('${text}'); });\n`;
+  const one = await run({ 'tests/a.test.mjs': wait, 'tests/b.test.mjs': wait, 'tests/c.test.mjs': wait, 'tests/bad.test.mjs': defect, 'tests/race.test.mjs': fails('WARNING: DATA RACE') }, { units: [{ id: 'build', command: ['node', '-e', 'setTimeout(() => {}, 400)'], kind: 'build' }] });
+  for (const u of ['build', 'tests/a.test.mjs', 'tests/b.test.mjs', 'tests/c.test.mjs']) assert.equal(one.ev(u).status, 'PASSED', u);
+  const [bs, be] = one.span('build');
+  for (const r of one.rows) if (r.unit !== 'build') { const [s, e] = one.span(r.unit); assert.ok(e <= bs || s >= be, `${r.unit} ran beside the build`); }
+  const spans = ['tests/a.test.mjs', 'tests/b.test.mjs', 'tests/c.test.mjs'].map(one.span);
+  assert.ok(spans.some(([s1, e1], i) => spans.some(([s2, e2], j) => i !== j && s1 < e2 && s2 < e1)), 'file tests ran beside each other');
+  const bad = one.ev('tests/bad.test.mjs');
+  assert.deepEqual([bad.status, bad.failure.class, bad.attempts ?? null], ['FAILED', 'application-defect', null], 'an assertion is not run again');
+  const race = one.ev('tests/race.test.mjs');
+  assert.deepEqual([race.status, race.failure.class, race.attempts ?? null], ['FAILED', 'concurrency', null], 'nor is a race inside the code');
+
+  // Two checks that clash: each marks that it runs, looks for the other's mark for up to 3 s, and when it sees it, keeps its own
+  // mark 1 s longer (so the other sees it too) and fails with a conflict. Alone, neither sees the other.
+  const clash = (me, other) => `import test from 'node:test'; import fs from 'node:fs';\ntest('${me}', async () => { fs.writeFileSync('${me}.here', ''); let seen = false; for (let i = 0; i < 60 && !seen; i++) { seen = fs.existsSync('${other}.here'); await new Promise((r) => setTimeout(r, 50)); } if (seen) await new Promise((r) => setTimeout(r, 1000)); fs.rmSync('${me}.here', { force: true }); if (seen) throw new Error('EBUSY: ${other} uses the same file'); });\n`;
+  const two = await run({ 'tests/x.test.mjs': clash('x', 'y'), 'tests/y.test.mjs': clash('y', 'x'), 'tests/q.test.mjs': fails('EBUSY: always taken') });
+  for (const u of ['tests/x.test.mjs', 'tests/y.test.mjs']) {
+    const e = two.ev(u);
+    assert.deepEqual([e.status, e.outcome], ['PASSED', 'passed-on-retry'], `${u}: failed beside the other, passed alone`);
+    assert.deepEqual(e.attempts.map((a) => [a.status, a.failure?.class ?? null, !!a.besideOthers]), [['FAILED', 'concurrency', true], ['PASSED', null, false]], u);
+    assert.match(e.note, /beside other checks, failed \(concurrency\).*ran again alone and passed/);
+  }
+  assert.deepEqual(Object.values(two.d.evidence).map((e) => e.unit).filter((u) => /[xyq]\.test/.test(u)).sort(), ['tests/q.test.mjs', 'tests/x.test.mjs', 'tests/y.test.mjs'], 'one record for each check, with both runs in it');
+  const q = two.ev('tests/q.test.mjs');
+  assert.deepEqual([q.status, q.attempts.map((a) => [a.status, !!a.besideOthers])], ['FAILED', [['FAILED', true], ['FAILED', false]]], 'a check that also fails alone fails');
+  assert.deepEqual(Object.keys(two.d.meta.flaky ?? {}), [], 'a failure beside others does not make a check flaky');
+
+  const noRetry = makeProject(t, { settings: { ...settings(), reliability: { retries: 0 } }, files: { 'tests/x.test.mjs': clash('x', 'y'), 'tests/y.test.mjs': clash('y', 'x') } });
+  const rows0 = await runChecks(noRetry.ctx, { dir: noRetry.root, selection: selectChecks(noRetry.ctx, { dir: noRetry.root, changed: [], scope: 'delivery', tree: 't-1' }), purpose: 'delivery', clean: true, machine });
+  for (const r of rows0.filter((x) => /[xy]\.test/.test(x.unit))) { const e = noRetry.ctx.store.read().evidence[r.evidence]; assert.deepEqual([e.status, e.attempts ?? null], ['FAILED', null], `retries 0: ${r.unit} is not run again`); }
+
+  // All tests hold one database, so none runs beside another, whatever the limit: a conflict then is not run again, also while
+  // other tests wait for the database.
+  const held = await run({ 'tests/z.test.mjs': fails('EBUSY: the port is taken'), 'tests/w1.test.mjs': wait, 'tests/w2.test.mjs': wait }, { discover: [{ pattern: 'tests/**/*.test.mjs', command: ['node', '--test', '{file}'], resources: ['db'] }] });
+  const z = held.ev('tests/z.test.mjs');
+  assert.deepEqual([z.status, z.failure.class, z.attempts ?? null], ['FAILED', 'concurrency', null], 'a check that ran with nothing beside it is not run again');
+  assert.doesNotMatch(z.note ?? '', /beside/);
+});

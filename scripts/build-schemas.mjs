@@ -162,7 +162,7 @@ const schemas = {
       concurrency: obj({
         maxWorkers: int(4, 1, 200, 'Builders, reviewers, fixers, testers and nested agents together'),
         reviewers: int(2, 1, 200),
-        testRunners: int(1, 1, 64),
+        testRunners: { type: ['integer', 'string'], default: 'auto', minimum: 1, maximum: 64, pattern: '^auto$', description: 'Checks run at the same time, in all processes together, and tasks tested at once. auto: half the processors, at most 4, and no more than one for each free gigabyte of memory; builds, end-to-end, performance, visual and other checks and whole suites then run alone, and a check that failed beside another with a conflict between processes, resource exhaustion or a time limit runs again alone. A number: that many, as before' },
         externalWorkers: int(0, 0, 200, 'Workers known to run elsewhere. They reduce local capacity'),
         workstreams: { type: 'object', default: {}, additionalProperties: { type: 'integer', minimum: 1, maximum: 200 } },
         resources: { type: 'object', default: {}, additionalProperties: { type: 'integer', minimum: 1, maximum: 200 }, description: 'How many workers may hold each shared resource. The default is 1' },

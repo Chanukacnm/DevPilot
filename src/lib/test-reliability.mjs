@@ -15,6 +15,15 @@ export const CLASS_TITLES = {
 };
 /** Classes another attempt can solve without a change to the code or the test. The only ones that are retried. */
 export const TRANSIENT = new Set(['environment', 'resource', 'external-service', 'runtime-limit']);
+/**
+ * Failures that another check running at the same time can cause: resource exhaustion, a time limit, or a conflict between
+ * processes over a port, a file, a lock or a database. A race inside the code under test (a data race, a deadlock, a
+ * concurrent modification) is not one of them, also when the same output shows a conflict between processes too. With concurrency.testRunners auto, a check that failed so while another check
+ * ran beside it runs once more alone (testing.mjs).
+ */
+const BETWEEN_PROCESSES = /\bEADDRINUSE\b|address already in use|\bEBUSY\b|resource busy or locked|database is locked|\bSQLITE_BUSY\b|lock wait timeout|could not obtain lock/i;
+const INSIDE = /WARNING: DATA RACE|\bdeadlock\b|ConcurrentModificationException|could not serialize access/i;
+export const sharingMayCause = (failure, output = '') => { const text = excerpt(String(output)); return !!failure && !failure.permanent && !failure.mixed && !INSIDE.test(text) && (['resource', 'runtime-limit'].includes(failure.class) || (failure.class === 'concurrency' && BETWEEN_PROCESSES.test(text))); };
 /** Failures that something outside the test explains. They are no evidence that the test itself gives changing results. */
 const OUTSIDE = new Set(['configuration', 'environment', 'dependency', 'resource', 'external-service', 'authentication']);
 

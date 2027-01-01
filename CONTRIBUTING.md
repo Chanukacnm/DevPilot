@@ -4,6 +4,7 @@ Node.js 20.11 or later and Git 2.40 or later are enough. There is nothing to ins
 
 ```text
 npm test                          all tests, about eight minutes on Windows
+npm run test:affected             the tests your changes can affect (what CI runs for a pull request)
 node --test tests/engine.test.mjs one area
 npm run check                     syntax, references, schemas, secrets
 npm run demo                      the whole flow with scripted agents

@@ -691,7 +691,7 @@ export function recordTests(ctx, itemId, selection, results) {
     // A check that loads a file of the user that Git does not have cannot pass in a check copy: the user is asked to commit the
     // file (the blocker below), and the check runs again then. It is not the task's finding.
     const userFiles = selection.outside?.user ?? [];
-    const needsUser = (u) => { if (!userFiles.length) return false; const s = selection.selected.find((x) => x.unit.id === u); const c = s && (selection.sharedGraph ?? selection.graph).closure(s.unit); return !!c && (c.uncertain || userFiles.some((f) => c.files.has(f))); };
+    const needsUser = (u) => { if (!userFiles.length) return false; const s = selection.selected.find((x) => x.unit.id === u); const c = s && (selection.sharedGraph ?? selection.graph).closure(s.unit); return !!c && (c.uncertain || userFiles.some((f) => c.files.has(f) || c.present?.has(f))); };
     const bad = failed.filter((r) => !waitUnits.has(r.unit) && !(selection.copy && needsUser(r.unit)));
     const problems = [
       ...visual.problems,

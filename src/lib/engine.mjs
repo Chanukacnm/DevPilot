@@ -7,7 +7,7 @@ import { clip, DevPilotError, fail, hashOf, nowIso, readJson, toPosix, uniq } fr
 import { leaves, scopeHash } from './plan.mjs';
 import { heldBy, isVerified, move, openGates } from './lifecycle.mjs';
 import { UNCHECKED, acceptRisk, addFinding, findingsOf, foreignEdits, openBlocking, readyToVerify, verificationProblems } from './review.mjs';
-import { checkTogether, runChecks, taskSelection } from './testing.mjs';
+import { checkTogether, runChecks, taskSelection, testRunnerLimit } from './testing.mjs';
 import { adoptCommit, cleanMerge, commitTask, findUnexpectedCommits, gitLock, heldBlocker, holdTask, parentsOf, rebaseOntoHead, routeTargets, sameContent, targetHolds } from './commit.mjs';
 import { closeWorkspace, committedElsewhere, dropDrafts, openTaskCopy, restoreWorkspace, takeSnapshot, taskDir } from './workspace.mjs';
 import { addBlocker, applyDecision, askAboutGates, blockedBy, checkDecisions, clearGate, openBlockers, openDecidedGates, pruneBlockers, refreshContradictions, removeGate, repairGates, resolveBlocker, supersedeGateRequests } from './blockers.mjs';
@@ -771,7 +771,7 @@ export async function run(ctx, { provider = null, signal = null, sleep = (ms) =>
       const tests = pendingTests(ctx.state);
       if (tests.length) {
         // Testing goes on while agents are started: hand control back first if there is free capacity.
-        await Promise.all(tests.slice(0, Math.max(1, ctx.config.concurrency.testRunners)).map(async (t) => {
+        await Promise.all(tests.slice(0, testRunnerLimit(ctx.config)).map(async (t) => {
           let r; try { r = await testTask(ctx, t.id); } catch (e) { contained(ctx, t.id, 'testing', e); log(`${t.id}: ${e.message}`); return; }
           log(`${t.id} tested: ${r?.next ?? 'content changed, again'}`); if (!r) await sleep(3000); // somebody is still writing in the same folder
         }));

@@ -86,7 +86,7 @@ const MAX_TEXT = 2 * 1024 * 1024;
  * inside a comment or string, which means that something was misread.
  */
 function stripJs(src) {
-  const code = []; const bare = []; let i = 0; let open = false; let last = '';
+  const code = []; const bare = []; let i = 0; let open = false; let last = ''; const parts = []; // parts: the ${} parts of templates, [from, to)
   const keep = (from, to, blankBare) => { for (let k = from; k < to; k++) { const c = src[k]; code.push(c); bare.push(blankBare && c !== '\n' ? ' ' : c); } };
   const blank = (from, to) => { for (let k = from; k < to; k++) { const c = src[k] === '\n' ? '\n' : ' '; code.push(c); bare.push(c); } };
   const stringEnd = (from, q) => { // position behind the closing quote
@@ -94,7 +94,20 @@ function stripJs(src) {
       if (src[k] === '\\') { k++; continue; }
       if (src[k] === q) return k + 1;
       if (src[k] === '\n' && q !== '`') return k;
-      if (q === '`' && src[k] === '$' && src[k + 1] === '{') { let depth = 1; k += 2; while (k < src.length && depth) { if (src[k] === '`') k = stringEnd(k + 1, '`'); else { if (src[k] === '{') depth++; else if (src[k] === '}') depth--; k++; } } k--; }
+      // Inside ${...} a template, a quoted string or a regular expression can hold any character, a backtick or a brace too.
+      // A quote or a slash starts one only where an expression can start.
+      if (q === '`' && src[k] === '$' && src[k + 1] === '{') {
+        let depth = 1; let prev = '{'; k += 2; const at = k;
+        while (k < src.length && depth) {
+          const c = src[k]; const starts = /[(,=:[!&|?{};+\-*%~^<>]/.test(prev);
+          if (c === '`' || ((c === '"' || c === "'") && starts)) { k = stringEnd(k + 1, c); prev = c; continue; }
+          if (c === '/' && starts && src[k + 1] !== '/' && src[k + 1] !== '*') { let j = k + 1; let set = false; for (; j < src.length && src[j] !== '\n'; j++) { if (src[j] === '\\') { j++; continue; } if (src[j] === '[') set = true; else if (src[j] === ']') set = false; else if (src[j] === '/' && !set) break; } if (src[j] === '/') { k = j + 1; prev = '/'; continue; } }
+          if (c === '{') depth++; else if (c === '}') depth--;
+          if (!/\s/.test(c)) prev = c; k++;
+        }
+        if (!depth) parts.push([at, k - 1]);
+        k--;
+      }
     }
     open = true; return src.length;
   };
@@ -111,7 +124,7 @@ function stripJs(src) {
     if (!/\s/.test(c)) last = c;
     code.push(c); bare.push(c); i++;
   }
-  return { code: code.join(''), bare: bare.join(''), open };
+  return { code: code.join(''), bare: bare.join(''), open, parts };
 }
 
 /** The arguments of a call, split at the top level. `at` is the position behind the opening bracket. */
@@ -158,6 +171,12 @@ function templates(code) {
   }
   return out;
 }
+/** bare with the ${} parts of templates (stripJs parts) put back from code: they are code, not text. Their own strings stay blank. */
+function withTemplateCode(code, bare, parts) {
+  const b = bare.split('');
+  for (const [from, to] of [...parts].sort((x, y) => x[0] - y[0])) { const s = stripJs(code.slice(from, to)); if (s.bare.length === to - from) for (let k = from; k < to; k++) b[k] = s.bare[k - from]; } // a part inside a part comes later
+  return b.join('');
+}
 /** Could this text be the name of a file? Sentences and addresses are left out. */
 const pathLike = (x) => /[/\\]|\.\w+$/.test(x) && x.length <= 240 && !/[\n<>|"':;=,!#&]/.test(x) && (!/\s/.test(x) || /\.\w+$/.test(x));
 // Top-level names of the Python standard library that projects most often also use for their own files.
@@ -171,35 +190,77 @@ const settingsText = (src) => src.replace(/<rootDir>\/?/g, './').replace(/(?:^|[
   .replace(/^([ \t]*-?[ \t]*[\w-]+[ \t]*:[ \t]*)([^'"\s[{][^\n#]*)$/gm, '$1"$2"')
   .replace(/^([ \t]*-[ \t]+)([^'"\s][^\n#:]*)$/gm, '$1"$2"');
 /** Names of files in strings: whole paths, paths put together from parts, and paths with a changing part as a pattern. */
-function fileNames(code, { python = false } = {}) {
-  const names = new Set(); const patterns = new Set(); let everything = false;
+// A text with spaces is a command when its first word is a program or a file; otherwise it is a sentence, such as a message or a
+// usage line. File names in a sentence are only mentioned: nothing is read or run because of them.
+const COMMAND_WORD = /^\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:(?:exec|env|cross-env|time|nohup|sudo|c8|nyc|npx|xvfb-run)\s+(?:-\S+\s+)*)*(?:[A-Za-z_]\w*=\S*\s+)*(?:node|nodejs|npm|npx|pnpm|yarn|bun|bunx|deno|tsx|ts-node|python[\d.]*|py|pip\d?|pytest|uv|poetry|pdm|bash|sh|zsh|dash|pwsh|powershell|cmd|git|make|docker|code|go|cargo|dotnet|java|ruby|php|perl|[\w@.~-]*[\\/][\w@.\\/-]*|[\w@.-]+\.(?:[cm]?[jt]s|py|sh|bash|ps1|cmd|bat|exe))(?:\s|$)/;
+// Each part of a command line counts (cd tools && node run.mjs), and so do node's options that load a module (NODE_OPTIONS).
+const COMMAND = { test: (s) => /(?:^|\s)--(?:import|require|loader|experimental-loader)[\s=]|(?:^|\s)-r\s+\S/.test(s) || s.split(/&&|\|\||[;|]/).some((x) => COMMAND_WORD.test(x.replace(/^\s*cd\s+\S+\s*$/, ''))) };
+// Calls that run what they are given. Every name in their arguments is run, or used by what runs.
+// Calls that list a folder.
+const LISTS = /(?<![\w$])(?:[\w$]+\.)*(?:readdirp?(?:Sync)?|opendir(?:Sync)?|i?glob(?:Sync)?|globby(?:Sync)?|fastGlob|fg|walk(?:Sync)?|listdir|scandir|rglob|iterdir)\s*\(/g;
+const RUNS = /(?<![\w$])(?:(?:[\w$]+\.)*(?:exec(?:Sync|File|FileSync)?|spawn(?:Sync)?|fork|execa(?:Sync|Command|Node)?|Worker|Popen)|(?:subprocess|os)\.(?:run|call|check_call|check_output|system|popen))\s*\(/g;
+// bare: the same text with strings blanked (JavaScript), so that a call written inside a string, such as a fixture a test
+// writes, is not taken for one the file makes.
+function fileNames(code, { python = false, bare = code } = {}) {
+  const names = new Set(); const patterns = new Set(); let everything = false; const run = new Set(); const said = new Set(); const listed = new Set();
   // A pattern says something only with a fixed folder or a fixed start of the name. "*/*.md" fits nearly any file of that
   // kind, and such names are mostly made for writing. They are left to the full run before delivery.
   const specific = (x) => x.split('/').some((s) => s && !/[*?]/.test(s) && !/^\.{1,2}$/.test(s)) || /^[^*?.][^*?]*[*?]/.test(x.split('/').at(-1));
   const add = (v) => { const x = v.replace(/\\\\/g, '/'); if (!/[*?]/.test(x)) names.add(x); else if (specific(x)) patterns.add(x); };
-  for (const m of code.matchAll(/(['"])((?:(?!\1)[^\\\n]|\\.){2,240})\1/g)) if (/[./\\]/.test(m[2]) && !/[<>|{}]/.test(m[2])) { add(m[2]); if (/\s/.test(m[2])) for (const w of m[2].split(/\s+/)) if (pathLike(w) && /\w/.test(w)) add(w); }
+  for (const m of code.matchAll(/(['"])((?:(?!\1)[^\\\n]|\\.){2,240})\1/g)) if (/[./\\]/.test(m[2]) && !/[<>|{}]/.test(m[2])) {
+    if (!/\s/.test(m[2])) { add(m[2]); continue; }
+    const command = COMMAND.test(m[2]);
+    for (const w of m[2].split(/\s+/)) if (pathLike(w) && /\w/.test(w)) { if (command) { add(w); run.add(w.replace(/\\\\/g, '/')); } else said.add(w.replace(/\\\\/g, '/')); }
+  }
+  // Names in the arguments of a call that lists a folder, also through a constant of the same file.
+  const exprs = new Map([...code.matchAll(/\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]{1,300})/g)].map((m) => [m[1], m[2]]));
+  for (const m of bare.matchAll(LISTS)) { const at = m.index + m[0].length; const end = callArgsEnd(code, at); if (end < 0) continue; const text = code.slice(at, end); const more = [...text.matchAll(/[A-Za-z_$][\w$]*/g)].map((x) => exprs.get(x[0]) ?? '').join('\n'); for (const s of `${text}\n${more}`.matchAll(/(['"`])((?:(?!\1)[^\\\n]|\\.){1,240})\1/g)) listed.add(s[2].replace(/\\\\/g, '/')); }
+  // Names in the arguments of a call that runs something.
+  // Quoted texts anywhere in them count, also those inside the ${} parts of a template (`node ${path.join(root, 'tools')}`).
+  // A constant of the file in them counts like its expression (const CLI = `${root}/bin/${name}.mjs`; spawn(node, [CLI])).
+  for (const m of bare.matchAll(RUNS)) { const at = m.index + m[0].length; const end = callArgsEnd(code, at); if (end < 0) continue; const args = code.slice(at, end); const text = `${args}\n${[...args.matchAll(/[A-Za-z_$][\w$]*/g)].map((x) => exprs.get(x[0]) ?? '').join('\n')}`; for (const s of [...text.matchAll(/(['"`])((?:(?!\1)[^\\\n]|\\.){1,240})\1/g), ...text.matchAll(/(['"])((?:(?!\1)[^\\\n]|\\.){1,240})\1/g)]) { for (const w of s[2].split(/\s+/)) if (pathLike(w) || /^[\w@.-]+$/.test(w)) run.add(w.replace(/\\\\/g, '/')); if (s[1] === '`') for (const x of templates(s[0])) for (const w of x.split(/\s+/)) if (pathLike(w)) run.add(w.replace(/\\\\/g, '/')); } }
   if (!python) for (const x of templates(code)) if (pathLike(x) && /\w/.test(x)) add(x);
   if (python) for (const m of code.matchAll(/\b[fF](['"])((?:(?!\1)[^\\\n]|\\.){2,240})\1/g)) { const x = m[2].replace(/\{[^}]*\}/g, '*'); if (pathLike(x) && /\w/.test(x)) add(x); }
   // Names kept in a constant of the same file count like the text itself.
   const consts = new Map([...code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(['"])([^'"\n]{1,200})\2\s*[;\n]/g)].map((m) => [m[1], m[3]]));
   // path.join(here, 'fixtures', name): the known parts are kept, an unknown one in between can be anything.
-  for (const m of code.matchAll(/\b(?:exec(?:Sync)?|join|resolve|joinpath|readdir(?:Sync)?|opendir(?:Sync)?|listdir|scandir|readFile(?:Sync)?|createReadStream|openSync|open|existsSync|Path|URL|spawn(?:Sync)?|execFile(?:Sync)?|fork|globSync|glob)\s*\(/g)) {
+  for (const m of bare.matchAll(/\b(?:exec(?:Sync)?|join|resolve|joinpath|readdir(?:Sync)?|opendir(?:Sync)?|listdir|scandir|readFile(?:Sync)?|createReadStream|openSync|open|existsSync|Path|URL|spawn(?:Sync)?|execFile(?:Sync)?|fork|globSync|glob)\s*\(/g)) {
     const args = callArgs(code, m.index + m[0].length); if (!args?.length) continue;
     const listing = /^(?:readdir|opendir|listdir|scandir)/.test(m[0]); if (listing && /^(?:__dirname|import\.meta\.dirname|process\.cwd\(\)|os\.getcwd\(\)|(['"])\.?\/?\1)$/.test(args[0])) everything = true;
     const parts = args.map((x) => literal(x) ?? consts.get(x) ?? (/^`/.test(x) ? templates(x)[0] ?? null : null)); const known = parts.findIndex((x) => x !== null); if (known < 0) continue;
     const joined = /^(?:join|resolve|joinpath)/.test(m[0]) ? parts.slice(known).map((x) => x ?? '*').join('/').replace(/(?:\/\*)+$/, '/') : parts[known];
     // A command line names its programs and files as words.
-    if (joined && /^(?:exec|spawn)/.test(m[0]) && /\s/.test(joined)) { for (const w of joined.split(/\s+/)) if (pathLike(w) && /\w/.test(w)) add(w); continue; }
+    if (joined && /^(?:exec|spawn)/.test(m[0]) && /\s/.test(joined)) { for (const w of joined.split(/\s+/)) if (pathLike(w) && /\w/.test(w)) { add(w); run.add(w.replace(/\\\\/g, '/')); } continue; }
+    if (joined && /^(?:exec|spawn|execFile|fork)/.test(m[0])) run.add(joined.replace(/\/{2,}/g, '/'));
     if (joined && joined !== '.' && joined !== '..' && !/[\n<>|:]/.test(joined)) add(joined.replace(/\/{2,}/g, '/'));
   }
   if (python) for (const m of code.matchAll(/(?:\/\s*[fr]?(['"])[^'"\n]+\1\s*)+/g)) add([...m[0].matchAll(/(['"])([^'"\n]+)\1/g)].map((x) => x[2]).join('/').replace(/\{[^}]*\}/g, '*'));
-  return { names: [...names], patterns: [...patterns], everything };
+  for (const w of said) if (names.has(w)) said.delete(w);
+  return { names: [...names], patterns: [...patterns], everything, run, listed, said: [...said] };
 }
 
+// Calls that write, make or remove files. A path given to them, and text they write, is output: no file is read through it.
+const WRITES = /(?<![\w$])(?:[\w$]+\.)*(?:write\w*|append\w*|mkdir\w*|mkdtemp\w*|rm|rmSync|rmdir\w*|unlink\w*|outputFile\w*|outputJson\w*|ensureDir\w*|emptyDir\w*)\s*\(/g;
+// An argument that is only a path or a text: a literal, a template with plain names in it, a name, or path.join/resolve of those.
+// Anything else, such as a call that reads a file to write its content, stays.
+const SIMPLE = String.raw`(?:'[^'\n]*'|"[^"\n]*"|\`[^\`$]*(?:\$\{[\w$.]+\}[^\`$]*)*\`|[\w$.]+)`;
+const PLAIN_ARG = new RegExp(`^(?:${SIMPLE}|(?:path\\.(?:posix\\.)?)?(?:join|resolve)\\(\\s*${SIMPLE}(?:\\s*,\\s*${SIMPLE})*\\s*\\))$`);
+/** code and bare with the plain arguments of calls that write blanked, so that their names are not taken for files read. */
+function withoutOutput(code, bare) {
+  const c = code.split(''); const b = bare.split('');
+  for (const m of bare.matchAll(WRITES)) {
+    const at = m.index + m[0].length; const end = callArgsEnd(code, at); if (end < 0) continue;
+    let from = at; const args = callArgs(code, at) ?? [];
+    for (const a of args) { const i = code.indexOf(a, from); if (i < 0 || i > end) break; from = i + a.length; if (PLAIN_ARG.test(a)) for (let k = i; k < i + a.length; k++) if (c[k] !== '\n') { c[k] = ' '; b[k] = ' '; } }
+  }
+  return { code: c.join(''), bare: b.join('') };
+}
 const LOADER = /(?<![\w$.])(?:import|require|require\.resolve|import\.meta\.resolve|jest\.(?:mock|doMock|unstable_mockModule|requireActual|requireMock)|vi\.(?:mock|doMock|importActual|importMock)|createRequire\s*\([^)]*\))\s*\(/g;
-function parseJs(src) {
-  const specs = new Set(); const patterns = new Set(); let dynamic = false;
-  const { code, bare, open } = stripJs(src); if (open) dynamic = true;
+function parseJs(src, file = 'x.mjs') {
+  const specs = new Set(); const patterns = new Set(); let dynamic = false; const computed = []; let scope = null;
+  const stripped = stripJs(src); const { code, open } = stripped; if (open) dynamic = true;
+  const bare = withTemplateCode(code, stripped.bare, stripped.parts); // the ${} parts of templates are code
+  const env = () => ({ dir: path.posix.dirname(file), file, scope: (scope ??= pathScope(code, bare)) });
   const quoted = (at) => /^(['"])((?:(?!\1)[^\\\n]|\\.)*)\1/.exec(code.slice(at, at + 400))?.[2];
   for (const m of bare.matchAll(/\b(?:from|import)\s*(?=['"])/g)) { const name = quoted(m.index + m[0].length); if (name) specs.add(name); }
   // A module is known only when its name is one complete text. A template with changing parts is a pattern of files.
@@ -207,12 +268,144 @@ function parseJs(src) {
   for (const m of bare.matchAll(LOADER)) {
     const args = callArgs(code, m.index + m[0].length); if (args && !args.length) continue;
     const name = args && literal(args[0]); const shape = !name && args && /^`[^`]*`$/.test(args[0]) ? templates(args[0])[0] : null;
-    if (name) specs.add(name); else if (shape && /^\.{1,2}\/.+\w/.test(shape)) patterns.add(shape); else dynamic = true;
+    if (name) { specs.add(name); continue; }
+    if (shape && /^\.{1,2}\/.+\w/.test(shape)) { patterns.add(shape); continue; }
+    const values = args?.length ? loaderValues(code, bare, args[0], m.index, env()) : null;
+    if (!values) { dynamic = true; continue; }
+    for (const v of values) if (v.lit !== undefined) specs.add(v.lit); else computed.push(v);
   }
   if (/\bimport\.meta\.glob\b|\brequire\.context\b/.test(bare)) dynamic = true;
-  for (const m of bare.matchAll(/(?:(?:const|let|var)\s+([\w$]+)\s*=\s*)?(?:[\w$]+\.)?createRequire\s*\(/g)) if (m[1] !== 'require') dynamic = true;
-  const named = fileNames(code);
-  return { specs: [...specs], ...named, imported: [...patterns], dynamic };
+  for (const m of bare.matchAll(/(?:(?:const|let|var)\s+([\w$]+)\s*=\s*)?(?:[\w$]+\.)?createRequire\s*\(/g)) { const end = callArgsEnd(bare, m.index + m[0].length); if (m[1] !== 'require' && !(end >= 0 && /^\s*\(/.test(bare.slice(end + 1)))) dynamic = true; }
+  const out = withoutOutput(code, bare); const named = fileNames(out.code, { bare: out.bare });
+  // A module in a folder outside the project is not the project's, unless the file copies files there (a copy call, or git or
+  // tar in a command it runs): then it may be a copy of a project file, which cannot be told.
+  if (computed.some((v) => v.outside) && (/(?<![\w$])(?:[\w$]+\.)*(?:cpSync|cp|copyFileSync|copyFile|copySync|copy|symlinkSync|symlink|linkSync|link)\s*\(/.test(bare) || ['archive', 'clone', 'worktree', 'tar', 'checkout-index', 'read-tree', 'cp', 'rsync', 'robocopy', 'xcopy', 'ditto', 'Copy-Item', 'copy'].some((w) => named.run.has(w)))) dynamic = true;
+  return { specs: [...specs], ...named, imported: [...patterns], dynamic, computed };
+}
+
+// Paths that a module builds for import() or require() from parts that can be worked out: its own folder, fixed names, path
+// functions, constants of the same file, and a wrapper function called with fixed names. A value is
+//   { at: 'a/b' }    exactly this path, from the top of the project ('..' at the start: outside it)
+//   { tail: 'a/b' }  a path that ends like this; what comes before is not known
+//   { lit: 'x' }     a fixed text
+//   { outside: true } somewhere outside the project: a temporary folder
+// or null when it cannot be worked out. Anything not understood is null, so the import stays a doubt.
+const ID = '[A-Za-z_$][\\w$]*';
+function exprEnd(bare, from) { // the end of an expression: a ; , or line end outside brackets
+  let depth = 0;
+  for (let i = from; i < bare.length; i++) {
+    const c = bare[i]; if ('([{'.includes(c)) depth++; else if (')]}'.includes(c)) { if (!depth) return i; depth--; }
+    else if (!depth && c === '\n' && (/[-+*/%&|^?:.,=<>!~]\s*$/.test(bare.slice(Math.max(from, i - 40), i)) || /^\s*(?:[-+*/%&|^?:.,=<>]|\?\?|instanceof\b|in\b)/.test(bare.slice(i + 1, i + 40)))) continue;
+    else if (!depth && (c === ';' || c === ',' || c === '\n')) return i;
+  }
+  return bare.length;
+}
+function blockEnd(bare, open) { let depth = 0; for (let i = open; i < bare.length; i++) { if (bare[i] === '{') depth++; else if (bare[i] === '}' && --depth === 0) return i; } return bare.length; }
+/** What a module's text says about its names: constants with their expressions, names bound in other ways, and wrapper functions. */
+function pathScope(code, bare) {
+  const consts = new Map(); const bound = new Set(); const wrappers = [];
+  for (const m of bare.matchAll(new RegExp(`\\bconst\\s+(${ID})\\s*=\\s*`, 'g'))) { const from = m.index + m[0].length; (consts.get(m[1]) ?? consts.set(m[1], []).get(m[1])).push(code.slice(from, exprEnd(bare, from)).trim()); }
+  const names = (t) => { for (const w of t.match(new RegExp(ID, 'g')) ?? []) bound.add(w); };
+  for (const m of bare.matchAll(new RegExp(`\\b(?:let|var)\\s+(${ID})`, 'g'))) bound.add(m[1]);
+  for (const m of bare.matchAll(/\b(?:const|let|var)\s*[{[]([^}\]]*)[}\]]/g)) names(m[1]);
+  for (const m of bare.matchAll(/\(([^()]*)\)\s*(?:=>|\{)/g)) names(m[1]);
+  // Parameter lists with brackets inside, such as a default value (dir = process.cwd()): every name in them counts as bound.
+  for (const m of bare.matchAll(/\)\s*(?:=>|\{)/g)) { let depth = 0; let i = m.index; for (; i >= 0; i--) { if (bare[i] === ')') depth++; else if (bare[i] === '(' && --depth === 0) break; } if (i >= 0 && /[()]/.test(bare.slice(i + 1, m.index))) names(bare.slice(i + 1, m.index)); } // strings are blanked in bare
+  for (const m of bare.matchAll(/\bimport\s+([\w$\s{},*]+?)\s+from\b/g)) names(m[1].replace(/\bas\b/g, ''));
+  const pathFns = new Set(); for (const m of code.matchAll(/\b(?:import\s*\{([^}]*)\}\s*from\s*|(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\s*\(\s*)(['"])(?:node:)?path(?:\/posix)?\3|(?:const|let|var)\s*\{([^}]*)\}\s*=\s*path\b(?!\s*[.(])/g)) for (const x of (m[1] ?? m[2] ?? m[4]).split(',')) { const n = x.trim().split(/\s+as\s+|\s*:\s*/).map((y) => y.trim()); if (n[0]) pathFns.add(`${n.at(-1)}=${n[0]}`); }
+  for (const m of bare.matchAll(new RegExp(`(${ID})\\s*=>`, 'g'))) bound.add(m[1]);
+  for (const m of bare.matchAll(new RegExp(`\\b(?:catch|for)\\s*(?:await\\s*)?\\(\\s*(?:const|let|var)?\\s*(${ID})`, 'g'))) bound.add(m[1]);
+  for (const m of bare.matchAll(new RegExp(`\\bfunction\\b\\s*${ID}?\\s*\\(([^()]*)\\)`, 'g'))) names(m[1]);
+  for (const m of bare.matchAll(new RegExp(`\\b(?:const|let|var)\\s+(${ID})\\s*=\\s*(?:async\\s+)?(?:\\(\\s*(${ID})\\s*\\)|(${ID}))\\s*=>\\s*`, 'g'))) {
+    const at = m.index + m[0].length; const end = bare[at] === '{' ? blockEnd(bare, at) : exprEnd(bare, at); wrappers.push({ name: m[1], param: m[2] ?? m[3], def: m.index + m[0].indexOf(m[1], 5), from: at, to: end, open: /\bexport\s*$/.test(bare.slice(Math.max(0, m.index - 20), m.index)) });
+  }
+  // A function that is exported, or written where a value goes (a callback, module.exports = function), can be called from
+  // elsewhere: its calls here are not all of them.
+  for (const m of bare.matchAll(new RegExp(`\\b(?:async\\s+)?function\\s+(${ID})\\s*\\(\\s*(${ID})\\s*\\)\\s*\\{`, 'g'))) { const open = m.index + m[0].length - 1; const before = bare.slice(0, m.index).trimEnd().slice(-40); wrappers.push({ name: m[1], param: m[2], def: m.index + m[0].indexOf(m[1], 8), from: open, to: blockEnd(bare, open), open: /\bexport(?:\s+default)?(?:\s+async)?$/.test(before) || !(before === '' || /[;{}]$/.test(before)) }); }
+  for (const w of wrappers) { const p = w.param.replace(/\$/g, '\\$'); w.changed = new RegExp(`(?<![\\w$.])${p}\\s*(?:[-+*/%&|^]|\\*\\*|\\?\\?|&&|\\|\\|)?=(?![=>])|(?<![\\w$.])${p}\\s*(?:\\+\\+|--)|(?:\\+\\+|--)\\s*${p}(?![\\w$])|\\b(?:const|let|var)\\s+${p}(?![\\w$])`).test(bare.slice(w.from, w.to)); }
+  return { consts, bound, wrappers, pathFns };
+}
+const TMP = /^(?:await\s+)?(?:os\.tmpdir|tmpdir|(?:fs\.|fsp\.|fs\.promises\.)?mkdtemp(?:Sync)?)\s*\(/;
+const tailOf = (x) => { const n = path.posix.normalize(x); return n === '.' ? '' : n.replace(/^(?:\.\.(?:\/|$))+/, ''); };
+function joinValue(parts, resolve) {
+  let v = null;
+  for (const [i, p] of parts.entries()) {
+    if (!p) { v = { tail: '' }; continue; } // an unknown part: what came before no longer matters
+    if (p.outside) { v = p; continue; }
+    if (p.at !== undefined) { if (i === 0 || resolve) { v = { at: p.at }; continue; } return null; }
+    if (p.tail !== undefined) { v = v?.outside && !resolve ? v : { tail: p.tail }; continue; }
+    const abs = /^(?:\/|[A-Za-z]:[\\/])/.test(p.lit);
+    if (i === 0) { if (abs) return null; v = { tail: tailOf(p.lit) }; continue; } // relative to the working folder: only its end is known
+    if (abs) { if (resolve) return null; }
+    if (v.outside) continue;
+    v = v.at !== undefined ? { at: path.posix.join(v.at, p.lit) } : { tail: tailOf(v.tail ? `${v.tail}/${p.lit}` : p.lit) };
+  }
+  return v;
+}
+function pathValue(expr, env, depth = 0) {
+  if (depth > 12 || expr == null) return null;
+  let e = expr.trim().replace(/^await\s+/, '');
+  while (e.startsWith('(') && callArgsEnd(e, 1) === e.length - 1) e = e.slice(1, -1).trim();
+  const lit = literal(e); if (lit !== null) return { lit: lit.replace(/\\\\/g, '/') };
+  const next = (x) => pathValue(x, env, depth + 1);
+  let m;
+  if ((m = /^`file:\/\/\/?\$\{([\s\S]*)\}`$/.exec(e)) && !/\$\{/.test(m[1])) return next(m[1]);
+  if ((m = /^([\s\S]+?)\s*\.\s*(?:href|pathname|toString\(\s*\))$/.exec(e))) return next(m[1]);
+  if ((m = /^([\s\S]+?)\s*\.\s*replace(?:All)?\(\s*(?:\/\\\\\/g|'\\\\'|"\\\\")\s*,\s*(['"])\/\2\s*\)$/.exec(e))) return next(m[1]);
+  const own = (x) => env.scope.consts.has(x) || env.scope.bound.has(x);
+  if (/^(?:__dirname|import\.meta\.dirname)$/.test(e) && !own(e)) return { at: env.dir };
+  if (/^(?:__filename|import\.meta\.filename|import\.meta\.url)$/.test(e) && !own(e)) return { at: env.file };
+  if (/^(?:os\.)?tmpdir\s*\(\s*\)$/.test(e)) return { outside: true };
+  if ((m = /^(?:(?:fs|fsp|fs\.promises)\.)?mkdtemp(?:Sync)?\s*\(/.exec(e))) { const args = callArgs(e, m[0].length); return args?.length && callArgsEnd(e, m[0].length) === e.length - 1 && next(args[0])?.outside ? { outside: true } : null; }
+  if ((m = new RegExp(`^(${ID})$`).exec(e))) {
+    if (env.params?.has(m[1])) return env.params.get(m[1]);
+    const defs = env.scope.consts.get(m[1]); if (!defs || env.scope.bound.has(m[1])) return null;
+    const vals = defs.map(next); if (vals.length === 1) return vals[0];
+    return vals.every((v) => v?.outside) ? { outside: true } : null;
+  }
+  if ((m = /^new\s+URL\s*\(/.exec(e))) {
+    const args = callArgs(e, m[0].length); if (!args || callArgsEnd(e, m[0].length) !== e.length - 1) return null;
+    if (args.length === 1) return next(args[0]);
+    const a = literal(args[0]); return a !== null && /^import\.meta\.url$/.test(args[1]) ? { at: path.posix.join(env.dir, a) } : null;
+  }
+  if ((m = new RegExp(`^((?:${ID}\\.)*${ID})\\s*\\(`).exec(e))) {
+    const at = m[0].length; const args = callArgs(e, at); if (!args || callArgsEnd(e, at) !== e.length - 1) return null;
+    const fn = m[1].split('.').at(-1); const owner = m[1].split('.').slice(0, -1).join('.');
+    if (['pathToFileURL', 'fileURLToPath', 'String', 'normalize', 'toNamespacedPath'].includes(fn) && args.length === 1) return next(args[0]);
+    const pathFn = (name) => (owner ? /^path(?:\.posix)?$/.test(owner) && fn === name : env.scope.pathFns.has(`${fn}=${name}`));
+    if (pathFn('join') || pathFn('resolve')) return joinValue(args.map(next), pathFn('resolve'));
+    if (pathFn('dirname') && args.length === 1) { const v = next(args[0]); if (!v) return null; if (v.outside) return v; if (v.at !== undefined) return { at: path.posix.dirname(v.at) }; const t = v.tail ?? v.lit; return t && t.includes('/') ? { tail: path.posix.dirname(t) } : { tail: '' }; }
+  }
+  return null;
+}
+/** The end of a call's arguments: the position of its closing bracket. */
+function callArgsEnd(text, at) {
+  let depth = 0; let quote = null;
+  for (let i = at; i < text.length; i++) { const c = text[i]; if (quote) { if (c === '\\') i++; else if (c === quote) quote = null; continue; } if (c === '"' || c === "'" || c === '`') quote = c; else if ('([{'.includes(c)) depth++; else if (')]}'.includes(c)) { if (!depth) return i; depth--; } }
+  return -1;
+}
+/**
+ * The value of the argument of a loader call at `pos`, with a wrapper's parameter worked out from the calls of that wrapper.
+ * Returns a list of values (one per call of a wrapper), or null when it cannot be worked out.
+ */
+function loaderValues(code, bare, arg, pos, env) {
+  const w = env.scope.wrappers.filter((x) => pos >= x.from && pos <= x.to).sort((a, b) => a.to - a.from - (b.to - b.from))[0];
+  if (!w || !new RegExp(`(?<![\\w$.])${w.param.replace(/\$/g, '\\$')}(?![\\w$])`).test(arg)) { const v = pathValue(arg, env); return v ? [v] : null; }
+  if (w.open || w.changed) return null;
+  // The parameter only in the loader's argument: anywhere else in the body it could be bound again or changed (an inner
+  // parameter, a for head, a destructuring assignment).
+  const uses = (s) => (s.match(new RegExp(`(?<![\\w$.])${w.param.replace(/\$/g, '\\$')}(?![\\w$])`, 'g')) ?? []).length;
+  if (uses(bare.slice(w.from, w.to)) !== uses(bare.slice(pos, callArgsEnd(bare, bare.indexOf('(', pos) + 1) + 1))) return null;
+  const out = [];
+  for (const m of bare.matchAll(new RegExp(`(?<![\\w$.])${w.name.replace(/\$/g, '\\$')}(?![\\w$])`, 'g'))) {
+    if (m.index === w.def) continue; // its definition
+    const after = bare.slice(m.index + m[0].length);
+    if (!/^\s*\(/.test(after)) return null; // passed on as a value: its calls are not all known
+    const open = m.index + m[0].length + /^\s*\(/.exec(after)[0].length; const args = callArgs(code, open); if (!args?.length) return null;
+    const p = pathValue(args[0], env); if (!p) return null;
+    const v = pathValue(arg, { ...env, params: new Map([[w.param, p]]) }); if (!v) return null; out.push(v);
+  }
+  return out.length ? out : null; // no call here: it is called from elsewhere, or not at all
 }
 
 function parsePy(src) {
@@ -303,6 +496,8 @@ export class ImpactGraph {
       if (name === 'package.json') {
         const p = this.json(f); if (!p) continue;
         for (const k of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']) for (const d of Object.keys(p[k] ?? {})) this.external.add(d);
+        // A VS Code extension gets the vscode module from the editor that runs it (engines.vscode), not from a package.
+        if (p.engines && typeof p.engines === 'object' && p.engines.vscode) this.external.add('vscode');
         if (p.name) this.local.set(p.name, dir);
         this.needs.set(dir, Object.keys({ ...p.dependencies, ...p.devDependencies, ...p.peerDependencies, ...p.optionalDependencies }));
         for (const [k, v] of Object.entries(p.imports ?? {})) for (const t of [v].flat().flatMap(function flat(x) { return x && typeof x === 'object' ? Object.values(x).flatMap(flat) : [x]; })) if (typeof t === 'string') this.aliases.push({ name: k, target: path.posix.join(dir, t), dir });
@@ -406,12 +601,25 @@ export class ImpactGraph {
   }
 
   /** The files a name in a string can mean: beside the file that names it, from the top folder, or anywhere with this ending. */
-  named(from, name) {
-    const rel = path.posix.normalize(toPosix(name).replace(/^file:\/*/, '')).replace(/\/$/, ''); if (!rel || rel === '.' || /^\.\.(\/\.\.)*$/.test(rel)) return [];
-    const whole = (p) => (this.files.has(p) ? [p] : p !== '.' && this.folders.has(p) ? this.under(p) : null);
-    const exact = [path.posix.join(path.posix.dirname(from), rel), path.posix.normalize(rel.replace(/^\//, ''))].map(whole).filter(Boolean); if (exact.length) return uniq(exact.flat());
-    const tail = rel.replace(/^(?:\.\.?\/|\/)+/, ''); const last = path.posix.basename(tail); const ends = (p) => p === tail || p.endsWith(`/${tail}`);
-    return uniq([...(this.base.get(last) ?? []).filter(ends), ...(this.folderBase.get(last) ?? []).filter(ends).flatMap((d) => this.under(d))]);
+  named(from, name) { const n = this.namedSplit(from, name); return uniq([...n.files, ...n.folders]); }
+  /** named(), split into files named as files and files that are in a named folder. */
+  namedSplit(from, name) {
+    const none = { files: [], folders: [] };
+    const rel = path.posix.normalize(toPosix(name).replace(/^file:\/*/, '')).replace(/\/$/, ''); if (!rel || rel === '.' || /^\.\.(\/\.\.)*$/.test(rel)) return none;
+    const exact = [path.posix.join(path.posix.dirname(from), rel), path.posix.normalize(rel.replace(/^\//, ''))];
+    const files = exact.filter((x) => this.files.has(x)); const dirs = exact.filter((x) => x !== '.' && !this.files.has(x) && this.folders.has(x));
+    if (files.length || dirs.length) return { files: uniq(files), folders: uniq(dirs.flatMap((d) => this.under(d))) };
+    const tail = rel.replace(/^(?:\.\.?\/|\/)+/, ''); const last = path.posix.basename(tail); const ends = (x) => x === tail || x.endsWith(`/${tail}`);
+    return { files: uniq((this.base.get(last) ?? []).filter(ends)), folders: uniq((this.folderBase.get(last) ?? []).filter(ends).flatMap((d) => this.under(d))) };
+  }
+  /**
+   * Files whose path ends with `tail`, for a module path of which only the end is known; with the endings an import may leave out.
+   * A tail whose last part has no fixed name says nothing: null.
+   */
+  endingWith(tail) {
+    const t = path.posix.normalize(tail); if (!t || t === '.' || !/[A-Za-z0-9_]/.test(path.posix.basename(t).replace(/\.[^.]*$/, ''))) return null;
+    const out = []; for (const s of JS_TRY) { const x = t + s; for (const f of this.base.get(path.posix.basename(x)) ?? []) if (f === x || f.endsWith(`/${x}`)) out.push(f); }
+    return uniq(out);
   }
   /** Files for a name with a changing part. null: the pattern says nothing, so it could be any file. */
   matching(from, pattern, { exact = false } = {}) {
@@ -423,7 +631,7 @@ export class ImpactGraph {
   /** Files that `f` uses directly, and whether anything about it could not be worked out. */
   direct(f) {
     if (this.parsed.has(f)) return this.parsed.get(f);
-    const res = { deps: new Set(), imports: new Set(), uncertain: null, reasons: [] };
+    const res = { deps: new Set(), imports: new Set(), content: new Set(), present: new Set(), uncertain: null, reasons: [] };
     const note = (why, replace = false) => { res.reasons.push(why); if (replace || !res.uncertain) res.uncertain = why; }; // uncertain: the reason shown; reasons: all of them
     this.parsed.set(f, res);
     const isJs = JS.test(f); const isPy = PY.test(f);
@@ -435,7 +643,7 @@ export class ImpactGraph {
     const src = RUNNER.test(f) ? this.text(f)?.replace(/<rootDir>\/?/g, './') ?? null : this.text(f); // settings of a runner written as code
     if (src === null) { note(`${f} could not be read`, true); return res; }
     const script = shell ? src.replace(HERE, './') : null; if (script && /(?:\$\{?[A-Za-z_]\w*\}?|%[A-Za-z_]\w*%)[\\/]/.test(script)) note(`${f} builds file names from variables`, true);
-    const p = isJs ? parseJs(src) : isPy ? parsePy(src) : shell ? { specs: [], dynamic: false, ...fileNames(script.replace(/(^|[\s=])((?:\.{1,2}[\\/])?[\w@-][\w@.-]*(?:[\\/][\w@.-]+)+)(?=$|[\s;"'])/gm, '$1"$2"')) } : { specs: [], dynamic: false, ...fileNames(`${src}\n${[...src.matchAll(/url\(\s*([^'")\s]+)\s*\)/g)].map((m) => JSON.stringify(m[1])).join('\n')}`) };
+    const p = isJs ? parseJs(src, f) : isPy ? parsePy(src) : shell ? { specs: [], dynamic: false, ...fileNames(script.replace(/(^|[\s=])((?:\.{1,2}[\\/])?[\w@-][\w@.-]*(?:[\\/][\w@.-]+)+)(?=$|[\s;"'])/gm, '$1"$2"')) } : { specs: [], dynamic: false, ...fileNames(`${src}\n${[...src.matchAll(/url\(\s*([^'")\s]+)\s*\)/g)].map((m) => JSON.stringify(m[1])).join('\n')}`) };
     if (p.dynamic) note(`${f} loads modules by a computed name`, true);
     if (p.everything) note(`${f} reads whatever is in its folder`, true);
     for (const s of p.specs) {
@@ -444,12 +652,36 @@ export class ImpactGraph {
       else r.forEach((x) => { res.deps.add(x); res.imports.add(x); });
     }
     for (const s of p.imported ?? []) { const r = this.matching(f, path.posix.join(path.posix.dirname(f), s), { exact: true }); if (r?.length) r.forEach((x) => res.deps.add(x)); else note(`${f} loads modules by a computed name`); }
-    for (const s of p.names) this.named(f, s).forEach((x) => res.deps.add(x));
+    // Modules loaded by a path built from parts that could be worked out (parseJs): exactly that file, or every file that ends
+    // like it. A temporary folder is not the project's. Nothing found: a doubt, as before.
+    for (const v of p.computed ?? []) {
+      if (v.outside || (v.at !== undefined && /^\.\.(?:\/|$)/.test(path.posix.normalize(v.at)))) continue;
+      const r = v.at !== undefined ? this.resolveFile(v.at) : this.endingWith(v.tail);
+      if (r?.length) r.forEach((x) => { res.deps.add(x); res.imports.add(x); }); else note(`${f} loads modules by a computed name`);
+    }
+    // A named file is used, and what it uses counts too. Files that are only in a named folder, and files named in a sentence,
+    // count by their content: they are read or mentioned, not run, so what they use does not count. A folder named in the
+    // arguments of a call that runs something, or in a file that lists folders and starts programs, counts as used.
+    const starts = STARTS.test(src) || /\b(?:spawn|exec|fork)\w*\s*\(/.test(src);
+    const listedRun = (s) => starts && [...(p.listed ?? [])].some((x) => x === s || x.endsWith(`/${s}`) || s.endsWith(`/${x}`) || path.posix.join(...x.split('/').filter((y) => !/[*?]/.test(y)).concat('')) === `${s}/`);
+    // Markdown only mentions what it names. A page, a style sheet or YAML settings can load or run what they name.
+    const mentions = /\.(?:md|markdown)$/i.test(f);
+    const used = (s) => !mentions && (shell || (!isJs && !isPy) || listedRun(toPosix(s)) || !!p.run?.has(toPosix(s)));
+    // A folder or pattern that markdown mentions counts by the names of its files: a check that reads the page can see whether they
+    // are there, not what they hold.
+    for (const s of p.names) { const n = this.namedSplit(f, s); n.files.forEach((x) => (mentions ? res.content : res.deps).add(x)); n.folders.forEach((x) => (used(s) ? res.deps : mentions ? res.present : res.content).add(x)); }
+    // A word in the arguments of a call that runs something names a file or folder even without a slash or an ending ("tool").
+    const listedNames = new Set(p.names.map(toPosix));
+    for (const s of p.run ?? []) if (!listedNames.has(s) && (/^[\w@][\w@.-]*(?:\/[\w@.-]+)*$/.test(s) || (pathLike(s) && !/[*?]/.test(s)))) { const n = this.namedSplit(f, s); n.files.concat(n.folders).forEach((x) => res.deps.add(x)); }
+    for (const s of p.said ?? []) this.named(f, s).forEach((x) => res.content.add(x));
     // "npm run cli" runs what package.json says, so the files of that script count.
     // Only in strings: a comment that says "npm test" runs nothing.
     const strings = isJs || isPy ? [...src.matchAll(/(['"`])((?:(?!\1)[^\\\n]|\\.)*)\1/g), ...(isJs ? src.matchAll(/(`)((?:[^`\\]|\\.)*)`/g) : [])].map((m) => m[2]).join('\n') : '';
     for (const m of strings.matchAll(/\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)/g)) for (const pkg of this.packagesAbove(f)) { let j = null; try { j = JSON.parse(this.text(pkg) ?? 'null'); } catch { /* not JSON */ } const cmd = j?.scripts?.[m[1]]; if (typeof cmd === 'string') for (const w of cmd.split(/\s+/)) if (pathLike(w) && /\w/.test(w)) this.named(pkg, w).forEach((x) => res.deps.add(x)); }
-    for (const s of p.patterns) { const r = this.matching(f, s); if (r === null) note(`${f} reads files by the pattern "${s}"`); else r.forEach((x) => res.deps.add(x)); }
+    // Files that fit a pattern are read or written, like the files of a folder, unless something runs them.
+    // A name whose only changing part is its start (`${bin}/cli.mjs`) is one file of which the folder is not known: used like a
+    // named file. Other patterns are read or written like the files of a folder, unless something runs them.
+    for (const s of p.patterns) { const one = (/^\*(?:\/[^*?/]+)+$/.test(s) && /\.\w+$/.test(s)); const r = this.matching(f, s); if (r === null) note(`${f} reads files by the pattern "${s}"`); else r.forEach((x) => (one ? (mentions ? res.content : res.deps) : used(s) ? res.deps : mentions ? res.present : res.content).add(x)); }
     if (isPy) { let d = path.posix.dirname(f); for (;;) { const c = path.posix.join(d, 'conftest.py'); if (this.files.has(c) && c !== f) res.deps.add(c); if (d === '.') break; d = path.posix.dirname(d); } }
     return res;
   }
@@ -469,7 +701,10 @@ export class ImpactGraph {
     const files = new Set(); let uncertain = null; const cwd = path.posix.normalize(unit.cwd || '.');
     const doubts = []; const doubt = (why) => { if (why) { doubts.push(why); uncertain ??= why; } }; // every reason, not only the first
     const explicit = new Set(); const wholeOnly = new Set(); // documentation by how it came in
-    const follow = (queue) => { while (queue.length) { const f = queue.pop(); explicit.add(f); if (files.has(f)) continue; files.add(f); const d = this.direct(f); doubt(d.uncertain); doubts.push(...(d.reasons ?? [])); queue.push(...d.deps); } }; // the shown reason as before; every reason counts for leavesDocs
+    const visited = new Set(); const contentOnly = new Set(); const present = new Set(); // present: files that count by their name only
+    // What a file uses is followed; what it only reads or mentions counts by its content (direct().content), and is followed
+    // only if something uses it too.
+    const follow = (queue) => { while (queue.length) { const f = queue.pop(); explicit.add(f); contentOnly.delete(f); if (visited.has(f)) continue; visited.add(f); files.add(f); const d = this.direct(f); doubt(d.uncertain); doubts.push(...(d.reasons ?? [])); queue.push(...d.deps); for (const c of d.content ?? []) if (!visited.has(c)) { files.add(c); explicit.add(c); contentOnly.add(c); } for (const c of d.present ?? []) present.add(c); } }; // the shown reason as before; every reason counts for leavesDocs
     const whole = (f) => { if (isProse(f) && !files.has(f)) wholeOnly.add(f); files.add(f); };
     const mapped = this.mappings.filter((m) => m.units.some((u) => u === '*' || u === unit.id || (unit.file && matchesAny(unit.file, u))));
     if (unit.file) {
@@ -483,7 +718,7 @@ export class ImpactGraph {
       if (cwd !== '.') for (const d of this.localNeeds(cwd)) this.under(d).forEach((f) => { files.add(f); explicit.add(f); });
     }
     // Project files in the command itself, for example a setup file or the script that runs the tests.
-    follow((unit.command ?? []).flatMap((a) => [path.posix.join(cwd, toPosix(a).replace(/^--?[\w-]+=/, '')), path.posix.normalize(toPosix(a))]).filter((f) => this.files.has(f) && !explicit.has(f)));
+    follow((unit.command ?? []).flatMap((a) => [path.posix.join(cwd, toPosix(a).replace(/^--?[\w-]+=/, '')), path.posix.normalize(toPosix(a))]).filter((f) => this.files.has(f) && (!explicit.has(f) || contentOnly.has(f))));
     if (unit.kind === 'e2e' && !mapped.length) doubt('an end-to-end check uses the running product');
     for (const m of mapped) for (const f of this.sorted) if (matchesAny(f, m.paths)) { files.add(f); explicit.add(f); }
     if (uncertain) for (const f of this.sorted) whole(f);
@@ -499,7 +734,8 @@ export class ImpactGraph {
       for (const f of wholeOnly) if (!seen.has(f)) files.delete(f);
     }
     for (const t of this.triggers) files.add(t);
-    const res = { files, uncertain };
+    for (const f of files) present.delete(f);
+    const res = { files, present, uncertain };
     this.closures.set(unit.id, res);
     return res;
   }
@@ -653,6 +889,7 @@ export class ImpactGraph {
   }
 
   contentHash(unit) {
-    return sha256([...this.closure(unit).files].sort().map((f) => `${f}\0${this.hash(f)}`).join('\n'));
+    const c = this.closure(unit); // files by content; files that count by their name, by being there
+    return sha256([...[...c.files].map((f) => `${f}\0${this.hash(f)}`), ...[...c.present ?? []].map((f) => `${f}\0present`)].sort().join('\n'));
   }
 }
